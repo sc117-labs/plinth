@@ -150,10 +150,11 @@ pub enum MoveError {
     /// A target the operating system cannot place (a volume root, for example) is not a library folder.
     #[error("{path} is not a folder Plinth can move the library into")]
     BadTarget { path: PathBuf },
-    /// A link whose target leaves the library root (an absolute link or a relative link escaping the root), or a link
-    /// on a platform that cannot recreate it: moving it would silently change what it points at, so a move refuses
-    /// and names it. Relative links whose target stays inside the library are preserved (issue #751).
-    #[error("{path} is a link, not a file or a folder: Plinth does not move links")]
+    /// A link that cannot be kept safely: an absolute link, a relative link whose raw target leaves the moved managed
+    /// trees (including through an unmanaged intermediate directory), or a link on a platform that cannot recreate it:
+    /// moving it would silently change what it points at, so a move refuses and names it. Safe relative links inside
+    /// the moved trees are preserved (issues #751, #754).
+    #[error("{path} is a link Plinth cannot move safely (only relative links inside the moved folders are kept)")]
     Link { path: PathBuf },
     /// A download or a conversion is unfinished under the root: moving it now would strand the partial file.
     #[error("these downloads are not finished: {files:?}; resume or cancel them first")]
@@ -1175,6 +1176,13 @@ fn link_target_within_moved(root: &Path, moved_dirs: &[String], link: &Path, tar
                 cur.pop();
             }
             Seg::Normal(name) => {
+                // Every raw component the target traverses must itself stay inside a managed tree that is moved.
+                // Merely checking the normalized endpoint would keep `../custom/../engines/file` when `custom/` is
+                // unmanaged: it resolves in the old root but dangles at the new root, where `custom/` stayed behind.
+                let first = resolved.first().map(OsString::as_os_str).unwrap_or(name.as_os_str());
+                if !moved_dirs.iter().any(|d| std::ffi::OsStr::new(d) == first) {
+                    return false;
+                }
                 let candidate = cur.join(&name);
                 match fs::symlink_metadata(&candidate) {
                     Ok(md) if md.file_type().is_symlink() => {
@@ -3724,6 +3732,132 @@ mod tests {
             assert!(!target.exists(), "no target root is created");
             assert!(leftover_staging(&target).is_none(), "no staging copy remains");
         }
+    }
+
+    /// Issue #754: the raw target path must not traverse an unmanaged intermediate directory or symlink, even when
+    /// normalizing its endpoint lands back inside a moved tree. Such a link works in the old root but would dangle at
+    /// the new root because the intermediate stayed behind; it is refused at plan time and at move time.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_through_an_unmanaged_intermediate_is_refused() {
+        use std::os::unix::fs::symlink;
+        for kind in ["unmanaged_dir", "unmanaged_root_symlink"] {
+            for copy in [false, true] {
+                for target_exists in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    let src = library(d.path());
+                    let file = src.join("engines/file");
+                    write(&file, b"engine-file");
+                    write(&src.join("custom/keep.txt"), b"unmanaged");
+                    let target = d.path().join("Plinth2");
+                    let target_handle = if target_exists {
+                        fs::create_dir_all(&target).unwrap();
+                        Some(same_file::Handle::from_path(&target).unwrap())
+                    } else {
+                        None
+                    };
+                    let opts = MoveOptions { force_copy: copy, available_bytes: None };
+                    let plan = plan_move_with(&src, &target, opts).unwrap();
+                    let link = src.join("engines/link");
+                    let link_target = if kind == "unmanaged_dir" {
+                        PathBuf::from("../custom/../engines/file")
+                    } else {
+                        symlink("engines", src.join("shortcut")).unwrap();
+                        PathBuf::from("../shortcut/file")
+                    };
+                    symlink(&link_target, &link).unwrap();
+                    assert_eq!(fs::read(&link).unwrap(), b"engine-file", "{kind} works in the source before the move");
+
+                    let plan_err = plan_move_with(&src, &target, opts).unwrap_err();
+                    match &plan_err {
+                        Error::Move(MoveError::Link { path }) => assert_eq!(path, &link, "{kind} copy={copy}"),
+                        other => panic!("{kind} copy={copy}: {other:?}"),
+                    }
+                    let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+                    match &err {
+                        Error::Move(MoveError::Link { path }) => {
+                            assert_eq!(path, &link, "{kind} copy={copy} target_exists={target_exists}")
+                        }
+                        other => panic!("{kind} copy={copy} target_exists={target_exists}: {other:?}"),
+                    }
+                    assert_eq!(fs::read_link(&link).unwrap(), link_target, "the refused link stays untouched");
+                    assert_eq!(fs::read(&file).unwrap(), b"engine-file");
+                    assert_eq!(fs::read(src.join("custom/keep.txt")).unwrap(), b"unmanaged");
+                    assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+                    assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine");
+                    assert!(leftover_staging(&target).is_none(), "no staging copy remains");
+                    if let Some(handle) = target_handle {
+                        assert!(target.is_dir() && is_empty(&target), "existing empty target stays empty");
+                        assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle, "target directory identity stays");
+                    } else {
+                        assert!(!target.exists(), "no target root is created");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue #754: safe relative links that pass through moved folders (including `..` to the library root and back
+    /// into another moved tree, or through a managed intermediate folder) are still kept and resolve at the new root.
+    #[cfg(unix)]
+    #[test]
+    fn safe_links_through_managed_intermediates_stay_working() {
+        use std::os::unix::fs::symlink;
+        for copy in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let engine = src.join("engines/llama_cpp/b1");
+            write(&engine.join("file"), b"engine-file");
+            write(&src.join("engines/sub/keep.txt"), b"sub");
+            let via_root = engine.join("via-root");
+            symlink("../../../engines/llama_cpp/b1/file", &via_root).unwrap();
+            let via_sub = engine.join("via-sub");
+            symlink("../../sub/../llama_cpp/b1/file", &via_sub).unwrap();
+            assert_eq!(fs::read(&via_root).unwrap(), b"engine-file");
+            assert_eq!(fs::read(&via_sub).unwrap(), b"engine-file");
+
+            let target = d.path().join("Plinth2");
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: copy, available_bytes: None }).unwrap();
+            let sink = CollectMoveSink::default();
+            let out = move_library(&plan, &sink, &CancelToken::default()).unwrap();
+            assert_eq!(out.copied, copy);
+            let moved_engine = target.join("engines/llama_cpp/b1");
+            for (name, expected) in [
+                ("via-root", "../../../engines/llama_cpp/b1/file"),
+                ("via-sub", "../../sub/../llama_cpp/b1/file"),
+            ] {
+                let link = moved_engine.join(name);
+                assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{name} stays a link");
+                assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(expected), "{name} keeps its relative target");
+                assert_eq!(fs::read(&link).unwrap(), b"engine-file", "{name} resolves at the new root");
+            }
+            assert_eq!(sink.events().last().unwrap().state, MoveState::Done);
+        }
+    }
+
+    /// Issue #754: an absolute interpreter link in a venv (the shape `uv`/venv creates) stays safely refused; moving
+    /// it unchanged would point at the same system interpreter from the new library and is not supported here.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_venv_interpreter_link_is_still_refused() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let bin = src.join("venvs/env/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let interpreter = bin.join("python");
+        let interpreter_target = PathBuf::from("/usr/bin/python3");
+        symlink(&interpreter_target, &interpreter).unwrap();
+        let target = d.path().join("Plinth2");
+        let opts = MoveOptions { force_copy: true, available_bytes: None };
+        let err = plan_move_with(&src, &target, opts).unwrap_err();
+        match &err {
+            Error::Move(MoveError::Link { path }) => assert_eq!(path, &interpreter),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read_link(&interpreter).unwrap(), interpreter_target);
+        assert!(!target.exists(), "no target root is created");
+        assert!(leftover_staging(&target).is_none(), "no staging copy remains");
     }
 
 }
