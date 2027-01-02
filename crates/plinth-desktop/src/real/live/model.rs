@@ -318,16 +318,38 @@ pub fn reuse_existing_with_dirs(root: &Path, dir: &Path, extra_dirs: &[PathBuf],
     out
 }
 
-/// SHA-256 and size of the two non-GGUF companion files in the pinned FIT repository. The tree API publishes only a
-/// git blob id for these plain files (not a content digest), so they are pinned here; a model GGUF without a published
-/// SHA-256 is refused instead of being downloaded unverified.
-const PINNED_EXTRA_FILES: &[(&str, u64, &str)] = &[
+/// Pinned size and SHA-256 of the shared F16 companion files published at the pinned FIT commit.
+/// The pre-click setup estimate uses these to avoid counting a short or wrong local file as reusable
+/// without hashing gigabytes; the download plan still verifies every byte against its listing.
+pub const F16_COMPANION_PINS: &[(&str, u64, &str)] = &[
+    ("audio/MiniCPM-o-5_5-audio-F16.gguf", 630_791_392, "b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef"),
+    ("vision/MiniCPM-o-5_5-vision-F16.gguf", 1_106_898_496, "f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b"),
+    ("tts/MiniCPM-o-5_5-tts-F16.gguf", 837_197_888, "124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521"),
+    ("tts/MiniCPM-o-5_5-projector-F16.gguf", 4_331_808, "3e60e7ecb957016c24c502f23358af95127116e6010445439ef063176f7353fd"),
+    ("token2wav-gguf/encoder.gguf", 151_338_848, "b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8"),
+    ("token2wav-gguf/flow_matching.gguf", 458_250_144, "f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7"),
+    ("token2wav-gguf/flow_extra.gguf", 13_663_232, "df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905"),
+    ("token2wav-gguf/causal_hift.gguf", 83_079_104, "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73"),
+    ("token2wav-gguf/prompt_cache.gguf", 211_612_928, "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486"),
+];
+
+/// Pinned size and SHA-256 of the shared Q8_0 companion set (including its licence and attribution).
+pub const Q8_COMPANION_PINS: &[(&str, u64, &str)] = &[
+    ("Q8_0/vision/MiniCPM-o-5_5-vision-Q8_0.gguf", 720_327_616, "974f9d5cd7b78d3a590a2d6080e39f715f20a04d8eb4384c7ffbe06d88385e90"),
+    ("Q8_0/audio/MiniCPM-o-5_5-audio-Q8_0.gguf", 341_777_632, "241eef69a30dfdcf256eb16b5682c84167df51776ae20ed6f1d1aeb09851c1f1"),
+    ("Q8_0/tts/MiniCPM-o-5_5-tts-Q8_0.gguf", 637_210_688, "2d819cbefda5cd41e56350403358d9c0e5f069d1cab3849d4fdaea8b54bc5c41"),
+    ("Q8_0/tts/MiniCPM-o-5_5-projector-Q8_0.gguf", 2_304_288, "73e0cb59fc4028d7cc32e81d3ec4405647da81a46b31ed39dbc77a87b983b7c8"),
+    ("Q8_0/token2wav-gguf/flow_matching.gguf", 196_337_568, "32c9bee81798eaa1ac4023ae3dc8a05e0b2e54b3bb546bc9b3bf1517d4b1890b"),
+    ("Q8_0/token2wav-gguf/encoder.gguf", 49_692_512, "8596bff6de2388bf30402c37b789664d12d521d44288bc7f30372f4f1539d994"),
+    ("Q8_0/token2wav-gguf/flow_extra.gguf", 3_795_488, "9f30d2e3b092abb58269a8b26ded39f5c6f8e2f07fa50d72bba5588e97b5085b"),
+    ("Q8_0/token2wav-gguf/causal_hift.gguf", 83_079_104, "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73"),
+    ("Q8_0/token2wav-gguf/prompt_cache.gguf", 211_612_928, "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486"),
     ("Q8_0/LICENSE", 11_358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
     ("Q8_0/ATTRIBUTION.txt", 1_282, "54ec8e84ba328a53fefb67c830e96f17447fa09ec845f3340ba2a2a9f941a44f"),
 ];
 
 fn pinned_extra(path: &str, size: u64) -> Option<&'static str> {
-    PINNED_EXTRA_FILES.iter().find(|(p, s, _)| *p == path && *s == size).map(|(_, _, sha)| *sha)
+    Q8_COMPANION_PINS.iter().find(|(p, s, _)| *p == path && *s == size).map(|(_, _, sha)| *sha)
 }
 
 /// The companion files to download: the Q8_0 set when it is filled in and every model file of it is in the repository (the licence and
