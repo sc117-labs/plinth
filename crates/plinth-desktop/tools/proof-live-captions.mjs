@@ -190,9 +190,9 @@ for (const [label, lang, theme] of DISPLAYS) {
       await page.waitForTimeout(450);
       const g = await geometry(page);
       const tag = `${label} ${size}`;
-      check(`${tag}: caption has no scrollbar (overflow hidden, content clipped inside its line budget)`,
-        g.caption.overflowY === 'hidden' && g.chars.count > 100,
-        JSON.stringify({ overflowY: g.caption.overflowY, scrollH: g.caption.scrollH, clientH: g.caption.clientH }));
+      check(`${tag}: caption has no scrollbar (overflow hidden, only visible lines kept inside its line budget)`,
+        g.caption.overflowY === 'hidden' && g.caption.scrollH <= g.caption.clientH + 1 && g.chars.count > 10,
+        JSON.stringify({ overflowY: g.caption.overflowY, scrollH: g.caption.scrollH, clientH: g.caption.clientH, chars: g.chars.count }));
       check(`${tag}: stage and centre have no visible scrollbar and nothing overflows`,
         g.center.overflowY === 'hidden' && g.scrollers.length === 0 && g.center.scrollH <= g.center.clientH + 1,
         JSON.stringify({ center: g.center, scrollers: g.scrollers }));
@@ -206,12 +206,13 @@ for (const [label, lang, theme] of DISPLAYS) {
         g.stripText.includes('联网搜索') && g.stripText.includes('失败') && g.chips.length === 1,
         g.stripText);
       check(`${tag}: oldest caption characters fade progressively while the newest line is fully readable`,
-        g.chars.zero > 0 && g.chars.partial > 0 && g.chars.partialVisible > 0 && g.chars.full > 0 && g.chars.lastLineFull
+        g.chars.partial > 0 && g.chars.partialVisible > 0 && g.chars.full > 0 && g.chars.lastLineFull
         && g.chars.lastVisible && g.chars.lastVisible.op >= 0.999,
         JSON.stringify(g.chars));
-      check(`${tag}: caption keeps the full text and is not a live region`,
-        g.caption.text.length === g.chars.count && g.caption.ariaLive === null && g.caption.role === 'region',
-        JSON.stringify({ chars: g.chars.count, ariaLive: g.caption.ariaLive, role: g.caption.role }));
+      check(`${tag}: caption shows only its latest lines (pruned DOM), ends with the newest text and is not a live region`,
+        g.caption.text.endsWith('被遮住一半。') && g.caption.text.length === g.chars.count && g.chars.count < 180
+        && g.caption.ariaLive === null && g.caption.role === 'region',
+        JSON.stringify({ chars: g.chars.count, end: g.caption.text.slice(-12), ariaLive: g.caption.ariaLive, role: g.caption.role }));
       check(`${tag}: speaking state is shown`, g.stageOrb === 'speaking', g.stageOrb);
       const shot = path.join(out, `live-captions-${label}-${size}.png`);
       await page.screenshot({ path: shot });
@@ -308,7 +309,7 @@ for (const [label, lang, theme] of DISPLAYS) {
       };
     });
     check('reduced motion: a static fade is present and newest line stays readable',
-      anim.reduce && first.chars.zero > 0 && first.chars.partial > 0 && first.chars.full > 0 && first.chars.lastLineFull
+      anim.reduce && first.chars.partial > 0 && first.chars.full > 0 && first.chars.lastLineFull
       && second.chars.partial === first.chars.partial && second.chars.lastLineFull,
       JSON.stringify({ reduce: anim.reduce, first: first.chars, second: second.chars }));
     check('reduced motion: no caption animation or transition runs', anim.animations === 0 && anim.trackTransition === '0s' && anim.charTransition.every((x) => x === '0s'),
@@ -375,7 +376,14 @@ for (const [label, lang, theme] of DISPLAYS) {
         JSON.stringify({ wrap: info.wrapOverflowY, overlay: info.overlayOverflowY, scroller: info.scroller, buttons: info.buttons }));
     }
     await emit(page, { type: 'live.confirm.resolved', id: 'confirm-caption-proof', status: 'declined', reason: 'clicked' });
-    await page.waitForTimeout(150);
+    await page.setViewportSize({ width: 1000, height: 620 });
+    await page.waitForTimeout(250);
+    const recovered = await geometry(page);
+    check('closing a confirm card restores the caption at its latest lines in the same refresh',
+      recovered.chars.count > 10 && recovered.chars.count < 120 && recovered.caption.text.endsWith('被遮住一半。')
+      && recovered.chars.partial > 0 && recovered.chars.lastLineFull && recovered.center.scrollH <= recovered.center.clientH + 1
+      && recovered.caption.overflowY === 'hidden',
+      JSON.stringify({ chars: recovered.chars, center: recovered.center, overflowY: recovered.caption.overflowY }));
     const longReply = 'Agent output that must stay whole before anyone approves or reads it. '.repeat(12);
     await emit(page, {
       type: 'live.agent.status', agent: { id: 'claude', name: 'Claude Code' }, run_id: 'run-caption-proof',

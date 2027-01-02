@@ -810,8 +810,6 @@ function refreshDynamic(root) {
     convs.hidden = false;
     setHtml($('#live-convs', root), convsHtml());
   }
-  const caption = $('#live-subtitle', root);
-  if (caption) view.caption?.update(caption, captionSpec(state), { reducedMotion: prefersReducedMotion() });
   const strip = $('#live-tool-strip', root);
   setHtml(strip, visibleTools(state).slice(-3).map((tool) => `<li class="live-tool-chip" data-status="${esc(tool.status)}"><span>${esc(toolName(tool.name))}</span><span class="live-tool-chip-state">${esc(toolStatusLabel(tool.status))}</span></li>`).join(''));
   const statsBox = $('#live-stats', root);
@@ -843,6 +841,10 @@ function refreshDynamic(root) {
   setText($('[data-agent-elapsed]', root), elapsedText(run));
   if (run && TERMINAL.includes(run.state)) call.agentSeen = run.run_id;
   paintAgentSettings(root, call.agents, call.agentConnect);
+  // After the card overlays changed: a confirm card hides the caption, and removing it must let
+  // the caption measure and place its latest lines in the same refresh.
+  const caption = $('#live-subtitle', root);
+  if (caption) view.caption?.update(caption, captionSpec(state), { reducedMotion: prefersReducedMotion() });
   const tools = $('#live-tools', root);
   const toolsCard = $('#live-tools-card', root);
   if (toolsCard) toolsCard.hidden = !state.tools.length;

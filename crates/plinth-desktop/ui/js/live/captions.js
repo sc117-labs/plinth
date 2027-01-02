@@ -1,8 +1,9 @@
 // Live captions without a scrollbar. The caption keeps only its latest lines: every grapheme is a
 // span in one track, the track slides up as new lines arrive, and the oldest visible characters
-// fade out one by one in reading order before they leave the viewport. No CSS scroll container is
-// used, so there is never a scrollbar beside the text and the layout around it never jumps.
-// The full text is not kept here: the transcript sheet (记录) owns it.
+// fade out one by one in reading order before they leave the viewport. Lines above the viewport
+// are dropped from the DOM and their measurements while the full text stays in the transcript
+// sheet (记录), so a long answer keeps only the visible lines in memory and per-frame work.
+// No CSS scroll container is used, so there is never a scrollbar beside the text.
 
 /** Splits text into grapheme clusters, so CJK, emoji and accented Latin characters stay whole. */
 export function splitCaptionGraphemes(text) {
@@ -22,10 +23,11 @@ export function splitCaptionGraphemes(text) {
  * opaque. With 2 or more visible lines the newest line is always fully readable. Pure, so node
  * tests can check the fade maths without a browser.
  */
-export function captionCharOpacity({ lineIndex, xFraction, overflow, lineHeight }) {
-  if (!(Number(overflow) > 0.5) || !(Number(lineHeight) > 0)) return 1;
+export function captionCharOpacity({ lineIndex, xFraction, overflow, lineHeight, active }) {
+  const fading = active === undefined ? Number(overflow) > 0.5 : !!active;
+  if (!fading || !(Number(lineHeight) > 0)) return 1;
   const x = Math.max(0, Math.min(1, Number(xFraction) || 0));
-  const t = ((Number(lineIndex) || 0) * lineHeight - overflow) / lineHeight + x;
+  const t = ((Number(lineIndex) || 0) * lineHeight - (Number(overflow) || 0)) / lineHeight + x;
   return Math.max(0, Math.min(1, t));
 }
 
@@ -43,8 +45,8 @@ function styleOf(node) {
 
 /**
  * Owns the caption DOM and its fade/slide animation for one Live page. `update` is safe to call on
- * every refresh: an unchanged caption is a no-op, streamed text appends in place, and only a
- * replaced caption rebuilds its spans.
+ * every refresh: an unchanged caption is a no-op, streamed text appends in place, only a replaced
+ * caption rebuilds its spans, and old lines are pruned after they leave the visible viewport.
  */
 export function createCaptionView() {
   let el = null;
@@ -60,6 +62,7 @@ export function createCaptionView() {
   let lineHeight = 0;
   let maxHeight = 0;
   let width = 0;
+  let overflowing = false;
   let overflow = 0;
   let targetOverflow = 0;
   let raf = 0;
@@ -91,6 +94,7 @@ export function createCaptionView() {
     lineHeight = 0;
     maxHeight = 0;
     width = 0;
+    overflowing = false;
     overflow = 0;
     targetOverflow = 0;
   }
@@ -214,7 +218,7 @@ export function createCaptionView() {
     if (!track || !textEl) return;
     const value = Math.max(0, Number(currentOverflow) || 0);
     track.style.transform = value > 0.5 ? `translateY(${-value.toFixed(2)}px)` : '';
-    const active = value > 0.5;
+    const active = overflowing || value > 0.5;
     let lastLine = 0;
     for (const m of metrics) if (m && m.lineIndex > lastLine) lastLine = m.lineIndex;
     for (let i = 0; i < spans.length; i += 1) {
@@ -226,7 +230,7 @@ export function createCaptionView() {
         const b = lineBounds.get(m.lineIndex);
         const spanW = b && b.max > b.min ? b.max - b.min : 1;
         const xFraction = b ? Math.max(0, Math.min(1, (m.left + m.width / 2 - b.min) / spanW)) : 0;
-        opacity = captionCharOpacity({ lineIndex: m.lineIndex, xFraction, overflow: value, lineHeight });
+        opacity = captionCharOpacity({ lineIndex: m.lineIndex, xFraction, overflow: value, lineHeight, active: true });
       }
       const rounded = Math.round(opacity * 1000) / 1000;
       if (m.opacity !== rounded) {
@@ -234,6 +238,30 @@ export function createCaptionView() {
         span.style.opacity = rounded >= 0.999 ? '' : String(rounded);
       }
     }
+  }
+
+  /** Drops complete lines that have moved above the viewport, keeping only the visible lines in the DOM. */
+  function pruneHidden() {
+    if (!track || !textEl || raf || !spans.length || !overflowing) return false;
+    const L = lineHeight;
+    if (!(L > 0)) return false;
+    const maxRemovedLine = Math.floor((overflow + 0.5) / L) - 1;
+    if (maxRemovedLine < 0) return false;
+    let cut = 0;
+    while (cut < metrics.length && (metrics[cut]?.lineIndex ?? 0) <= maxRemovedLine) cut += 1;
+    if (cut <= 0 || cut >= spans.length) return false;
+    if (cut < metrics.length && (metrics[cut]?.lineIndex ?? 0) <= maxRemovedLine) return false;
+    for (let i = 0; i < cut; i += 1) spans[i]?.remove?.();
+    spans = spans.slice(cut);
+    metrics = metrics.slice(cut);
+    measureRange(0);
+    const trackHeight = track.offsetHeight || textEl.offsetHeight || 0;
+    const nextTarget = Math.max(0, trackHeight - maxHeight);
+    targetOverflow = nextTarget < 0.5 ? 0 : nextTarget;
+    overflow = targetOverflow;
+    cancelAnimation();
+    apply(overflow);
+    return true;
   }
 
   function animate(now) {
@@ -246,6 +274,7 @@ export function createCaptionView() {
     if (t >= 1) {
       overflow = animTo;
       apply(overflow);
+      pruneHidden();
       return;
     }
     apply(overflow);
@@ -276,33 +305,43 @@ export function createCaptionView() {
     raf = globalThis.requestAnimationFrame(animate) || 0;
   }
 
-  function relayout({ reducedMotion = reduced, instant = false } = {}) {
+  function relayout({ reducedMotion = reduced, instant = false, rebuild = false } = {}) {
     if (!el || !track || !textEl || !text) return;
     reduced = !!reducedMotion;
     const prev = { lineHeight, maxHeight, width };
     const got = readLayout();
-    const changed = Math.abs(got.nextLineHeight - prev.lineHeight) > 0.01
+    const changed = rebuild
+      || Math.abs(got.nextLineHeight - prev.lineHeight) > 0.01
       || Math.abs(got.nextMaxHeight - prev.maxHeight) > 0.01
       || Math.abs(got.nextWidth - prev.width) > 0.5;
     lineHeight = got.nextLineHeight;
     maxHeight = got.nextMaxHeight;
     width = got.nextWidth;
     if (!width) return;
-    if (changed || !metrics.length || metrics.length !== spans.length) measureRange(0);
-    const trackHeight = track.offsetHeight || textEl.offsetHeight || 0;
-    const prevTarget = targetOverflow;
-    const nextTarget = Math.max(0, trackHeight - maxHeight);
-    targetOverflow = nextTarget < 0.5 ? 0 : nextTarget;
     if (changed) {
+      // Build from the full caption text so a widened window can show more of it again.
+      rebuildSpans(text, caret);
+      measureRange(0);
+      const fullHeight = track.offsetHeight || textEl.offsetHeight || 0;
+      overflowing = fullHeight > maxHeight + 0.5;
+      const nextTarget = Math.max(0, fullHeight - maxHeight);
+      targetOverflow = nextTarget < 0.5 ? 0 : nextTarget;
       overflow = targetOverflow;
       cancelAnimation();
       apply(overflow);
+      pruneHidden();
       return;
     }
+    const trackHeight = track.offsetHeight || textEl.offsetHeight || 0;
+    if (trackHeight > maxHeight + 0.5) overflowing = true;
+    const prevTarget = targetOverflow;
+    const nextTarget = Math.max(0, trackHeight - maxHeight);
+    targetOverflow = nextTarget < 0.5 ? 0 : nextTarget;
     if (instant) {
       overflow = targetOverflow;
       cancelAnimation();
       apply(overflow);
+      pruneHidden();
       return;
     }
     if (Math.abs(targetOverflow - overflow) > 0.5) {
@@ -311,11 +350,13 @@ export function createCaptionView() {
         apply(overflow);
         return;
       }
-      moveTo(targetOverflow, { instant });
+      moveTo(targetOverflow, { instant: false });
+      if (!raf) pruneHidden();
     } else {
       overflow = targetOverflow;
       cancelAnimation();
       apply(overflow);
+      pruneHidden();
     }
   }
 
@@ -336,12 +377,16 @@ export function createCaptionView() {
     if (!track) {
       classes = nextClasses;
       buildDom();
+      const got = readLayout();
+      lineHeight = got.nextLineHeight;
+      maxHeight = got.nextMaxHeight;
+      width = got.nextWidth;
       rebuildSpans(nextText, nextCaret);
       measureRange(0);
+      overflowing = false;
       relayout({ reducedMotion, instant: true });
       return;
     }
-    let rebuilt = false;
     if (nextClasses !== classes) {
       classes = nextClasses;
       textEl.className = classes;
@@ -366,20 +411,19 @@ export function createCaptionView() {
           || Math.abs(got.nextMaxHeight - maxHeight) > 0.01
           || Math.abs(got.nextWidth - width) > 0.5;
         if (dimsChanged) {
-          lineHeight = got.nextLineHeight;
-          maxHeight = got.nextMaxHeight;
-          width = got.nextWidth;
-          measureRange(0);
-        } else {
-          measureRange(lastStart);
+          relayout({ reducedMotion, instant: true, rebuild: true });
+          return;
         }
+        measureRange(lastStart);
       } else {
         rebuildSpans(nextText, nextCaret);
-        rebuilt = true;
         measureRange(0);
+        overflowing = false;
+        relayout({ reducedMotion, instant: true });
+        return;
       }
     }
-    relayout({ reducedMotion, instant: rebuilt });
+    relayout({ reducedMotion, instant: false });
   }
 
   function destroy() {

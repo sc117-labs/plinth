@@ -45,6 +45,11 @@ test('caption fade is progressive per character, reaches zero for old lines and 
   assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 1, overflow: 15, lineHeight: 30 }), 0.5);
   assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 0, overflow: 15, lineHeight: 30 }), 0.5);
   assert.equal(captionCharOpacity({ lineIndex: 2, xFraction: 0, overflow: 15, lineHeight: 30 }), 1);
+  // After old lines are pruned the track sits at 0, but the top remaining line still keeps its
+  // character-by-character fade while the newest line stays fully readable.
+  assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 0, overflow: 0, lineHeight: 30, active: true }), 0);
+  assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 0.5, overflow: 0, lineHeight: 30, active: true }), 0.5);
+  assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 0, overflow: 0, lineHeight: 30, active: true }), 1);
 });
 
 test('tool chips belong to the turn that used them; running tools stay until they finish and the record keeps all tools', () => {
@@ -85,6 +90,29 @@ test('tool chips belong to the turn that used them; running tools stay until the
   assert.deepEqual(visibleTools(state).map((t) => t.id), ['t4'], 'a tool waiting for approval stays visible across a new user turn');
   reduceLiveEvent(state, { type: 'live.confirm.resolved', id: 'c1', status: 'declined' }, { now: 18 });
   assert.equal(visibleTools(state).length, 0);
+
+  // Backend ordering: local partial -> reply starts (displayed partial clears) -> tool begins ->
+  // asynchronous final transcript. The final belongs to the already-open user turn and must not
+  // start another one, or the tool chip would vanish without a new user turn.
+  {
+    const late = initialState();
+    reduceLiveEvent(late, { type: 'live.started', input_mode: 'omni' }, { now: 1 });
+    reduceLiveEvent(late, { type: 'live.transcript', role: 'user', final: false, text: '帮我查一下' }, { now: 2 });
+    assert.equal(late.turn, 1);
+    assert.equal(late.userTurnOpen, true);
+    reduceLiveEvent(late, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '好的' }] }, { now: 3 });
+    assert.equal(late.userPartial, '', 'the displayed partial clears when the reply starts');
+    assert.equal(late.userTurnOpen, true, 'the utterance is still the same user turn');
+    reduceLiveEvent(late, { type: 'response.tool_call.begin', tool_call_id: 'late-tool' }, { now: 4 });
+    reduceLiveEvent(late, { type: 'live.transcript', role: 'user', final: true, text: '帮我查一下' }, { now: 5 });
+    assert.equal(late.turn, 1, 'the late final of the same utterance does not start another turn');
+    assert.equal(late.userTurnOpen, false);
+    reduceLiveEvent(late, { type: 'live.tool.result', tool_call_id: 'late-tool', name: 'web_search', ok: true, summary: { status: 'ok' } }, { now: 6 });
+    assert.deepEqual(visibleTools(late).map((t) => t.id), ['late-tool'], 'the tool stays as the current turn chip after its result');
+    reduceLiveEvent(late, { type: 'live.transcript', role: 'user', final: false, text: '下一个问题' }, { now: 7 });
+    assert.equal(visibleTools(late).length, 0, 'the chip leaves on the next real user turn');
+    assert.equal(late.tools.length, 1);
+  }
 
   // A typed turn also starts a new turn and hides earlier finished tools.
   reduceLiveEvent(state, { type: 'response.tool_call.begin', tool_call_id: 't5' }, { now: 19 });
@@ -132,6 +160,10 @@ test('Live page and CSS: no stage/caption scrollbar, accessible non-live caption
   assert.match(captions, /instant \|\| reduced/);
   assert.match(captions, /m\.lineIndex < lastLine/);
   assert.match(captions, /raf && Math\.abs\(targetOverflow - prevTarget\) <= 0\.5/);
+  assert.match(captions, /function pruneHidden\(\)/);
+  assert.match(captions, /spans = spans\.slice\(cut\)/);
+  assert.match(captions, /const active = overflowing \|\| value > 0\.5/);
+  assert.match(screen, /const confirms = \$\('#live-cards', root\);[\s\S]*?paintAgentSettings\(root, call\.agents, call\.agentConnect\);[\s\S]*?view\.caption\?\.update\(caption, captionSpec\(state\)/);
 
   // Approval, confirm, agent and side-sheet scroll boxes are unchanged.
   assert.match(css, /\.live-confirms \{[^}]*max-height: 45vh[^}]*overflow-y: auto/);

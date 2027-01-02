@@ -80,6 +80,7 @@ export function initialState() {
     lastUnitMs: null,
     tools: [],
     turn: 0,
+    userTurnOpen: false,
     confirms: [],
     downloadProgress: {},
     bargeCount: 0,
@@ -160,6 +161,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.confirms = [];
     state.tools = [];
     state.turn = 0;
+    state.userTurnOpen = false;
     state.transcript = [];
     state.userPartial = '';
     state.currentText = '';
@@ -327,14 +329,21 @@ export function reduceLiveEvent(state, event, meta = {}) {
     const text = String(event.text ?? '').trim();
     if (event.role === 'user' || !event.role) {
       if (event.final) {
-        const hadPartial = !!state.userPartial;
+        // The utterance marker is separate from the displayed partial: the reply can start
+        // before the backend's asynchronous speech final arrives, and that final must not count
+        // the same user turn twice.
+        const hadOpen = !!state.userTurnOpen;
         state.userPartial = '';
+        state.userTurnOpen = false;
         if (text) {
-          if (!hadPartial) startUserTurn(state);
+          if (!hadOpen) startUserTurn(state);
           pushTranscript(state, text, false, null, { kind: 'user', user: true });
         }
       } else {
-        if (text && !state.userPartial) startUserTurn(state);
+        if (text && !state.userTurnOpen) {
+          startUserTurn(state);
+          state.userTurnOpen = true;
+        }
         state.userPartial = text;
       }
     }
