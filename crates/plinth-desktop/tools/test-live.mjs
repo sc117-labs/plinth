@@ -1392,6 +1392,38 @@ test('one-click setup: one primary button, one size line, one progress view, can
     assert.match(zhHtml, /更改版本或文件夹/);
     i18n.setLanguage('en');
 
+    // The size line adds the missing main model and only the companions still missing; a tier
+    // choice updates only the main-model part and keeps the companion estimate.
+    const withCompanions = setupStatus();
+    withCompanions.setup.model = {
+      ...withCompanions.setup.model,
+      bytes: 18391250208 + 3497163840,
+      main_bytes: 18391250208,
+      companions_bytes: 3497163840,
+      exact: false,
+      approx: true,
+      main_present: false,
+    };
+    const bothHtml = setupPanelHtml(setupView({ status: withCompanions, tier: '' }));
+    assert.match(bothHtml, /Model ~21\.9 GB/);
+    const reTiered = setupPanelHtml(setupView({ status: withCompanions, tier: 'Q3_K_M' }));
+    assert.match(reTiered, /Model ~19\.0 GB/);
+    const mainReused = setupStatus();
+    mainReused.setup.model = {
+      ...mainReused.setup.model,
+      bytes: 3497163840,
+      main_bytes: 0,
+      companions_bytes: 3497163840,
+      exact: false,
+      approx: true,
+      main_present: true,
+      main_tier: 'Q4_K_S',
+    };
+    const companionsOnly = setupPanelHtml(setupView({ status: mainReused, tier: '' }));
+    assert.match(companionsOnly, /Model ~3\.5 GB/);
+    assert.match(setupPanelHtml(setupView({ status: mainReused, tier: 'Q4_K_S' })), /Model ~3\.5 GB/);
+    assert.match(setupPanelHtml(setupView({ status: mainReused, tier: 'Q3_K_M' })), /Model ~19\.0 GB/);
+
     // Reuse: an installed engine/model and a compatible local Pi are left out of the line.
     const reused = setupStatus();
     reused.engine.component.installed = true;

@@ -95,8 +95,10 @@ export function setupView({ status, task: liveTask = null, tier = '', busy = fal
   let modelBytes = s?.model ? Number(s.model.bytes) || 0 : Number(tiers.find((x) => x.default)?.bytes ?? tiers[0]?.bytes) || 0;
   let modelExact = s?.model ? s.model.exact !== false && !s.model.approx : true;
   if (s?.model?.needed && tierChoice) {
-    modelBytes = Number(tierChoice.bytes) || 0;
-    modelExact = !!tierChoice.exact;
+    const companionsBytes = Number(s.model.companions_bytes) || 0;
+    const mainReused = !!s.model.main_present && s.model.main_tier === tierChoice.id;
+    modelBytes = (mainReused ? 0 : Number(tierChoice.bytes) || 0) + companionsBytes;
+    modelExact = !!tierChoice.exact && s.model.approx !== true;
   }
 
   const voiceSelected = status?.voices?.selected || status?.voices?.default || 'default';

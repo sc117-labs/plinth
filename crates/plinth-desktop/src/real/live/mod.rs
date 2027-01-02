@@ -206,7 +206,9 @@ pub async fn status(app: &Arc<App>) -> Value {
         }
         Some(loc) => {
             let missing = engine::model_layout_problems_for(&loc);
-            let selected = loc.file.clone().or_else(|| engine::model_path_of(&loc.dir));
+            // Only the selected variant's own main file counts here: never fall back to the
+            // original file when the abliterated choice has no file yet (or vice versa).
+            let selected = loc.file.clone();
             let installed = missing.is_empty() && selected.is_some();
             json!({
                 "installed": installed,
@@ -850,7 +852,7 @@ pub async fn start_with_options(
     let root = app.library_root().await;
     let model_loc = engine::locate_model(app, &root, layout.root.as_deref()).ok_or_else(|| coded("live_model_missing", ""))?;
     let model_dir = model_loc.dir.clone();
-    let model_path = model_loc.file.clone().or_else(|| engine::model_path_of(&model_dir)).ok_or_else(|| coded("live_model_missing", &model_dir.display().to_string()))?;
+    let model_path = model_loc.file.clone().or_else(|| engine::select_model_file_for(&model_dir, model_loc.variant)).ok_or_else(|| coded("live_model_missing", &model_dir.display().to_string()))?;
     let missing = engine::model_layout_problems_for(&model_loc);
     if !missing.is_empty() {
         return Err(coded("live_model_incomplete", &missing.join(", ")));
