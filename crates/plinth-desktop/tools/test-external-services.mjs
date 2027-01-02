@@ -87,7 +87,8 @@ test('the Settings card registers through the existing settings command with met
     'adding only saves settings through the existing patch path');
   assert.match(settings, /if \(extUrl && T\.extDraft\) extUrl\.value = T\.extDraft\.url;/);
   assert.match(settings, /if \(extProtocol && T\.extDraft\) extProtocol\.value = T\.extDraft\.protocol;/);
-  assert.match(settings, /try \{ S\.settings = await api\.settings\(\); \} catch \{/);
+  assert.match(settings, /try \{ await loadSettings\(\); \} catch \{/);
+  assert.match(settings, /import \{[^}]*\bloadSettings\b[^}]*\} from '\.\.\/store\.js'/);
 
   const remove = settings.slice(settings.indexOf("async 'ext-remove'"), settings.indexOf('// ---- the network check'));
   assert.ok(remove.length > 0, 'the remove action exists');

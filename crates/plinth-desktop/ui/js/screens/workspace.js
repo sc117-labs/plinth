@@ -1,6 +1,6 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
 import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml, tabBar, infoDialog } from '../util.js';
-import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf, loadSettings } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, defaultProfileFor, optionsText, engineName, buildText } from '../hub.js';
@@ -307,7 +307,7 @@ export const actions = {
     S.modelsFocus = row.id;
     go('models/downloaded');
   },
-  async 'hf-dismiss'(b) { try { await api.hfDismiss(b.dataset.repo); S.settings = await api.settings(); notify('refresh'); } catch (e) { toast(e.message, 'error'); } },
+  async 'hf-dismiss'(b) { try { await api.hfDismiss(b.dataset.repo); if (await loadSettings()) notify('refresh'); } catch (e) { toast(e.message, 'error'); } },
   async 'ws-retry-stop'(btn) {
     const retry = btn.dataset.retry;
     if (!retry || retry !== stopRetry(S.instance) || retrying === retry) return;

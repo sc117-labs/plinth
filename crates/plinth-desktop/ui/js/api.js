@@ -187,9 +187,11 @@ export const api = {
   instancesList: () => call('instances_list'),
   instanceNew: (req) => call('instance_new', req),
   instanceLogs: (alias, lines = 0) => call('instance_logs', { alias, lines }),
-  instancesStart: (alias) => call('instances_start', { alias }),
-  instancesStop: (alias) => call('instances_stop', { alias }),
-  instancesRestart: (alias) => call('instances_restart', { alias }),
+  // Lifecycle actions carry the listed library identity when the host supplies one; an older host ignores the extra
+  // fields and the store's scope guard still rejects stale buttons before they reach IPC.
+  instancesStart: (alias, library, libraryGeneration) => call('instances_start', { alias, ...(library ? { library } : {}), ...(libraryGeneration ? { library_generation: libraryGeneration } : {}) }),
+  instancesStop: (alias, library, libraryGeneration) => call('instances_stop', { alias, ...(library ? { library } : {}), ...(libraryGeneration ? { library_generation: libraryGeneration } : {}) }),
+  instancesRestart: (alias, library, libraryGeneration) => call('instances_restart', { alias, ...(library ? { library } : {}), ...(libraryGeneration ? { library_generation: libraryGeneration } : {}) }),
   instanceSetEngine: (alias, buildDir = null, followActive = false) => call('instance_set_engine', { alias, build_dir: buildDir ?? null, follow_active: !!followActive }),
   instanceLaunchUpdate: (alias, changes) => call('instance_launch_update', { alias, changes }),
   runLogs: (lines = 0, runDir = null) => call('run_logs', { lines, ...(runDir ? { run_dir: runDir } : {}) }),
