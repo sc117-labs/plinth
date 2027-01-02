@@ -3,7 +3,7 @@
 // while the newest line stays fully readable; reduced motion keeps the fade static; the chip
 // leaves when the next user turn starts while the record keeps it; cards keep their own scrolling.
 // It renders the real ui/ in Edge through ui-in-edge (no app process, no model, no real data root)
-// and writes the six zh dark/light screenshots into screenshots/live-captions.
+// and writes the zh dark/light orb and 117-chan screenshots into screenshots/live-captions.
 //   cd crates/plinth-desktop
 //   PLINTH_PLAYWRIGHT_FROM=<file next to node_modules with playwright-core> node tools/proof-live-captions.mjs
 import { mkdirSync } from 'node:fs';
@@ -125,11 +125,20 @@ async function geometry(page) {
       .map((el) => `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${typeof el.className === 'string' && el.className ? '.' + el.className.trim().split(/\s+/).join('.') : ''} ${el.clientHeight}/${el.scrollHeight}`);
     const captionCs = caption ? getComputedStyle(caption) : null;
     const centerCs = center ? getComputedStyle(center) : null;
+    const module = q('#live-orb-module');
+    const button = q('#live-orb');
+    const rings = [...(button?.querySelectorAll('.live-orb-ring') || [])].map((el) => ({
+      ...rect(el), transform: getComputedStyle(el).transform,
+    }));
+    const canvas = q('#live-avatar-canvas');
     return {
       viewport: { w: innerWidth, h: innerHeight },
+      avatar: stage?.dataset.avatar || '',
       stage: { ...rect(stage), scrollH: stage?.scrollHeight, clientH: stage?.clientHeight },
       center: { ...rect(center), scrollH: center?.scrollHeight, clientH: center?.clientHeight, overflowY: centerCs?.overflowY },
       dock: rect(dock), status: rect(status), sub: rect(sub), strip: rect(strip), typeInput: rect(typeInput),
+      orbModule: rect(module), orbButton: rect(button), rings, orbLvl: Number(button?.style.getPropertyValue('--lvl') || 0),
+      canvas: canvas ? { ...rect(canvas), visible: visible(canvas) } : null,
       caption: {
         ...rect(caption), scrollH: caption?.scrollHeight, clientH: caption?.clientHeight,
         overflowY: captionCs?.overflowY, maxHeight: captionCs?.maxHeight,
@@ -167,6 +176,33 @@ const check = (name, ok, detail = '') => {
   results.push({ name, ok });
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? `  -- ${detail}` : ''}`);
 };
+const inside = (inner, outer, slop = 1) => !!inner && !!outer
+  && inner.left >= outer.left - slop && inner.right <= outer.right + slop
+  && inner.top >= outer.top - slop && inner.bottom <= outer.bottom + slop;
+const intersects = (a, b, slop = 0.5) => !!a && !!b && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
+  && a.left < b.right - slop && a.right > b.left + slop && a.top < b.bottom - slop && a.bottom > b.top + slop;
+/** Why the orb/avatar rings are not whole, not inside the stage or touching text. */
+function ringIssues(g) {
+  const issues = [];
+  if (!g.orbButton || g.orbButton.w < 36 || g.orbButton.h < 36) issues.push(`button ${JSON.stringify(g.orbButton)}`);
+  if (!g.orbModule) issues.push('no module');
+  if (!inside(g.orbModule, g.center)) issues.push('module outside centre');
+  if (!inside(g.orbModule, g.stage)) issues.push('module outside stage');
+  if (!inside(g.orbButton, g.center)) issues.push('button outside centre');
+  if (!(g.orbLvl >= 0.95)) issues.push(`lvl ${g.orbLvl}`);
+  if (g.rings.length !== 2) issues.push(`rings ${g.rings.length}`);
+  if (g.avatar === 'chan' && (!g.canvas || !g.canvas.visible || g.canvas.w < 32)) issues.push('canvas missing');
+  const textRects = [['status', g.status], ['sub', g.sub], ['caption', g.caption], ['strip', g.strip], ['dock', g.dock], ...g.chips.map((c, i) => [`chip${i}`, c])];
+  const scales = g.rings.map((r) => Number((/matrix\(([-\d.]+)/.exec(r.transform) || [])[1] || 0));
+  if (!(Math.max(...scales) >= 1.7)) issues.push(`ring scales ${JSON.stringify(scales)}`);
+  for (const r of g.rings) {
+    if (!inside(r, g.orbModule)) issues.push(`ring outside module ${JSON.stringify(r)} module ${JSON.stringify(g.orbModule)}`);
+    if (!inside(r, g.center)) issues.push('ring outside centre');
+    if (!inside(r, g.stage)) issues.push('ring outside stage');
+    for (const [name, box] of textRects) if (intersects(r, box)) issues.push(`ring overlaps ${name}`);
+  }
+  return issues;
+}
 
 async function openPage(lang, theme, viewport = { width: 1280, height: 900 }, { reduced = false } = {}) {
   const ui = await openUi({ viewport, hash: '#/live', seed, seedArg: LIVE_STATUS });
@@ -214,6 +250,10 @@ for (const [label, lang, theme] of DISPLAYS) {
         && g.caption.ariaLive === null && g.caption.role === 'region',
         JSON.stringify({ chars: g.chars.count, end: g.caption.text.slice(-12), ariaLive: g.caption.ariaLive, role: g.caption.role }));
       check(`${tag}: speaking state is shown`, g.stageOrb === 'speaking', g.stageOrb);
+      const ringProblems = ringIssues(g);
+      check(`${tag}: the orb and its loudest rings stay whole inside the stage and clear of the text`,
+        g.avatar === 'orb' && ringProblems.length === 0,
+        ringProblems.join('; ') || JSON.stringify({ module: g.orbModule, rings: g.rings.map((r) => r.transform) }));
       const shot = path.join(out, `live-captions-${label}-${size}.png`);
       await page.screenshot({ path: shot });
       console.log(`     screenshot ${shot}`);
@@ -416,23 +456,36 @@ for (const [label, lang, theme] of DISPLAYS) {
   }
 }
 
-/* ---------- 5. 117-chan avatar still fits the call stage at all three sizes ---------- */
-{
-  const ui = await openPage('zh-CN', 'light', { width: 1000, height: 620 });
+/* ---------- 5. 117-chan stays whole and visible at all three sizes, zh dark and light ---------- */
+for (const [label, lang, theme] of DISPLAYS) {
+  const ui = await openPage(lang, theme);
   const { page } = ui;
   try {
     await page.evaluate(() => localStorage.setItem('plinth.live.avatar', 'chan'));
-    await ui.lang('zh-CN');
+    await ui.lang(lang);
+    await ui.theme(theme);
     await page.waitForSelector('.live-room[data-avatar="chan"]');
     await startCall(page, LONG_CAPTION);
     for (const [size, width, height] of SIZES) {
       await page.setViewportSize({ width, height });
-      await page.waitForTimeout(350);
+      await page.waitForTimeout(450);
       const g = await geometry(page);
-      check(`117-chan ${size}: stage fits with no scrollbar and chips stay above the input`,
-        g.center.overflowY === 'hidden' && g.scrollers.length === 0 && g.center.scrollH <= g.center.clientH + 1
-        && g.chips.length === 1 && g.chips.every((c) => c.bottom <= g.dock.top - 1),
-        JSON.stringify({ center: g.center, chips: g.chips, dock: g.dock, scrollers: g.scrollers }));
+      const tag = `117 ${label} ${size}`;
+      check(`${tag}: stage fits with no scrollbar and status/chips stay whole above the input`,
+        g.avatar === 'chan' && g.center.overflowY === 'hidden' && g.scrollers.length === 0
+        && g.center.scrollH <= g.center.clientH + 1
+        && g.status && g.status.bottom <= g.caption.top + 1
+        && g.chips.length === 1 && g.chips.every((c) => c.visible && c.bottom <= g.dock.top - 1
+          && c.x >= g.stage.x - 1 && c.right <= g.stage.right + 1)
+        && g.strip.bottom <= g.dock.top - 1
+        && g.typeInput && g.typeInput.h >= 30 && g.caption.overflowY === 'hidden',
+        JSON.stringify({ center: g.center, chips: g.chips, status: g.status, captionTop: g.caption.top, dock: g.dock, scrollers: g.scrollers }));
+      check(`${tag}: the 117 sprite and its loudest rings stay whole inside the stage and clear of the text`,
+        ringIssues(g).length === 0,
+        ringIssues(g).join('; ') || JSON.stringify({ module: g.orbModule, canvas: g.canvas, rings: g.rings.map((r) => r.transform) }));
+      const shot = path.join(out, `live-captions-117-${label}-${size}.png`);
+      await page.screenshot({ path: shot });
+      console.log(`     screenshot ${shot}`);
     }
   } finally {
     ui.done();

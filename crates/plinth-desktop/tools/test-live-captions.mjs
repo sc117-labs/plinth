@@ -144,14 +144,25 @@ test('Live page and CSS: no stage/caption scrollbar, accessible non-live caption
   assert.match(screen, /state\.tools\.slice\(-12\)\.map\(toolCardHtml\)/);
   assert.match(screen, /toolsCard\.hidden = !state\.tools\.length/);
 
-  // No scroll container on the call stage or caption; short windows get fewer lines and a smaller/hidden orb.
+  // No scroll container on the call stage or caption; short windows get fewer lines and a smaller
+  // but visible orb / 117 sprite (beside the status line at 400px). The orb module reserves the
+  // loudest ring and ripple extent around the button, and the 117 ring follows the sprite width.
   assert.match(css, /\.live-center \{[^}]*overflow: hidden/);
   assert.doesNotMatch(css, /\.live-center \{[^}]*overflow-y: auto/);
   assert.match(css, /\.live-caption \{[^}]*--live-caption-lines: 3[^}]*max-height: calc\(var\(--live-caption-lines\) \* 1\.6em\)[^}]*overflow: hidden/);
   assert.doesNotMatch(css, /\.live-caption \{[^}]*overflow-y: auto/);
   assert.match(css, /@media \(max-height: 700px\) \{[\s\S]*?\.live-caption \{ --live-caption-lines: 2;/);
-  assert.match(css, /@media \(max-height: 620px\) \{[\s\S]*?\.live-room[^{]*\.live-orb \{ width: 4rem; \}/);
-  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-orb-module \{ display: none; \}/);
+  assert.match(css, /\.live-room \{ --live-orb-size: clamp\(8\.5rem, 21vmin, 12rem\); --live-chan-width: 9rem; \}/);
+  assert.match(css, /\.live-orb-module \{ width: calc\(var\(--live-orb-size\) \* 1\.32\); height: calc\(var\(--live-orb-size\) \* 1\.32\); padding: calc\(var\(--live-orb-size\) \* 0\.16\); \}/);
+  assert.match(css, /\.live-orb-progress \{ inset: calc\(var\(--live-orb-size\) \* 0\.16\); width: auto; height: auto; \}/);
+  assert.match(css, /\.live-orb-ripple \{ inset: calc\(var\(--live-orb-size\) \* 0\.30\); \}/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb \{ width: var\(--live-chan-width\); \}/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb-ring \{ width: calc\(var\(--live-chan-width\) \* 0\.72\); height: calc\(var\(--live-chan-width\) \* 0\.72\); \}/);
+  assert.match(css, /@media \(max-height: 900px\) \{[\s\S]*?--live-orb-size: clamp\(7rem, 19vmin, 12rem\)/);
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room \{ --live-orb-size: 2\.625rem; --live-chan-width: 2\.5rem; \}/);
+  assert.match(css, /grid-template-areas: "\. orb info \." "caption caption caption caption" "strip strip strip strip";/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-type \{ display: flex; \}/);
+  assert.match(css, /\.live-room\[data-setup="true"\][^{]*\.live-orb-module \{ display: none; \}/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-caption-track, \.live-caption-char, \.live-caption \.caret \{ transition: none !important; animation: none !important; \}/);
   // Caption characters are spans and the text is appended in place instead of replacing the whole node.
   assert.match(captions, /span\.className = 'live-caption-char'/);

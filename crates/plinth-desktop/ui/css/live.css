@@ -563,31 +563,55 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 }
 
 
-/* The Live call stage never scrolls: short windows tighten the stage, shrink or hide the orb (the
-   117 sprite too) and keep fewer caption lines instead of adding a scrollbar. Approval, confirm
-   and agent cards keep their own scrolling boxes untouched above these rules. */
-@media (max-height: 820px) {
-  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(6rem, 18vmin, 10rem); }
-  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(6rem, 18vmin, 10rem); }
+/* The Live call stage never scrolls: short windows tighten the stage, keep the orb or 117 sprite
+   visible (small beside the status line at 400px high) and keep fewer caption lines instead of
+   adding a scrollbar. The orb module reserves the loudest ring and ripple extent around the
+   button, so the rings stay inside the stage and clear of the text. Approval, confirm and agent
+   cards keep their own scrolling boxes untouched above these rules. */
+.live-room { --live-orb-size: clamp(8.5rem, 21vmin, 12rem); --live-chan-width: 9rem; }
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: var(--live-orb-size); margin-block: 0; }
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-module { width: calc(var(--live-orb-size) * 1.32); height: calc(var(--live-orb-size) * 1.32); padding: calc(var(--live-orb-size) * 0.16); }
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-progress { inset: calc(var(--live-orb-size) * 0.16); width: auto; height: auto; }
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-ripple { inset: calc(var(--live-orb-size) * 0.30); }
+.live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: var(--live-chan-width); }
+.live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-ring { width: calc(var(--live-chan-width) * 0.72); height: calc(var(--live-chan-width) * 0.72); }
+@media (max-height: 900px) {
+  .live-room { --live-orb-size: clamp(7rem, 19vmin, 12rem); --live-chan-width: clamp(6.5rem, 15vmin, 9rem); }
+}
+@media (max-height: 860px) {
+  .live-caption { --live-caption-lines: 2; max-height: calc(var(--live-caption-lines) * 1.6em); }
+  .live-stage-main { gap: var(--space-8); }
   .live-info-stack { min-height: 7.5rem; }
 }
-@media (max-height: 700px) {
-  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(5rem, 16vmin, 7rem); }
-  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(5rem, 16vmin, 7rem); }
-  .live-stage-main { gap: var(--space-8); }
-  .live-info-stack { min-height: 6.5rem; }
+@media (max-height: 820px) {
+  .live-room { --live-orb-size: clamp(5rem, 12.5vmin, 7rem); --live-chan-width: clamp(4.5rem, 11vmin, 6rem); }
 }
-@media (max-height: 620px) {
-  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: 4rem; }
-  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: 4rem; }
-  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-ring { width: calc(4rem * 0.72); height: calc(4rem * 0.72); }
+@media (max-height: 700px) {
+  .live-room { --live-orb-size: clamp(4rem, 11vmin, 6rem); --live-chan-width: clamp(3.75rem, 9.5vmin, 5rem); }
+  .live-info-stack { min-height: 3.5rem; }
 }
 @media (max-height: 500px) {
-  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-module { display: none; }
-  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-stage-main { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); width: 100%; margin-block: auto; }
+  .live-room { --live-orb-size: 2.625rem; --live-chan-width: 2.5rem; }
   .live-room:not([data-setup="true"]) .live-stage-sub { display: none; }
   .live-info-stack { min-height: 0; }
   .live-stage-main { gap: var(--space-2); }
   .live-tool-strip { gap: var(--space-4); }
   .live-tool-chip { padding: var(--space-2) var(--space-8); }
+  .live-room[data-setup="true"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-module { display: none; }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-type { display: flex; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-stage-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto minmax(0, 1fr);
+    grid-template-areas: ". orb info ." "caption caption caption caption" "strip strip strip strip";
+    align-items: center;
+    justify-items: center;
+    column-gap: var(--space-8);
+    row-gap: var(--space-2);
+    width: 100%;
+    margin-block: auto;
+  }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-orb-module { grid-area: orb; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-info-stack { grid-area: info; width: auto; max-width: 100%; min-height: 0; justify-items: center; align-content: center; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-caption { grid-area: caption; width: 100%; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-tool-strip { grid-area: strip; }
 }
