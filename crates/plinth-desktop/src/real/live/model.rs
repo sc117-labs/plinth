@@ -763,19 +763,23 @@ fn place_shared_companions(root: &Path, dir: &Path, plan: &LiveModelPlan) -> Res
             continue;
         }
         let target = dir.join(path);
-        let valid = match sha.as_deref() {
-            Some(sha) => verify_existing_file(root, &target, *size, sha),
-            None => std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == *size),
+        let matches = |path: &Path| match sha.as_deref() {
+            Some(sha) => verify_existing_file(root, path, *size, sha),
+            None => std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size),
         };
-        if valid {
+        if matches(&target) {
             continue;
         }
+        // A compact-layout companion (`audio/...` without the repository's `Q8_0/` prefix) that
+        // reuse_existing_with_dirs already verified is usable as-is by staging; no prefixed link or
+        // shared source is needed for it.
+        if let Some(rel) = plan.stage_prefix.as_deref().and_then(|prefix| path.strip_prefix(prefix)) {
+            if matches(&dir.join(rel)) {
+                continue;
+            }
+        }
         let from = source_dir.join(path);
-        let from_valid = match sha.as_deref() {
-            Some(sha) => verify_existing_file(root, &from, *size, sha),
-            None => std::fs::metadata(&from).is_ok_and(|m| m.is_file() && m.len() == *size),
-        };
-        if !from_valid {
+        if !matches(&from) {
             return Err(format!("{path}: verified shared companion is missing at {}", from.display()));
         }
         if target.exists() {
@@ -984,6 +988,35 @@ mod tests {
         assert_eq!(std::fs::read(target.join(comp_rel)).unwrap(), comp_bytes);
         assert_eq!(std::fs::read(&comp_path).unwrap(), comp_bytes, "the shared source stays untouched");
         assert!(fit_dir.join(comp_rel).is_file());
+    }
+
+    #[test]
+    fn staged_compact_companion_is_accepted_without_a_prefixed_source() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let target = model_dir_for_repo(root, ABLITERATED_FIT_MODEL_REPO, ABLITERATED_FIT_MODEL_REVISION);
+        let rel = "audio/MiniCPM-o-5_5-audio-Q8_0.gguf";
+        let bytes = b"compact-q8-audio";
+        let sha = plinth_core::hash::sha256_bytes(bytes);
+        std::fs::create_dir_all(target.join("audio")).unwrap();
+        std::fs::write(target.join(rel), bytes).unwrap();
+        let plan = LiveModelPlan {
+            repo: ABLITERATED_FIT_MODEL_REPO.into(),
+            revision: ABLITERATED_FIT_MODEL_REVISION.into(),
+            source: "huggingface".into(),
+            files: vec![
+                (ABLITERATED_FIT_MODEL_FILE.into(), 1, Some("aa".repeat(32))),
+                (format!("Q8_0/{rel}"), bytes.len() as u64, Some(sha)),
+            ],
+            total_bytes: 1 + bytes.len() as u64,
+            main_file: ABLITERATED_FIT_MODEL_FILE.into(),
+            record_key: None,
+            stage_prefix: Some(Q8_PREFIX.into()),
+            variant: ModelVariant::Abliterated,
+            companion_source: Some((FIT_MODEL_REPO.into(), FIT_MODEL_REVISION.into())),
+        };
+        place_shared_companions(root, &target, &plan).expect("verified compact companion needs no shared prefixed source");
+        assert_eq!(std::fs::read(target.join(rel)).unwrap(), bytes);
     }
 
     #[test]
