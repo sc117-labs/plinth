@@ -1,0 +1,131 @@
+shot llama_cpp-zh-dark.png
+PASS  llama_cpp zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  llama_cpp zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  llama_cpp zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  llama_cpp zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  llama_cpp zh-CN dark 1280x900: controls in a row align  -- []
+PASS  llama_cpp zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  llama_cpp zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  llama_cpp zh-CN dark 1280x900: layout row audit
+PASS  llama_cpp zh-CN dark 1280x900: one-line labels fit (en)
+shot strata-zh-dark.png
+PASS  strata zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  strata zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  strata zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  strata zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  strata zh-CN dark 1280x900: controls in a row align  -- []
+PASS  strata zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  strata zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  strata zh-CN dark 1280x900: layout row audit
+PASS  strata zh-CN dark 1280x900: one-line labels fit (en)
+shot polystrata-zh-dark.png
+PASS  polystrata zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  polystrata zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  polystrata zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  polystrata zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  polystrata zh-CN dark 1280x900: controls in a row align  -- []
+PASS  polystrata zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  polystrata zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  polystrata zh-CN dark 1280x900: layout row audit
+PASS  polystrata zh-CN dark 1280x900: one-line labels fit (en)
+shot basalt-zh-dark.png
+PASS  basalt zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  basalt zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  basalt zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  basalt zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  basalt zh-CN dark 1280x900: controls in a row align  -- []
+PASS  basalt zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  basalt zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  basalt zh-CN dark 1280x900: layout row audit
+PASS  basalt zh-CN dark 1280x900: one-line labels fit (en)
+shot basalt_ada-zh-dark.png
+PASS  basalt_ada zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  basalt_ada zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  basalt_ada zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  basalt_ada zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  basalt_ada zh-CN dark 1280x900: controls in a row align  -- []
+PASS  basalt_ada zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  basalt_ada zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  basalt_ada zh-CN dark 1280x900: layout row audit
+PASS  basalt_ada zh-CN dark 1280x900: one-line labels fit (en)
+shot ninfer-zh-dark.png
+PASS  ninfer zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  ninfer zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  ninfer zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  ninfer zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  ninfer zh-CN dark 1280x900: controls in a row align  -- []
+PASS  ninfer zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  ninfer zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  ninfer zh-CN dark 1280x900: layout row audit
+PASS  ninfer zh-CN dark 1280x900: one-line labels fit (en)
+shot kvmem-zh-dark.png
+PASS  kvmem zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  kvmem zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  kvmem zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  kvmem zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  kvmem zh-CN dark 1280x900: controls in a row align  -- []
+PASS  kvmem zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  kvmem zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  kvmem zh-CN dark 1280x900: layout row audit
+PASS  kvmem zh-CN dark 1280x900: one-line labels fit (en)
+shot llama_cpp-en-light.png
+PASS  llama.cpp en light 1280x900: only supported options are rendered  -- extra= missing=
+PASS  llama.cpp en light 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  llama.cpp en light 1280x900: at most one short line under every option  -- max=1
+PASS  llama.cpp en light 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  llama.cpp en light 1280x900: controls in a row align  -- []
+PASS  llama.cpp en light 1280x900: option labels keep one row height  -- [36]
+PASS  llama.cpp en light 1280x900: no horizontal overflow  -- 0
+PASS  llama.cpp en light 1280x900: layout row audit
+PASS  llama.cpp en light 1280x900: one-line labels fit (en)
+shot llama_cpp-720x400-zh-dark.png
+PASS  llama.cpp zh-CN dark 720x400: only supported options are rendered  -- extra= missing=
+PASS  llama.cpp zh-CN dark 720x400: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  llama.cpp zh-CN dark 720x400: at most one short line under every option  -- max=1
+PASS  llama.cpp zh-CN dark 720x400: no self-repeating apply card while nothing is running  -- false
+PASS  llama.cpp zh-CN dark 720x400: controls in a row align  -- []
+PASS  llama.cpp zh-CN dark 720x400: option labels keep one row height  -- [36]
+PASS  llama.cpp zh-CN dark 720x400: no horizontal overflow  -- 0
+PASS  llama.cpp zh-CN dark 720x400: layout row audit
+PASS  llama.cpp zh-CN dark 720x400: one-line labels fit (en)
+PASS  llama.cpp 720x400: keyboard reaches every visible control in order  -- expected 13: tab-1,tab-2,tab-3,tab-4,tab-5,tab-6,tab-7,tab-8,tab-9,tab-10,tab-11,tab-12,tab-13 | saw 13: tab-1,tab-2,tab-3,tab-4,tab-5,tab-6,tab-7,tab-8,tab-9,tab-10,tab-11,tab-12,tab-13
+PASS  llama.cpp 720x400: save bar stays inside the window  -- {"visible":true,"bottom":366,"inner":400}
+PASS  llama_cpp two long GPU names zh-CN dark: two GPU cards are shown  -- {"missing":false,"count":2,"columns":1,"listWidth":293,"paramWidth":293,"rows":[{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}],"applyCard":false,"horiz
+PASS  llama_cpp two long GPU names zh-CN dark: GPU rows use the column width  -- {"columns":1,"param":293,"list":293,"widths":[293,293]}
+PASS  llama_cpp two long GPU names zh-CN dark: long GPU names wrap within the column without clipping  -- [{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}]
+PASS  llama_cpp two long GPU names zh-CN dark: the apply card stays hidden while nothing runs  -- false
+PASS  strata two long GPU names zh-CN dark: two GPU cards are shown  -- {"missing":false,"count":2,"columns":1,"listWidth":293,"paramWidth":293,"rows":[{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}],"applyCard":false,"horiz
+PASS  strata two long GPU names zh-CN dark: GPU rows use the column width  -- {"columns":1,"param":293,"list":293,"widths":[293,293]}
+PASS  strata two long GPU names zh-CN dark: long GPU names wrap within the column without clipping  -- [{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}]
+PASS  strata two long GPU names zh-CN dark: the apply card stays hidden while nothing runs  -- false
+PASS  polystrata two long GPU names zh-CN dark: two GPU cards are shown  -- {"missing":false,"count":2,"columns":1,"listWidth":293,"paramWidth":293,"rows":[{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}],"applyCard":false,"horiz
+PASS  polystrata two long GPU names zh-CN dark: GPU rows use the column width  -- {"columns":1,"param":293,"list":293,"widths":[293,293]}
+PASS  polystrata two long GPU names zh-CN dark: long GPU names wrap within the column without clipping  -- [{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}]
+PASS  polystrata two long GPU names zh-CN dark: the apply card stays hidden while nothing runs  -- false
+shot basalt-gpus-two-cards-zh-dark.png
+PASS  basalt two long GPU names zh-CN dark: two GPU cards are shown  -- {"missing":false,"count":2,"columns":1,"listWidth":293,"paramWidth":293,"rows":[{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}],"applyCard":false,"horiz
+PASS  basalt two long GPU names zh-CN dark: GPU rows use the column width  -- {"columns":1,"param":293,"list":293,"widths":[293,293]}
+PASS  basalt two long GPU names zh-CN dark: long GPU names wrap within the column without clipping  -- [{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}]
+PASS  basalt two long GPU names zh-CN dark: the apply card stays hidden while nothing runs  -- false
+PASS  basalt_ada two long GPU names zh-CN dark: two GPU cards are shown  -- {"missing":false,"count":2,"columns":1,"listWidth":293,"paramWidth":293,"rows":[{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}],"applyCard":false,"horiz
+PASS  basalt_ada two long GPU names zh-CN dark: GPU rows use the column width  -- {"columns":1,"param":293,"list":293,"widths":[293,293]}
+PASS  basalt_ada two long GPU names zh-CN dark: long GPU names wrap within the column without clipping  -- [{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}]
+PASS  basalt_ada two long GPU names zh-CN dark: the apply card stays hidden while nothing runs  -- false
+PASS  ninfer two long GPU names zh-CN dark: two GPU cards are shown  -- {"missing":false,"count":2,"columns":1,"listWidth":293,"paramWidth":293,"rows":[{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}],"applyCard":false,"horiz
+PASS  ninfer two long GPU names zh-CN dark: GPU rows use the column width  -- {"columns":1,"param":293,"list":293,"widths":[293,293]}
+PASS  ninfer two long GPU names zh-CN dark: long GPU names wrap within the column without clipping  -- [{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}]
+PASS  ninfer two long GPU names zh-CN dark: the apply card stays hidden while nothing runs  -- false
+PASS  kvmem two long GPU names zh-CN dark: two GPU cards are shown  -- {"missing":false,"count":2,"columns":1,"listWidth":293,"paramWidth":293,"rows":[{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}],"applyCard":false,"horiz
+PASS  kvmem two long GPU names zh-CN dark: GPU rows use the column width  -- {"columns":1,"param":293,"list":293,"widths":[293,293]}
+PASS  kvmem two long GPU names zh-CN dark: long GPU names wrap within the column without clipping  -- [{"text":"显卡 0：NVIDIA GeForce RTX 5080 Laptop GPU，16.0 GB","width":293,"lines":2,"overflow":false},{"text":"显卡 1：NVIDIA GeForce RTX 4070 Laptop GPU，8.0 GB","width":293,"lines":2,"overflow":false}]
+PASS  kvmem two long GPU names zh-CN dark: the apply card stays hidden while nothing runs  -- false
+PASS  basalt zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
+PASS  basalt zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
+PASS  basalt zh-CN dark 1280x900: at most one short line under every option  -- max=1
+PASS  basalt zh-CN dark 1280x900: no self-repeating apply card while nothing is running  -- false
+PASS  basalt zh-CN dark 1280x900: controls in a row align  -- []
+PASS  basalt zh-CN dark 1280x900: option labels keep one row height  -- [36]
+PASS  basalt zh-CN dark 1280x900: no horizontal overflow  -- 0
+PASS  basalt zh-CN dark 1280x900: layout row audit
+PASS  basalt zh-CN dark 1280x900: one-line labels fit (en)
+PASS  basalt cache precision: one short line, details in the info popover  -- {"why":["更省显存，质量略降"],"notes":0,"info":true,"popoverText":"<p class=\"info-line\"><svg class=\"icon sm\" aria-hidden=\"true\" focusable=\"false\"><use href=\"vendor/sprite.svg#i-info\"></use></svg><span>Basalt 读取配置里的 `kv`；默认 fp16</span></p><p class=\"info-line\"><svg class=\"icon sm\" aria-hidden=\"t
