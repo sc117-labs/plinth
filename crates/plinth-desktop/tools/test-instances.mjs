@@ -1017,3 +1017,45 @@ test('resetting one field keeps an unsaved draft of another field', async () => 
     globalThis.window.__TAURI__.core.invoke = real;
   }
 });
+
+
+test('an extra-argument override shows its effective value separately and a reset says it still wins', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const row = LAUNCH_ROW();
+  row.launch_overrides = ['context', 'threads'];
+  row.launch_fields = row.launch_fields.map((f) => f.key === 'threads'
+    ? { ...f, instance: 6, model: null, effective: 4, explicit: true, saved_overridden: true, extra_override: 4, overridden: true }
+    : f);
+  const calls = [];
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      for (const c of args.req.changes) {
+        const f = row.launch_fields.find((x) => x.key === c.field);
+        if (f) { f.instance = c.value; f.saved_overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model); }
+        if (c.field === 'threads') { f.effective = 4; row.launch_overrides = row.launch_fields.filter((x) => x.overridden).map((x) => x.key); }
+      }
+      return { schema: 1, updated: true };
+    }
+    if (cmd === 'instances_list') return { schema: 1, instances: [row], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [row] });
+    const out = html();
+    assert.ok(out.includes(esc(t('instances.launch_chip_extra', { field: t('params.threads'), value: '4', model: t('instances.launch_not_set') }))), 'the row chip names the extra-argument override and its effective value');
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    const dlg = launchDlg.innerHTML;
+    assert.ok(dlg.includes(esc(t('instances.launch_extra_effective', { value: '4' }))), 'the dialog shows the value the extra argument will really use');
+    assert.ok(dlg.includes(esc(t('instances.launch_extra_override'))), 'and distinguishes the extra-argument override from the instance override');
+    assert.match(dlg, /data-il-field="threads"[^>]*value="6"/, 'the saved structured value stays visible and editable separately');
+    await screen.actions['il-use-default']({ dataset: { field: 'threads' } });
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'threads', value: null }] });
+    assert.ok(launchDlg.innerHTML.includes(esc(t('instances.launch_reset_extra_still', { value: '4' }))), 'the reset notice says the extra argument still overrides the field');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});

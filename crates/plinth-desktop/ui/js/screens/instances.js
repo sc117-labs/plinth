@@ -195,7 +195,8 @@ function rowHtml(row) {
   const overrides = row.launch_overrides || [];
   const overrideChips = overrides.map((fieldKey) => {
     const f = fields.find((x) => x.key === fieldKey) || { key: fieldKey, effective: null, model: null };
-    return `<span class="chip sand ins-launch-chip" data-field="${esc(fieldKey)}">${ico('edit', true)}${esc(t('instances.launch_chip', { field: fieldLabel(fieldKey), value: fieldValueText(fieldKey, f.effective), model: fieldValueText(fieldKey, f.model) }))}</span>`;
+    const key = hasExtraOverride(f) ? 'instances.launch_chip_extra' : 'instances.launch_chip';
+    return `<span class="chip sand ins-launch-chip" data-field="${esc(fieldKey)}">${ico('edit', true)}${esc(t(key, { field: fieldLabel(fieldKey), value: fieldValueText(fieldKey, f.effective), model: fieldValueText(fieldKey, f.model) }))}</span>`;
   }).join('');
   const activeVersion = bs.active_version || bs.active || '';
   const switchBuild = bs.behind && bs.active_build_dir
@@ -324,6 +325,10 @@ function launchRow() {
 function launchCurrentValue(field) {
   return field.instance === undefined ? null : field.instance;
 }
+/** Whether the saved structured value differs from the model default (older fixtures may omit the flag). */
+const savedOverridden = (field) => (field.saved_overridden === undefined ? !!field.overridden : !!field.saved_overridden);
+/** Whether a person's own extra argument decides this field (the launcher lets that value win). */
+const hasExtraOverride = (field) => field.extra_override !== null && field.extra_override !== undefined;
 
 /** Parses one draft input back to its JSON value. Only the field it belongs to is validated here;
  *  the backend validates the whole record again before anything is written. */
@@ -393,14 +398,15 @@ function launchInputHtml(field, row) {
 function launchDialogHtml(row) {
   const fields = row.launch_fields || [];
   const editable = canEditLaunch(row);
-  const overridable = fields.filter((f) => f.overridden && row.launch_defaults);
+  const overridable = fields.filter((f) => savedOverridden(f) && row.launch_defaults);
   const rows = fields.map((f) => {
-    const canReset = !!row.launch_defaults && f.overridden && editable;
-    const chip = f.overridden ? `<span class="badge sand plain ins-launch-override">${ico('edit', true)}${esc(t('instances.launch_override'))}</span>` : '';
+    const canReset = !!row.launch_defaults && savedOverridden(f) && editable;
+    const chip = `${savedOverridden(f) ? `<span class="badge sand plain ins-launch-override">${ico('edit', true)}${esc(t('instances.launch_override'))}</span>` : ''}${hasExtraOverride(f) ? `<span class="badge sand plain ins-launch-extra-override">${ico('warning', true)}${esc(t('instances.launch_extra_override'))}</span>` : ''}`;
+    const extra = hasExtraOverride(f) ? `<span class="chip sand ins-launch-extra">${ico('warning', true)}${esc(t('instances.launch_extra_effective', { value: fieldValueText(f.key, f.effective) }))}</span>` : '';
     return `<div class="ins-launch-line${f.overridden ? ' is-override' : ''}" data-field="${esc(f.key)}">
       <span class="ins-launch-name"><span class="t-item">${esc(fieldLabel(f.key))}</span>${chip}</span>
       <span class="t-meta mono ins-launch-model" data-role="model-value" data-col="${esc(t('instances.launch_model_default'))}">${esc(fieldValueText(f.key, f.model))}</span>
-      <span class="ins-launch-use" data-col="${esc(t('instances.launch_will_use'))}">${launchInputHtml(f, row)}</span>
+      <span class="ins-launch-use" data-col="${esc(t('instances.launch_will_use'))}">${extra}${launchInputHtml(f, row)}</span>
       <span class="ins-launch-line-actions"><button class="btn btn-outline sm" type="button" data-action="il-use-default" data-field="${esc(f.key)}"${canReset ? '' : ' aria-disabled="true"'}>${ico('reset', true)}${esc(t('instances.launch_use_default'))}</button></span>
     </div>`;
   }).join('');
@@ -705,12 +711,16 @@ export const actions = {
     if (!field || !row.launch_defaults || !field.overridden || !canEditLaunch(row)) return;
     const value = field.model === undefined ? null : field.model;
     const before = launchCurrentValue(field);
-    await applyLaunchChanges([{ field: fieldKey, value }], [{ field: fieldKey, value: before }], t('instances.launch_reset_one', { field: fieldLabel(fieldKey) }));
+    const note = hasExtraOverride(field)
+      ? t('instances.launch_reset_extra_still', { value: fieldValueText(fieldKey, field.extra_override) })
+      : t('instances.launch_reset_one', { field: fieldLabel(fieldKey) });
+    await applyLaunchChanges([{ field: fieldKey, value }], [{ field: fieldKey, value: before }], note);
   },
   async 'il-use-all'() {
     const row = launchRow();
     if (!row || L.busy || L.scope !== instancesScopeToken() || !row.launch_defaults || !canEditLaunch(row)) return;
-    const fields = (row.launch_fields || []).filter((f) => f.overridden);
+    const allFields = row.launch_fields || [];
+    const fields = allFields.filter((f) => savedOverridden(f));
     const changes = [];
     const undoChanges = [];
     for (const f of fields) {
@@ -719,7 +729,10 @@ export const actions = {
       undoChanges.push({ field: f.key, value: launchCurrentValue(f) });
     }
     if (!changes.length) { toast(t('instances.launch_no_change'), 'info'); return; }
-    await applyLaunchChanges(changes, undoChanges, t('instances.launch_reset_all', { count: changes.length }));
+    const note = allFields.some(hasExtraOverride)
+      ? t('instances.launch_reset_all_extra')
+      : t('instances.launch_reset_all', { count: changes.length });
+    await applyLaunchChanges(changes, undoChanges, note);
   },
   async 'il-undo'() {
     const undo = L.undo;

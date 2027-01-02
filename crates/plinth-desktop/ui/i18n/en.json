@@ -5257,5 +5257,11 @@
   "settings.diagnostics_include": "Includes",
   "settings.diagnostics_bytes": "{bytes} bytes",
   "instances.field_mtp": "MTP",
-  "params.vision_max_tokens": "Image tokens per picture"
+  "params.vision_max_tokens": "Image tokens per picture",
+  "instances.launch_extra_override": "Extra-argument override",
+  "instances.launch_extra_effective": "Extra args: {value}",
+  "instances.launch_chip_extra": "{field} {value} · extra args · model {model}",
+  "instances.launch_saved_value": "Saved value",
+  "instances.launch_reset_extra_still": "Saved value reset; extra arguments still use {value}",
+  "instances.launch_reset_all_extra": "Saved values reset; extra arguments still override some fields"
 }

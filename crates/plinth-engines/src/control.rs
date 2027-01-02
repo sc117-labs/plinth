@@ -723,7 +723,7 @@ pub(crate) fn extra_context(extra: &[String]) -> Option<&str> {
     last_option(extra, &["--max-context", "--max-ctx"])
 }
 
-fn last_option<'a>(extra: &'a [String], flags: &[&str]) -> Option<&'a str> {
+pub(crate) fn last_option<'a>(extra: &'a [String], flags: &[&str]) -> Option<&'a str> {
     let mut out = None;
     let mut i = 0;
     while i < extra.len() {

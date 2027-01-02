@@ -794,16 +794,17 @@ fn row_with_state(inst: &Instances, def: &Instance, live: Option<&RegistryInstan
     let mut r = row(def, live);
     r["build_state"] = build_state(&inst.library, def);
     let instance_snapshot = launch_snapshot(&def.launch);
+    let extra = plinth_engines::instances::extra_argument_overrides(def.engine.id, &def.launch.extra_args);
     match model_launch_snapshot(inst, def) {
         Ok(model) => {
-            let (fields, overrides) = launch_fields(&instance_snapshot, Some(&model));
+            let (fields, overrides) = launch_fields(&instance_snapshot, Some(&model), Some(&extra));
             r["launch_defaults"] = model;
             r["launch_fields"] = Value::Array(fields);
             r["launch_overrides"] = json!(overrides);
             r["launch_defaults_error"] = Value::Null;
         }
         Err(error) => {
-            let (fields, overrides) = launch_fields(&instance_snapshot, None);
+            let (fields, overrides) = launch_fields(&instance_snapshot, None, Some(&extra));
             r["launch_defaults"] = Value::Null;
             r["launch_fields"] = Value::Array(fields);
             r["launch_overrides"] = json!(overrides);
@@ -930,7 +931,11 @@ fn model_launch_snapshot(inst: &Instances, def: &Instance) -> Result<Value, Stri
 /// what a start really uses (the instance's file says what it says); `overridden` is true when
 /// the value in effect differs from the model page's value - including when the instance has
 /// nothing set and the model page has one. `explicit` tells whether the instance names a value.
-fn launch_fields(instance: &Value, model: Option<&Value>) -> (Vec<Value>, Vec<String>) {
+fn launch_fields(
+    instance: &Value,
+    model: Option<&Value>,
+    extra: Option<&std::collections::BTreeMap<String, Value>>,
+) -> (Vec<Value>, Vec<String>) {
     let empty = Value::Null;
     let has_model = model.is_some();
     let model = model.unwrap_or(&empty);
@@ -953,20 +958,25 @@ fn launch_fields(instance: &Value, model: Option<&Value>) -> (Vec<Value>, Vec<St
     for (key, kind, always) in fixed {
         let raw_i = instance.get(key).cloned().unwrap_or(Value::Null);
         let raw_m = model.get(key).cloned().unwrap_or(Value::Null);
-        let i = if key == "extra_args" && raw_i.is_null() { json!([]) } else { raw_i };
+        let saved = if key == "extra_args" && raw_i.is_null() { json!([]) } else { raw_i };
         let m = if key == "extra_args" && raw_m.is_null() { json!([]) } else { raw_m };
-        let overridden = has_model && i != m;
-        let explicit = if always { true } else { !i.is_null() };
+        let extra_value = extra.and_then(|e| e.get(key)).cloned();
+        let effective = extra_value.clone().unwrap_or_else(|| saved.clone());
+        let saved_overridden = has_model && saved != m;
+        let overridden = saved_overridden || extra_value.is_some() || (has_model && effective != m);
+        let explicit = if always { true } else { !saved.is_null() } || extra_value.is_some();
         if overridden {
             overrides.push(key.to_string());
         }
         fields.push(json!({
             "key": key,
             "kind": kind,
-            "instance": i,
+            "instance": saved,
             "model": m,
-            "effective": i,
+            "effective": effective,
             "explicit": explicit,
+            "saved_overridden": saved_overridden,
+            "extra_override": extra_value.unwrap_or(Value::Null),
             "overridden": overridden,
             "editable": true,
         }));
@@ -979,22 +989,34 @@ fn launch_fields(instance: &Value, model: Option<&Value>) -> (Vec<Value>, Vec<St
             }
         }
     }
+    if let Some(extra) = extra {
+        for key in extra.keys() {
+            if let Some(k) = key.strip_prefix("tuning.") {
+                tuning_keys.push(k.to_string());
+            }
+        }
+    }
     tuning_keys.sort();
     tuning_keys.dedup();
     for k in tuning_keys {
-        let i = instance.get("tuning").and_then(|t| t.get(&k)).cloned().unwrap_or(Value::Null);
+        let saved = instance.get("tuning").and_then(|t| t.get(&k)).cloned().unwrap_or(Value::Null);
         let m = model.get("tuning").and_then(|t| t.get(&k)).cloned().unwrap_or(Value::Null);
-        let overridden = has_model && i != m;
+        let extra_value = extra.and_then(|e| e.get(&format!("tuning.{k}"))).cloned();
+        let effective = extra_value.clone().unwrap_or_else(|| saved.clone());
+        let saved_overridden = has_model && saved != m;
+        let overridden = saved_overridden || extra_value.is_some() || (has_model && effective != m);
         if overridden {
             overrides.push(format!("tuning.{k}"));
         }
         fields.push(json!({
             "key": format!("tuning.{k}"),
             "kind": "json",
-            "instance": i,
+            "instance": saved,
             "model": m,
-            "effective": i,
-            "explicit": !i.is_null(),
+            "effective": effective,
+            "explicit": !saved.is_null() || extra_value.is_some(),
+            "saved_overridden": saved_overridden,
+            "extra_override": extra_value.unwrap_or(Value::Null),
             "overridden": overridden,
             "editable": false,
         }));
@@ -1588,13 +1610,25 @@ mod tests {
         assert!(snap["tuning"].get("flash_attn").is_none());
         // A model default of 4 threads leaves this instance visibly overriding it with 8.
         let model = json!({ "preset": "balanced", "context": null, "devices": "auto", "gpu_layers": null, "n_cpu_moe": null, "cache_type": null, "flash_attn": null, "batch_size": null, "threads": 4, "embedding": false, "mtp": false, "extra_args": [], "tuning": {} });
-        let (fields, overrides) = launch_fields(&snap, Some(&model));
+        let (fields, overrides) = launch_fields(&snap, Some(&model), None);
         let threads = fields.iter().find(|f| f["key"] == "threads").unwrap();
         assert_eq!(threads["instance"], 8);
         assert_eq!(threads["effective"], 8);
         assert_eq!(threads["model"], 4);
         assert_eq!(threads["overridden"], true);
         assert_eq!(threads["explicit"], true);
+        assert!(overrides.iter().any(|k| k == "threads"));
+        // Extra arguments win over the saved structured value and are kept separate from it.
+        let saved = launch_snapshot(&LaunchParams { threads: Some(6), extra_args: vec!["--threads".into(), "4".into()], ..Default::default() });
+        let extra = plinth_engines::instances::extra_argument_overrides(EngineId::Polystrata, &["--threads".to_string(), "4".to_string()]);
+        let model6 = json!({ "preset": "balanced", "context": null, "devices": "auto", "gpu_layers": null, "n_cpu_moe": null, "cache_type": null, "flash_attn": null, "batch_size": null, "threads": 6, "embedding": false, "mtp": false, "extra_args": [], "tuning": {} });
+        let (fields, overrides) = launch_fields(&saved, Some(&model6), Some(&extra));
+        let threads = fields.iter().find(|f| f["key"] == "threads").unwrap();
+        assert_eq!(threads["instance"], 6, "the saved structured value is kept separate");
+        assert_eq!(threads["effective"], 4, "the extra argument is what will really run");
+        assert_eq!(threads["extra_override"], 4);
+        assert_eq!(threads["saved_overridden"], false, "the saved value equals the model default");
+        assert_eq!(threads["overridden"], true, "the extra argument still overrides it");
         assert!(overrides.iter().any(|k| k == "threads"));
     }
 
@@ -1618,6 +1652,12 @@ mod tests {
         assert_eq!(after.launch.threads, None);
         assert!(after.launch.tuning.as_ref().unwrap().get("threads").is_none(), "the duplicate fallback was cleared: {:?}", after.launch.tuning);
         assert_eq!(after.launch.tuning.as_ref().unwrap()["parallel"], 2, "the other tuning setting is untouched");
+        // An out-of-range fixed tuning value is refused before writing, leaving the old configuration intact.
+        let refused = update_launch(&rig.inst, "threads-raw", vec![("threads".to_string(), json!(0))]).await.unwrap_err();
+        assert_eq!(refused.coded.code, Code::InstanceInvalid, "{refused:?}");
+        let still = rig.inst.store.get("threads-raw").unwrap();
+        assert_eq!(still.launch.threads, None, "the refused edit left the previous record unchanged");
+        assert_eq!(still.launch.tuning.as_ref().unwrap()["parallel"], 2);
     }
 
     /// A launcher that resolves the definition's build exactly as the real host does (pinned or

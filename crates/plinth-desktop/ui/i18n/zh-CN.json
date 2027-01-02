@@ -5257,5 +5257,11 @@
   "settings.diagnostics_include": "包含",
   "settings.diagnostics_bytes": "{bytes} 字节",
   "instances.field_mtp": "MTP",
-  "params.vision_max_tokens": "每张图的图像 token 数"
+  "params.vision_max_tokens": "每张图的图像 token 数",
+  "instances.launch_extra_override": "附加参数覆盖",
+  "instances.launch_extra_effective": "附加参数：{value}",
+  "instances.launch_chip_extra": "{field} {value} · 附加参数 · 模型 {model}",
+  "instances.launch_saved_value": "保存值",
+  "instances.launch_reset_extra_still": "已重置保存值；附加参数仍使用 {value}",
+  "instances.launch_reset_all_extra": "已重置保存值；附加参数仍覆盖部分字段"
 }
