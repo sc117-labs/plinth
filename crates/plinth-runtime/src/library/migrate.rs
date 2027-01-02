@@ -2668,22 +2668,58 @@ mod tests {
         write(&src.join("store/a-large.bin"), &vec![b'B'; 32 << 20]);
         let target = d.path().join("Plinth2");
         let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
-        let wrote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wrote2 = wrote.clone();
+
+        /// Signals the late writer only when the move emits `Done`, which `copy_dirs` emits after the staging folder
+        /// has been renamed into the target (the publication commit point). The signal, never elapsed time, permits the
+        /// write.
+        struct PublishDoneSink {
+            done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+        impl MoveSink for PublishDoneSink {
+            fn emit(&self, progress: &MoveProgress) {
+                if progress.state == MoveState::Done {
+                    if let Some(done) = self.done.lock().unwrap().take() {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        }
+        #[derive(Debug, PartialEq, Eq)]
+        enum LateWrite {
+            AfterPublish,
+            TimedOut,
+            EndedBeforePublish,
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = PublishDoneSink { done: std::sync::Mutex::new(Some(tx)) };
         let target2 = target.clone();
         let t = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !target2.exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            // The timeout is only a deadlock guard: it proves the writer exits without writing when publication was
+            // not observed, rather than treating a slow copy as published.
+            match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+                Ok(()) => {
+                    let late = target2.join("venvs/target-only.bin");
+                    fs::create_dir_all(late.parent().unwrap()).unwrap();
+                    fs::write(&late, marker).unwrap();
+                    LateWrite::AfterPublish
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!("late writer observed no publish Done event before the timeout; nothing was written");
+                    LateWrite::TimedOut
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    eprintln!("move ended without a publish Done event; nothing was written");
+                    LateWrite::EndedBeforePublish
+                }
             }
-            let late = target2.join("venvs/target-only.bin");
-            fs::create_dir_all(late.parent().unwrap()).unwrap();
-            fs::write(&late, marker).unwrap();
-            wrote2.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        let outcome = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default());
-        t.join().unwrap();
-        assert!(wrote.load(std::sync::atomic::Ordering::SeqCst));
+        let outcome = move_library(&plan, &sink, &CancelToken::default());
+        // If the move ended before publication, dropping the sink closes the channel so the writer reports it saw no
+        // Done event and exits without touching the target.
+        drop(sink);
+        let late_write = t.join().unwrap();
+        assert_eq!(late_write, LateWrite::AfterPublish, "the late writer wrote only after the publish Done event; outcome={outcome:?}");
         assert!(target.join("venvs/target-only.bin").is_file(), "new target content was deleted; outcome={outcome:?}");
         assert_eq!(fs::read(target.join("venvs/target-only.bin")).unwrap(), marker);
         assert!(target.join("store/a-large.bin").is_file(), "the published target stays whole");
