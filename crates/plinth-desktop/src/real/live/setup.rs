@@ -565,6 +565,9 @@ pub fn summary(
         expanded.sort();
         expanded.dedup();
         let prefer_f16 = expanded.iter().any(|d| model::prefer_f16_companions(d));
+        // A folder on another volume cannot be hard-linked into the active library; the plan
+        // downloads those companions again, so the estimate must not subtract them.
+        expanded.retain(|d| model::same_filesystem(root, d));
         let pins = summary_companion_pins(prefer_f16);
         let prefix = if prefer_f16 { None } else { Some(engine::Q8_PREFIX) };
         let companions_bytes: u64 = pins

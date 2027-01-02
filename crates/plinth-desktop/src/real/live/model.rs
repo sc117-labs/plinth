@@ -440,6 +440,57 @@ pub fn companion_reuse_dirs(root: &std::path::Path, engine_root: Option<&std::pa
     dirs
 }
 
+/// True when both paths resolve to the same filesystem. Reusing a companion from an external
+/// folder hard-links it into the active library, so a folder on another volume is downloaded again
+/// and must not be counted as reusable in the pre-click estimate.
+pub fn same_filesystem(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fn ancestor(p: &std::path::Path) -> Option<PathBuf> {
+        let mut p = p.to_path_buf();
+        loop {
+            if p.exists() {
+                return Some(p);
+            }
+            p = p.parent()?.to_path_buf();
+        }
+    }
+    #[cfg(windows)]
+    {
+        fn volume(p: &std::path::Path) -> Option<String> {
+            let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let s = resolved.to_string_lossy();
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            if let Some(rest) = s.strip_prefix(r"\\") {
+                let mut parts = rest.split('\\');
+                let server = parts.next()?;
+                let share = parts.next()?;
+                Some(format!("\\\\{}\\{}", server.to_ascii_lowercase(), share.to_ascii_lowercase()))
+            } else {
+                s.chars().next().map(|c| c.to_ascii_uppercase().to_string())
+            }
+        }
+        match (ancestor(a).and_then(|p| volume(&p)), ancestor(b).and_then(|p| volume(&p))) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (
+            ancestor(a).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.dev()),
+            ancestor(b).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.dev()),
+        ) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 pub fn model_present(dir: &std::path::Path) -> bool {
     model_present_with(dir, MODEL_FILE)
 }
