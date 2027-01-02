@@ -2042,7 +2042,7 @@ mod tests {
         assert_eq!(assets::poly_control_for_backend(Backend::Cuda13, HostPlatform::Linux), Some(assets::POLY_CONTROL));
         for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu] {
             assert_eq!(assets::poly_control_for_backend(b, HostPlatform::Windows), Some(assets::POLY_CONTROL_HIP));
-            assert_eq!(poly_control_component_for(b), Component::PolyControlHip);
+            assert_eq!(poly_control_component_for_platform(b, HostPlatform::Windows), Component::PolyControlHip);
         }
     }
 
