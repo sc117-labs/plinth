@@ -206,7 +206,7 @@ test('Live page and CSS: no stage/caption scrollbar, accessible non-live caption
   assert.doesNotMatch(css, /\.live-caption \{[^}]*overflow-y: auto/);
   assert.match(css, /@media \(max-height: 700px\) \{[\s\S]*?\.live-caption \{ --live-caption-lines: 2;/);
   assert.match(css, /\.live-room \{ --live-orb-size: clamp\(8\.5rem, 21vmin, 12rem\); --live-chan-width: 9rem; \}/);
-  assert.match(css, /\.live-room:not\(\[data-video="none"\]\) \{ --live-orb-size: 4rem; --live-chan-width: 4rem; \}/);
+  assert.match(css, /\.live-room:not\(\[data-video="none"\]\) \{ --live-orb-size: 4rem; --live-chan-width: 4.5rem; \}/);
   assert.match(css, /\.live-preview \{ max-height: min\(13vh, 10rem\); \}/);
   assert.match(css, /@media \(max-height: 800px\) \{[\s\S]*?\.live-preview \{ display: none; \}/);
   assert.match(css, /\.live-orb-module \{ width: calc\(var\(--live-orb-size\) \* 1\.32\); height: calc\(var\(--live-orb-size\) \* 1\.32\); padding: calc\(var\(--live-orb-size\) \* 0\.16\); \}/);
@@ -215,8 +215,12 @@ test('Live page and CSS: no stage/caption scrollbar, accessible non-live caption
   assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb \{ width: var\(--live-chan-width\); \}/);
   assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb-ring \{ width: calc\(var\(--live-chan-width\) \* 0\.72\); height: calc\(var\(--live-chan-width\) \* 0\.72\); \}/);
   assert.match(css, /@media \(max-height: 900px\) \{[\s\S]*?--live-orb-size: clamp\(7rem, 19vmin, 12rem\)/);
-  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room \{ --live-orb-size: 2\.625rem; --live-chan-width: 2\.5rem; \}/);
+  assert.match(css, /@media \(max-height: 770px\) \{[\s\S]*?\.live-room \{ --live-chan-width: 4\.5rem; \}/);
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room \{ --live-orb-size: 2\.625rem; --live-chan-width: 4\.5rem; \}/);
   assert.match(css, /grid-template-areas: "\. orb info \." "caption caption caption caption" "strip strip strip strip";/);
+  // 117-chan at 400px keeps the 1x crisp sprite inside its ring and puts the chip beside the status line.
+  assert.match(css, /grid-template-areas: "\. orb info strip \." "caption caption caption caption caption";/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb-module \{ padding: 2px 10px; \}/);
   assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-type \{ display: flex; \}/);
   assert.match(css, /\.live-room\[data-setup="true"\][^{]*\.live-orb-module \{ display: none; \}/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-caption-track, \.live-caption-char, \.live-caption \.caret \{ transition: none !important; animation: none !important; \}/);

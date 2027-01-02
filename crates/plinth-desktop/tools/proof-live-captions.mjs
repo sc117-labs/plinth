@@ -131,6 +131,8 @@ async function geometry(page) {
       ...rect(el), transform: getComputedStyle(el).transform,
     }));
     const canvas = q('#live-avatar-canvas');
+    const core = button?.querySelector('.live-orb-core');
+    const isChan = stage?.dataset.avatar === 'chan';
     return {
       viewport: { w: innerWidth, h: innerHeight },
       avatar: stage?.dataset.avatar || '',
@@ -138,7 +140,9 @@ async function geometry(page) {
       center: { ...rect(center), scrollH: center?.scrollHeight, clientH: center?.clientHeight, overflowY: centerCs?.overflowY },
       dock: rect(dock), status: rect(status), sub: rect(sub), strip: rect(strip), typeInput: rect(typeInput),
       orbModule: rect(module), orbButton: rect(button), rings, orbLvl: Number(button?.style.getPropertyValue('--lvl') || 0),
+      drawn: isChan ? (canvas ? rect(canvas) : null) : rect(core),
       canvas: canvas ? { ...rect(canvas), visible: visible(canvas) } : null,
+      canvasMeta: canvas ? { scale: canvas.dataset.scale, dpr: canvas.dataset.dpr, backing: canvas.dataset.backing } : null,
       preview: (() => { const el = q('#live-preview'); return el ? { ...rect(el), visible: visible(el) } : null; })(),
       caption: {
         ...rect(caption), scrollH: caption?.scrollHeight, clientH: caption?.clientHeight,
@@ -182,7 +186,7 @@ const inside = (inner, outer, slop = 1) => !!inner && !!outer
   && inner.top >= outer.top - slop && inner.bottom <= outer.bottom + slop;
 const intersects = (a, b, slop = 0.5) => !!a && !!b && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
   && a.left < b.right - slop && a.right > b.left + slop && a.top < b.bottom - slop && a.bottom > b.top + slop;
-/** Why the orb/avatar rings are not whole, not inside the stage or touching text. */
+/** Why the orb/avatar (drawn box and rings) is not whole, not inside the stage or touching text. */
 function ringIssues(g) {
   const issues = [];
   if (!g.orbButton || g.orbButton.w < 36 || g.orbButton.h < 36) issues.push(`button ${JSON.stringify(g.orbButton)}`);
@@ -196,11 +200,35 @@ function ringIssues(g) {
   const textRects = [['status', g.status], ['sub', g.sub], ['caption', g.caption], ['strip', g.strip], ['dock', g.dock], ...g.chips.map((c, i) => [`chip${i}`, c])];
   const scales = g.rings.map((r) => Number((/matrix\(([-\d.]+)/.exec(r.transform) || [])[1] || 0));
   if (!(Math.max(...scales) >= 1.7)) issues.push(`ring scales ${JSON.stringify(scales)}`);
+  const outer = g.rings.reduce((a, b) => (b.w > a.w ? b : a), g.rings[0] || null);
   for (const r of g.rings) {
     if (!inside(r, g.orbModule)) issues.push(`ring outside module ${JSON.stringify(r)} module ${JSON.stringify(g.orbModule)}`);
     if (!inside(r, g.center)) issues.push('ring outside centre');
     if (!inside(r, g.stage)) issues.push('ring outside stage');
     for (const [name, box] of textRects) if (intersects(r, box)) issues.push(`ring overlaps ${name}`);
+  }
+  // The avatar's drawn box: the orb core for the orb, the pixel canvas for 117-chan.
+  const d = g.drawn;
+  if (!d || d.w <= 0 || d.h <= 0) {
+    issues.push('drawn box missing');
+  } else {
+    if (outer && !inside(d, outer)) issues.push(`drawn box outside outer ring ${JSON.stringify(d)} vs ${JSON.stringify(outer)}`);
+    if (outer) {
+      const dx = (d.left + d.right) / 2 - (outer.left + outer.right) / 2;
+      const dy = (d.top + d.bottom) / 2 - (outer.top + outer.bottom) / 2;
+      if (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5) issues.push(`drawn box off-centre ${dx.toFixed(2)},${dy.toFixed(2)}`);
+    }
+    if (!inside(d, g.center)) issues.push('drawn box outside centre');
+    for (const [name, box] of textRects) if (intersects(d, box)) issues.push(`drawn box overlaps ${name}`);
+    if (g.avatar === 'chan') {
+      // She must fill the ring (not shrink to 1x inside a 2x ring) and stay crisp whole-pixel art.
+      if (outer && d.h < outer.h * 0.85) issues.push(`117 too small in ring drawn ${d.h.toFixed(1)} ring ${outer.h.toFixed(1)}`);
+      const scale = Number(g.canvasMeta?.scale);
+      if (!Number.isInteger(scale) || scale < 1) issues.push(`117 scale ${g.canvasMeta?.scale}`);
+      else if (g.canvasMeta.backing !== `${72 * scale}x${88 * scale}`) issues.push(`117 backing ${g.canvasMeta.backing}`);
+      if (g.viewport.w === 1280 && g.viewport.h === 900 && !(scale >= 2)) issues.push(`117 1280x900 scale ${scale}`);
+      if (Math.abs(d.w - 72 * scale) > 1 || Math.abs(d.h - 88 * scale) > 1) issues.push(`117 drawn ${d.w.toFixed(1)}x${d.h.toFixed(1)} for scale ${scale}`);
+    }
   }
   return issues;
 }
