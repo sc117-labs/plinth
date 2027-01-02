@@ -60,6 +60,9 @@ pub struct Live {
     /// silent nudge lets it answer instead of leaving the typed text unanswered.
     pub typing_pending: AtomicBool,
     pub typing_nudges: AtomicU8,
+    /// Remaining screen-sharing units that should request detailed vision slices after a user
+    /// question (a typed turn, or speech followed by one quiet unit). Low detail (1 slice) otherwise.
+    pub screen_detail: AtomicU8,
     pub gen: AtomicU64,
     /// The agent bridge (ACP connections to the user's coding agents). Outlives a call.
     pub agent: agent::Hub,
@@ -94,6 +97,7 @@ impl Live {
             typing: AtomicBool::new(false),
             typing_pending: AtomicBool::new(false),
             typing_nudges: AtomicU8::new(0),
+            screen_detail: AtomicU8::new(0),
             gen: AtomicU64::new(0),
             agent: agent::Hub::new(),
             voice: vconfirm::VoiceState::default(),
@@ -784,6 +788,7 @@ pub(super) async fn install_started_session(
         return Err(());
     }
     *slot = Some(session);
+    app.live.screen_detail.store(0, Ordering::SeqCst);
     emit(handle, started_event);
     Ok(())
 }
@@ -921,6 +926,7 @@ pub async fn start_with_options(
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
     app.live.barge_suppress.store(false, Ordering::SeqCst);
+    app.live.screen_detail.store(0, Ordering::SeqCst);
     flush_reply(app).await;
     stop_owned_session_engine(app, Some(handle), "session_replaced", false, None).await;
     if app.live.gen.load(Ordering::SeqCst) != gen {
@@ -1266,22 +1272,55 @@ fn looks_like_frame(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && ((bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]))
 }
 
+/// Units kept at detailed slices after a user turn. A typed turn while sharing the screen marks the next two
+/// capture units; a user-speech unit keeps the following quiet unit detailed too, so a question answered one
+/// unit late still sees the readable frame. All other screen units, and every camera frame, use one slice.
+pub const SCREEN_DETAIL_HOLD_UNITS: u8 = 2;
+
+fn frame_video_mode(video_mode: Option<&str>) -> &str {
+    match video_mode {
+        Some("screen") => "screen",
+        Some("camera") => "camera",
+        _ => "camera",
+    }
+}
+
+/// Slices requested for one frame append. Only screen frames can request detail; camera and
+/// unknown frames always stay at the one-slice layout they had before. Detail is held for the
+/// current user-speech unit and one following unit, or for two units after a typed turn; units
+/// sent while the model's own speech is audible stay low so playback never queues behind a
+/// second detailed encode.
+fn frame_max_slice_nums(app: &Arc<App>, video_mode: Option<&str>, user_spoke: bool, model_speaking: bool) -> u32 {
+    let screen = frame_video_mode(video_mode) == "screen";
+    let pending = app.live.screen_detail.load(Ordering::SeqCst);
+    if !screen {
+        if pending > 0 {
+            app.live.screen_detail.store(pending.saturating_sub(1), Ordering::SeqCst);
+        }
+        return 1;
+    }
+    let detail = !model_speaking && (user_spoke || pending > 0);
+    let next = if user_spoke { 1 } else { pending.saturating_sub(1) };
+    app.live.screen_detail.store(next, Ordering::SeqCst);
+    if detail { engine::SCREEN_DETAIL_SLICES } else { 1 }
+}
+
 /// One second (or a partial unit) of 16 kHz mono float32 audio from the page, with one optional
 /// JPEG/PNG frame. The payload is validated, never written to disk and never logged.
 pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>) -> Result<Value, String> {
-    append_audio_with_speaking(app, audio_b64, frame_b64, false).await
+    append_audio_with_options_and_video(app, audio_b64, frame_b64, false, false, None).await
 }
 
 /// The same with the page's playback state: audio units sent while the model is speaking are kept out of the user
 /// caption worker so the model's own TTS voice is never transcribed as the user. On recognised headphones
 /// (`headphones = true`) there is no speaker echo to keep out, so the microphone stays fully live in both directions.
 pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool) -> Result<Value, String> {
-    append_audio_with_options(app, audio_b64, frame_b64, model_speaking, false).await
+    append_audio_with_options_and_video(app, audio_b64, frame_b64, model_speaking, false, None).await
 }
 
 /// Like `append_audio_with_speaking`, with the optional headphone route that bypasses echo gating.
 pub async fn append_audio_with_options(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool) -> Result<Value, String> {
-    append_audio_for_shown(app, audio_b64, frame_b64, model_speaking, headphones, false, None).await
+    append_audio_for_shown_video(app, audio_b64, frame_b64, model_speaking, headphones, false, None, None).await
 }
 
 /// The same with the page's shown-card token and page-established quiet carried by the audio unit: speech captured
@@ -1289,6 +1328,18 @@ pub async fn append_audio_with_options(app: &Arc<App>, audio_b64: &str, frame_b6
 /// established that the echo-cancelled residual was quiet.
 #[allow(clippy::too_many_arguments)]
 pub async fn append_audio_for_shown(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool, voice_quiet: bool, shown_token: Option<u64>) -> Result<Value, String> {
+    append_audio_for_shown_video(app, audio_b64, frame_b64, model_speaking, headphones, voice_quiet, shown_token, None).await
+}
+
+/// Same as [`append_audio_with_options`] with the frame source. `video_mode` says whether the attached frame came
+/// from `screen` or `camera`; only screen frames may use the detailed slice count.
+pub async fn append_audio_with_options_and_video(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool, video_mode: Option<&str>) -> Result<Value, String> {
+    append_audio_for_shown_video(app, audio_b64, frame_b64, model_speaking, headphones, false, None, video_mode).await
+}
+
+/// The same with the page's shown-card token, page-established quiet and frame source carried by the audio unit.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_audio_for_shown_video(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool, voice_quiet: bool, shown_token: Option<u64>, video_mode: Option<&str>) -> Result<Value, String> {
     if audio_b64.is_empty() || audio_b64.len() > 400_000 {
         return Err(coded("live_invalid_audio", "audio chunk is empty or too large"));
     }
@@ -1324,16 +1375,19 @@ pub async fn append_audio_for_shown(app: &Arc<App>, audio_b64: &str, frame_b64: 
         // playback ends a quiet unit clears any disarmed state before the user's answer counts.
         let level = vconfirm::rms_of(&audio);
         gated = !headphones && (model_speaking || app.live.speech.is_audible());
+        let mut user_spoke = false;
         if gated {
             if voice_quiet {
                 app.live.voice.note_level_for(0.0, shown_token);
             }
         } else {
-            if level > vconfirm::SPEECH_RMS {
+            user_spoke = level > vconfirm::SPEECH_RMS;
+            if user_spoke {
                 app.live.barge_suppress.store(false, Ordering::SeqCst);
             }
             app.live.voice.note_level_for(level, shown_token);
         }
+        let max_slices = frame_max_slice_nums(app, video_mode, user_spoke, gated);
         input_id = s.next_input_id();
         // While the page is playing the model's own voice, leaked speaker audio must not enter the
         // model as a user turn. Keep the unit timing with silence of the same size; a real user
@@ -1346,6 +1400,7 @@ pub async fn append_audio_for_shown(app: &Arc<App>, audio_b64: &str, frame_b64: 
         let mut input = json!({ "input_id": input_id, "audio_base64": uplink_audio });
         if let Some(f) = frame {
             input["video_frames"] = json!([f]);
+            input["max_slice_nums"] = json!(max_slices);
         }
         s.send(&json!({ "type": "input.append", "input": input }))?;
     }
@@ -1368,10 +1423,18 @@ pub fn silent_audio_b64() -> &'static str {
 
 /// Sends one silent audio unit to the current session, with the optional latest camera/screen frame.
 pub fn send_silent_unit(section: &engine::LiveSession, frame_b64: Option<&str>) -> Result<String, String> {
+    let slices = frame_b64.filter(|f| !f.is_empty()).map(|_| 1);
+    send_silent_unit_with_slices(section, frame_b64, slices)
+}
+
+fn send_silent_unit_with_slices(section: &engine::LiveSession, frame_b64: Option<&str>, max_slice_nums: Option<u32>) -> Result<String, String> {
     let input_id = section.next_input_id();
     let mut input = json!({ "input_id": input_id, "audio_base64": silent_audio_b64() });
     if let Some(frame) = frame_b64.filter(|f| !f.is_empty()) {
         input["video_frames"] = json!([frame]);
+        if let Some(slices) = max_slice_nums {
+            input["max_slice_nums"] = json!(slices);
+        }
     }
     section.send(&json!({ "type": "input.append", "input": input }))?;
     Ok(input_id)
@@ -1399,11 +1462,22 @@ pub fn pump_typing_unit(app: &Arc<App>, section: &engine::LiveSession) {
 /// tool results already enter through), count it as user speech for confirmation cards, record it as a user entry, and
 /// send one silent unit so the model answers now. When the microphone works, no extra unit is sent: the next 1 s mic unit carries it.
 pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool) -> Result<Value, String> {
-    send_text_for_shown(app, text, frame_b64, typing, None).await
+    send_text_for_shown_video(app, text, frame_b64, typing, None, None).await
 }
 
 /// The same with the page's shown-card token; a typed answer from before a card switch cannot answer the new card.
 pub async fn send_text_for_shown(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool, shown_token: Option<u64>) -> Result<Value, String> {
+    send_text_for_shown_video(app, text, frame_b64, typing, shown_token, None).await
+}
+
+/// Same as [`send_text`] with the source of the attached frame. A typed question while sharing the screen gets
+/// the detailed slice count: the on-demand unit in typing mode, or the next two microphone units when the mic drives.
+pub async fn send_text_with_video(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool, video_mode: Option<&str>) -> Result<Value, String> {
+    send_text_for_shown_video(app, text, frame_b64, typing, None, video_mode).await
+}
+
+/// Same as [`send_text`] with the page's shown-card token and the source of the attached frame.
+pub async fn send_text_for_shown_video(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool, shown_token: Option<u64>, video_mode: Option<&str>) -> Result<Value, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(coded("live_invalid_text", "typed input is empty"));
@@ -1418,6 +1492,7 @@ pub async fn send_text_for_shown(app: &Arc<App>, text: &str, frame_b64: Option<&
     app.live.typing_pending.store(typing, Ordering::SeqCst);
     app.live.typing_nudges.store(0, Ordering::SeqCst);
     app.live.barge_suppress.store(false, Ordering::SeqCst);
+    let has_frame = frame_b64.is_some_and(|f| !f.is_empty());
     // The user's typed yes/no answers the currently shown card exactly like speech (the card must have appeared first).
     app.live.voice.note_text_with_token(shown_token);
     let session = app.live.session.lock().await;
@@ -1426,6 +1501,11 @@ pub async fn send_text_for_shown(app: &Arc<App>, text: &str, frame_b64: Option<&
     };
     if s.closed.load(Ordering::SeqCst) {
         return Err(coded("live_no_session", "session is closed"));
+    }
+    // Queue the detail hold while holding the session lock, the same lock append_audio reads and
+    // updates it under, so a concurrent microphone unit cannot overwrite the typed turn's detail.
+    if !typing && has_frame && frame_video_mode(video_mode) == "screen" {
+        app.live.screen_detail.store(SCREEN_DETAIL_HOLD_UNITS, Ordering::SeqCst);
     }
     if !s.conversation_id.is_empty() {
         let _ = conversation::append_entry(app, &s.conversation_id, "user", text, None, None);
@@ -1440,7 +1520,8 @@ pub async fn send_text_for_shown(app: &Arc<App>, text: &str, frame_b64: Option<&
         return Err(e);
     }
     if typing {
-        if let Err(e) = send_silent_unit(s, frame_b64) {
+        let slices = has_frame.then(|| if frame_video_mode(video_mode) == "screen" { engine::SCREEN_DETAIL_SLICES } else { 1 });
+        if let Err(e) = send_silent_unit_with_slices(s, frame_b64, slices) {
             app.live.typing_pending.store(false, Ordering::SeqCst);
             return Err(e);
         }

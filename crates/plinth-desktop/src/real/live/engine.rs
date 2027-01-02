@@ -1258,9 +1258,17 @@ pub fn prepare_vulkan_params(exe: &Path, params: &Value) -> Value {
     params
 }
 
+/// Maximum vision slices the omni server may use for a high-detail screen-sharing frame.
+/// The server's per-image `max_slice_nums` is capped by `OMNI_SLICE_CAP` (default 1 in the
+/// engine); Plinth sets the cap so ordinary units stay at 1 and detailed screen units can
+/// reach this value. A 1440x810 screen frame becomes a 3x2 slice grid (7 chunks, 444 vision
+/// tokens) at 6 slices; measured 29/30 reading accuracy on the small-text set, same as 9 slices.
+pub const SCREEN_DETAIL_SLICES: u32 = 6;
+
 pub fn child_env(selected: &Value, temp_dir: &Path) -> Vec<(String, String)> {
     let vulkan = selected.get("backend").and_then(Value::as_str) == Some("vulkan");
     let mut env = vec![
+        ("OMNI_SLICE_CAP".into(), SCREEN_DETAIL_SLICES.to_string()),
         ("OMNI_TTS_RETRY_FIRST".into(), "1".into()),
         ("LLAMA_MOE_KEEP_DECODE".into(), "1".into()),
         ("LLAMA_MOE_LOOKAHEAD_PREFETCH".into(), "1".into()),
@@ -1373,7 +1381,7 @@ pub fn session_init_message_with_voice_prompt(_input_mode: &str, max_spoken_toke
                 "tools": tools,
             },
             "config": { "decode_mode": "greedy", "decoding_policy": "constrained_decoding" },
-            "max_slice_nums": 2
+            "max_slice_nums": SCREEN_DETAIL_SLICES
         }
     })
 }

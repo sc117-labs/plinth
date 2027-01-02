@@ -965,14 +965,18 @@ export async function sendText(text, shownToken = call.shownToken) {
     await bargeIn();
   }
   let frame = null;
+  let frameMode = 'none';
   const capture = call.capture;
   if (capture?.active && capture.videoMode !== 'none') {
-    try { frame = await capture.graspFrame(); } catch { frame = null; }
+    // Save the source before awaiting the JPEG encode: switching camera/screen mid-grasp must not
+    // relabel the old frame with the new source.
+    const mode = capture.videoMode;
+    try { frame = await capture.graspFrame(); frameMode = mode; } catch { frame = null; }
   }
   noteTypedInput(call.state, value, performance.now());
   const typedId = call.state.currentId;
   try {
-    await api.liveSendText(value, frame, !!call.typing, shownToken);
+    await api.liveSendText(value, frame, !!call.typing, shownToken, frame ? frameMode : 'none');
     changed('typed');
     return true;
   } catch (e) {
@@ -1082,8 +1086,10 @@ async function onAudioUnit(unit, token, unitEndMs) {
   if (hasSpeech) call.heardSound = true;
   if (!chunks.length) return;
   let frame = null;
-  if (capture.videoMode !== 'none') {
-    try { frame = await capture.graspFrame(); } catch { frame = null; }
+  let frameMode = 'none';
+  const mode = capture.videoMode;
+  if (mode !== 'none') {
+    try { frame = await capture.graspFrame(); frameMode = mode; } catch { frame = null; }
   }
   if (call.token !== token) return;
   noteAudioUnitSent(call.state, performance.now(), hasSpeech);
@@ -1091,7 +1097,7 @@ async function onAudioUnit(unit, token, unitEndMs) {
     if (call.token !== token) return;
     const audio = float32ToBase64(chunks[i]);
     try {
-      await api.liveAppendAudio(audio, i === 0 ? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet);
+      await api.liveAppendAudio(audio, i === 0 ? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet, i === 0 && frame ? frameMode : 'none');
     } catch (e) {
       if (call.token !== token || e?.code === 'live_no_session') return;
       call.lastError = null;

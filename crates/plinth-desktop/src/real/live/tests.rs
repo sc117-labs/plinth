@@ -118,6 +118,8 @@ fn child_environment_sets_one_visible_card_and_loopback_no_proxy() {
     let p = plan_params(&hw(vec![gpu("GPU0", 31_758, "GPU-a"), gpu("GPU1", 24_471, "GPU-b")]), &json!({})).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let env: std::collections::HashMap<String, String> = child_env(&p, dir.path()).into_iter().collect();
+    assert_eq!(env.get("OMNI_SLICE_CAP").map(String::as_str), Some("6"));
+    assert_eq!(SCREEN_DETAIL_SLICES, 6);
     assert_eq!(env.get("OMNI_TTS_RETRY_FIRST").map(String::as_str), Some("1"));
     assert_eq!(env.get("OMNI_O5_WINDOW_MODE").map(String::as_str), Some("capacity"));
     assert_eq!(env.get("TEMP").map(String::as_str), Some(dir.path().display().to_string().as_str()));
@@ -397,6 +399,7 @@ async fn fake_ws(mut socket: WebSocket, st: FakeState) {
     assert_eq!(payload["input_mode"], "omni");
     assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(payload["config"]["decoding_policy"], "constrained_decoding");
+    assert_eq!(payload["max_slice_nums"], SCREEN_DETAIL_SLICES);
     st.log.lock().unwrap().push("ws:session.init".into());
     let _ = socket.send(AxMessage::Text(json!({"type":"session.created","session_id":"s1","model_family":"o5"}).to_string().into())).await;
     while let Some(Ok(msg)) = socket.next().await {
@@ -553,6 +556,7 @@ async fn append_audio_validates_pcm_and_frames_before_ipc() {
     assert_eq!(frame_res["ok"], true);
     let sent_frame: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
     assert_eq!(sent_frame["input"]["video_frames"][0], jpeg);
+    assert_eq!(sent_frame["input"]["max_slice_nums"], 1, "an unlabelled frame keeps the camera's one-slice layout");
     assert!(append_audio(&app, "not base64!!", None).await.unwrap_err().contains("live_invalid_audio"));
     assert!(append_audio(&app, &pcm, Some("AQID")).await.unwrap_err().contains("live_invalid_frame"));
 
@@ -563,6 +567,121 @@ async fn append_audio_validates_pcm_and_frames_before_ipc() {
     assert!(sent_no_frame["input"].get("video_frames").is_none());
     let after: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(before, after, "audio and frames are not written to disk by the IPC bridge");
+}
+
+#[tokio::test]
+async fn screen_frames_use_detail_only_after_a_user_question() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let jpeg = base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3]);
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    let speech = pcm_unit(&vec![0.2f32; 16000]);
+    async fn unit(rx: &mut mpsc::UnboundedReceiver<String>) -> Value {
+        let v: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(v["type"], "input.append");
+        v
+    }
+
+    // Camera frames stay on one slice even when the user is talking.
+    append_audio_with_options_and_video(&app, &speech, Some(&jpeg), false, false, Some("camera")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1);
+    // Ordinary screen-share silence/ambient units stay at one slice.
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1);
+    // A user speech unit requests the detailed count, and so does the one quiet unit after it.
+    append_audio_with_options_and_video(&app, &speech, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], SCREEN_DETAIL_SLICES);
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], SCREEN_DETAIL_SLICES);
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1, "detail expires after two units");
+
+    // Model playback/echo is not user speech: a gated loud unit stays low detail.
+    append_audio_with_options_and_video(&app, &speech, Some(&jpeg), true, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1);
+
+    // A typed question while sharing the screen marks the next two microphone units detailed.
+    send_text_with_video(&app, "这张图里写了什么？", Some(&jpeg), false, Some("screen")).await.unwrap();
+    let event: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(event["type"], "input.standalone_event");
+    for want in [SCREEN_DETAIL_SLICES, SCREEN_DETAIL_SLICES, 1] {
+        append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+        assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], want);
+    }
+
+    // The hold decays while the model's own speech is audible, without a second detailed encode.
+    send_text_with_video(&app, "屏幕右边是什么？", Some(&jpeg), false, Some("screen")).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&rx.recv().await.unwrap()).unwrap()["type"], "input.standalone_event");
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], SCREEN_DETAIL_SLICES);
+    append_audio_with_options_and_video(&app, &speech, Some(&jpeg), true, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1);
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1);
+
+    // Typing mode sends the question immediately: the screen frame is detailed, a camera frame is not.
+    send_text_with_video(&app, "屏幕上的按钮文字", Some(&jpeg), true, Some("screen")).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&rx.recv().await.unwrap()).unwrap()["type"], "input.standalone_event");
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], SCREEN_DETAIL_SLICES);
+    send_text_with_video(&app, "摄像头里有什么", Some(&jpeg), true, Some("camera")).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&rx.recv().await.unwrap()).unwrap()["type"], "input.standalone_event");
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1);
+
+    // A quiet screen unit without a frame decays any lingering detail instead of leaking it to a later frame.
+    send_text_with_video(&app, "再次提问", Some(&jpeg), false, Some("screen")).await.unwrap();
+    let _ = rx.recv().await;
+    append_audio_with_options_and_video(&app, &silence, None, false, false, None).await.unwrap();
+    assert!(unit(&mut rx).await["input"].get("max_slice_nums").is_none());
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], SCREEN_DETAIL_SLICES);
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    assert_eq!(unit(&mut rx).await["input"]["max_slice_nums"], 1);
+}
+
+#[tokio::test]
+async fn typed_screen_detail_waits_for_the_session_lock() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let jpeg = base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3]);
+    let held = app.live.session.lock().await;
+    let app2 = app.clone();
+    let jpeg2 = jpeg.clone();
+    let task = tokio::spawn(async move { send_text_with_video(&app2, "屏幕上写的是什么？", Some(&jpeg2), false, Some("screen")).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(app.live.screen_detail.load(Ordering::SeqCst), 0, "the typed detail hold waits for the session lock");
+    drop(held);
+    task.await.unwrap().unwrap();
+    assert_eq!(app.live.screen_detail.load(Ordering::SeqCst), SCREEN_DETAIL_HOLD_UNITS);
+    let event: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(event["type"], "input.standalone_event");
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(sent["input"]["max_slice_nums"], SCREEN_DETAIL_SLICES);
 }
 
 #[tokio::test]

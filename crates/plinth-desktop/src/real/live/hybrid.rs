@@ -350,6 +350,7 @@ fn base_env(temp_dir: &Path) -> Vec<(String, String)> {
 
 fn tuning_env() -> Vec<(String, String)> {
     vec![
+        ("OMNI_SLICE_CAP".into(), engine::SCREEN_DETAIL_SLICES.to_string()),
         ("OMNI_TTS_RETRY_FIRST".into(), "1".into()),
         ("LLAMA_MOE_KEEP_DECODE".into(), "1".into()),
         ("LLAMA_MOE_LOOKAHEAD_PREFETCH".into(), "1".into()),

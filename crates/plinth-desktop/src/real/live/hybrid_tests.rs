@@ -322,6 +322,7 @@ fn hybrid_plan_builds_contract_args_env_and_loopback_only() {
     assert_eq!(senv.get("PLINTH_POLY_PORT").map(String::as_str), Some("19096"));
     assert!(!senv.contains_key("STRATA_HYBRID_PORT"));
     assert_eq!(senv.get("OMNI_O5_WINDOW_MODE").map(String::as_str), Some("capacity"));
+    assert_eq!(senv.get("OMNI_SLICE_CAP").map(String::as_str), Some(super::engine::SCREEN_DETAIL_SLICES.to_string().as_str()));
     assert_eq!(senv.get("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH").map(String::as_str), Some("8"));
 }
 
