@@ -582,9 +582,9 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
             reuse_dirs.push(loc.dir.clone());
         }
     }
-    if variant == super::engine::ModelVariant::Abliterated {
-        reuse_dirs.extend(super::setup::shared_companion_dirs(&root));
-    }
+    // Both FIT choices share the same companion files: reuse verified companions from either
+    // library folder or an engine-root model folder, never the other variant's main model.
+    reuse_dirs.extend(super::model::companion_reuse_dirs(&root, layout.root.as_deref()));
     reuse_dirs.sort();
     reuse_dirs.dedup();
     let requested_tier = tier.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto"));

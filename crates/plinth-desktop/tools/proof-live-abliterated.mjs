@@ -142,4 +142,48 @@ for (const [lang, theme] of [['zh-CN', 'dark'], ['zh-CN', 'light'], ['en', 'dark
   await u.browser.close();
   console.log(`ok ${lang} ${theme}: ${out}`);
 }
+// The fixed one-click size line for the evidence case: only the original model is present and
+// Abliterated is selected, so the line counts the missing 18.4 GB main and reuses the companions.
+for (const [lang, theme] of [['zh-CN', 'dark'], ['zh-CN', 'light'], ['en', 'dark'], ['en', 'light']]) {
+  const zh = lang === 'zh-CN';
+  const u = await openUi({
+    channel,
+    viewport: { width: 1280, height: 900 },
+    hash: '#/live',
+    seed: avatarProofSeed,
+    seedArg: { status: 'model-missing', history: 'empty', fakeMic: true, variant: 'abliterated' },
+    args: ['--disable-gpu'],
+  });
+  await u.lang(lang);
+  await u.theme(theme);
+  const page = u.page;
+  await page.waitForSelector('.live-setup-panel[data-mode="setup"]');
+  await page.waitForTimeout(180);
+  const view = await page.evaluate(() => {
+    const panel = document.querySelector('.live-setup-panel');
+    const line = document.querySelector('.live-setup-line');
+    const stage = document.querySelector('#live-stage');
+    const pr = panel.getBoundingClientRect();
+    const lr = line.getBoundingClientRect();
+    const sr = stage.getBoundingClientRect();
+    const cs = getComputedStyle(line);
+    return {
+      text: line.textContent.trim(),
+      textAlign: cs.textAlign,
+      dxPanel: Math.abs((pr.left + pr.right) / 2 - (sr.left + sr.right) / 2),
+      dxLine: Math.abs((lr.left + lr.right) / 2 - (sr.left + sr.right) / 2),
+      variant: window.__mockLive?.variant,
+    };
+  });
+  assert.equal(view.variant, 'abliterated');
+  assert.match(view.text, zh ? /模型 18\.4 GB/ : /Model 18\.4 GB/);
+  assert.doesNotMatch(view.text, /3\.5 GB/);
+  assert.equal(view.textAlign, 'center', `${lang} ${theme}: size line centered`);
+  assert.ok(view.dxPanel <= 2, `${lang} ${theme}: setup panel centered (${view.dxPanel})`);
+  assert.ok(view.dxLine <= 2, `${lang} ${theme}: size line centered on stage (${view.dxLine})`);
+  await page.screenshot({ path: path.join(out, `live-model-size-abliterated-${lang}-${theme}.png`) });
+  u.done();
+  await u.browser.close();
+  console.log(`ok ${lang} ${theme}: setup size line`);
+}
 console.log('live model choice proof ok');

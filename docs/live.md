@@ -107,12 +107,12 @@ pinned by exact size and SHA-256 (from the release `SHA256SUMS.txt`); the reposi
 checked for the same size and, when it publishes one, the same SHA-256, and the shared downloader
 still verifies every byte against that pin. The companions (audio, vision, TTS, token2wav and the
 `Q8_0` set) are byte-identical to the original FIT release: they come from
-`SC117/MiniCPM-o-5_5-FIT-GGUF` at its pinned commit, are reused when already present (including
-from the original model folder), and are linked into the abliterated model folder instead of being
-fetched twice. A complete local copy of the selected variant in the model folder is recognised
-without downloading, and a folder holding only the other variant does not satisfy it. A tier that
-is not on Hugging Face yet fails before anything is written with the short
-`live_model_tier_unavailable` message.
+`SC117/MiniCPM-o-5_5-FIT-GGUF` at its pinned commit, are reused when already present in either
+model folder (original or abliterated), and are linked into the selected model folder instead of
+being fetched twice. A complete local copy of the selected variant in the model folder is
+recognised without downloading, and a folder holding only the other variant does not satisfy it;
+the main file of the other variant is never used in its place. A tier that is not on Hugging Face
+yet fails before anything is written with the short `live_model_tier_unavailable` message.
 
 ### One-click setup on the Live page
 
@@ -127,7 +127,10 @@ from what this PC already has and fetches only what is missing: it reuses a heal
 managed engine folder for this GPU, a complete local model (any FIT tier and either companion set)
 or an incomplete model folder with verified existing main/companion files (size and SHA-256; an
 existing F16 companion set stays F16 instead of downloading the Q8_0 set), an installed Pi
-component or a compatible local `pi`, and already verified voice files. The model plan is read
+component or a compatible local `pi`, and already verified voice files. The model size in the
+line and the actual download are the missing main file of the selected choice plus only the
+companion files still missing (companions already present in either model folder are reused, not
+downloaded again). The model plan is read
 through the existing mirror/network settings and source order; the engine and Pi installers use the
 configured GitHub mirrors and proxy. The engine model and Pi pins keep their SHA-256 checks. If the
 active library drive cannot hold the downloads plus the shared 512 MiB reserve, the task refuses

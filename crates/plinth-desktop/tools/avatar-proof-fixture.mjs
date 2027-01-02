@@ -45,11 +45,14 @@ export function avatarProofSeed(cfg) {
     const modelNeeded = !modelInstalled;
     const piNeeded = !piInstalled;
     const piError = mode === 'pi-error' ? { code: 'live_setup_pi_failed', params: {} } : null;
+    const setupModel = mode === 'model-missing'
+      ? { needed: modelNeeded, installed: modelInstalled, bytes: 18391250208, main_bytes: 18391250208, companions_bytes: 0, exact: true, approx: false, tier: 'Q4_K_S', variant, main_present: false }
+      : { needed: modelNeeded, installed: modelInstalled, bytes: modelNeeded ? 18391250208 : 0, exact: true, approx: false, tier: 'Q4_K_S', variant, main_present: false };
     const setup = {
       needed: engineNeeded || modelNeeded || piNeeded,
       ready: installed && modelInstalled,
       engine: { needed: engineNeeded, installed, supported: true, reason: null, bytes: engineNeeded ? 784531297 : 0 },
-      model: { needed: modelNeeded, installed: modelInstalled, bytes: modelNeeded ? 18391250208 : 0, exact: true, approx: false, tier: 'Q4_K_S', variant, main_present: false },
+      model: setupModel,
       pi: { needed: piNeeded, installed: piInstalled, supported: true, reused: piInstalled ? 'component' : null, bytes: piNeeded ? 62104500 : 0, error: piError },
       voice: { needed: false, id: 'default', bytes: 0 },
       total_bytes: (engineNeeded ? 784531297 : 0) + (modelNeeded ? 18391250208 : 0) + (piNeeded ? 62104500 : 0),
@@ -132,7 +135,7 @@ export function avatarProofSeed(cfg) {
     nextFolder: 'F:\\Plinth\\hybrid-engine',
     lastStartReq: null,
     tier: '',
-    variant: 'original',
+    variant: cfg.variant === 'abliterated' ? 'abliterated' : 'original',
     lastSetupReq: null,
     lastCancel: null,
     folders: [],

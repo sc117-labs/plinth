@@ -1966,6 +1966,47 @@ async fn status_reports_the_selected_variant_tiers_and_keeps_the_other_model() {
 }
 
 #[tokio::test]
+async fn selected_variant_never_starts_with_the_other_models_main_file() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let engine_dir = root.join("engine-bin");
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    let server = if cfg!(windows) { "llama-omni-server.exe" } else { "llama-omni-server" };
+    std::fs::write(engine_dir.join(server), b"fake server").unwrap();
+    let original_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile-abl-missing"), &engine_dir, &original_dir);
+    let handle = real_handle(&app).await;
+    remember_selected_model_variant(&app, ModelVariant::Abliterated);
+    let err = start(&app, &handle, "audio", &json!({})).await.expect_err("abliterated without its main must not start on the original file");
+    assert!(err.contains("live_model_missing") || err.contains("live_model_incomplete"), "{err}");
+    assert!(app.live.engine.lock().await.is_none(), "no engine is launched");
+    let st = status(&app).await;
+    assert_eq!(st["model_variant"], "abliterated");
+    assert_eq!(st["model"]["installed"], false);
+    assert_eq!(st["model"]["file"], Value::Null);
+
+    // The other direction: only an abliterated model is configured and the original choice is selected.
+    let abl_dir = root.join("only-abliterated");
+    std::fs::create_dir_all(&abl_dir).unwrap();
+    std::fs::write(abl_dir.join(ABLITERATED_FIT_MODEL_FILE), b"fake abliterated").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = abl_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    let app2 = fake_app(&root.join("profile-orig-missing"), &engine_dir, &abl_dir);
+    let handle2 = real_handle(&app2).await;
+    remember_selected_model_variant(&app2, ModelVariant::Original);
+    let err2 = start(&app2, &handle2, "audio", &json!({})).await.expect_err("original without its main must not start on the abliterated file");
+    assert!(err2.contains("live_model_missing") || err2.contains("live_model_incomplete"), "{err2}");
+    assert!(app2.live.engine.lock().await.is_none(), "no engine is launched");
+    let st2 = status(&app2).await;
+    assert_eq!(st2["model_variant"], "original");
+    assert_eq!(st2["model"]["installed"], false);
+    assert_eq!(st2["model"]["file"], Value::Null);
+}
+
+#[tokio::test]
 #[ignore = "network: reads the live Hugging Face listing for the abliterated release"]
 async fn live_hf_abliterated_plan_pins_sha_and_shares_original_companions() {
     let d = tempfile::tempdir().unwrap();

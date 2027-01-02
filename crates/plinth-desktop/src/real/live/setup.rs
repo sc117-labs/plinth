@@ -116,7 +116,8 @@ pub struct ModelSetup {
     pub plan: Option<model::LiveModelPlan>,
     pub dir: PathBuf,
     pub skip: HashSet<String>,
-    /// The model download size shown in the size line (the main tier file).
+    /// The model download size shown in the size line: the missing main model file plus every
+    /// planned companion file that is not already reusable on this PC.
     pub bytes: u64,
     /// Bytes still to fetch (all missing planned files, before `.part` allocation).
     pub fetch_bytes: u64,
@@ -199,6 +200,12 @@ pub fn voice_disk_needed(
 /// existing repository probe (configured HF mirrors / ModelScope endpoints and source order) and
 /// the engine/Pi plans use the existing hardware bundle selection and local Pi discovery.
 pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan, SetupError> {
+    build_plan_with_free_space(app, tier, None).await
+}
+
+/// The same plan, with an explicit free-space figure for tests (the real path reads the active
+/// library drive before any byte is written).
+async fn build_plan_with_free_space(app: &Arc<App>, tier: Option<&str>, free_override: Option<u64>) -> Result<SetupPlan, SetupError> {
     let hw = app.hardware().await;
     let root = app.library_root().await;
     let lib = Library::open(&root)
@@ -262,14 +269,13 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
             .filter(|d| *d != dir)
             .into_iter()
             .collect();
-        // The abliterated release shares the companion files of the original FIT repository, so its
-        // library folders are reuse sources too (verified files are linked, never fetched twice).
-        if variant == engine::ModelVariant::Abliterated {
-            extra_dirs.extend(shared_companion_dirs(&root));
-            extra_dirs.retain(|d| *d != dir);
-            extra_dirs.sort();
-            extra_dirs.dedup();
-        }
+        // Both FIT releases share the same companion files, so either library folder (and the
+        // engine-root model folders) can lend verified companions in either direction without a
+        // second download; the main model file is always the selected variant's own.
+        extra_dirs.extend(model::companion_reuse_dirs(&root, layout.root.as_deref()));
+        extra_dirs.retain(|d| *d != dir);
+        extra_dirs.sort();
+        extra_dirs.dedup();
         let requested = tier.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto"));
         let chosen = if let Some(id) = requested {
             engine::fit_tier(id).ok_or_else(|| SetupError::bounded("live_setup_model_failed", format!("unknown model tier {id}")))?
@@ -310,7 +316,7 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
             plan: Some(plan),
             dir,
             skip: reuse.skip,
-            bytes: if complete { 0 } else { variant.tier_bytes(chosen) },
+            bytes: if complete { 0 } else { reuse.missing_bytes },
             fetch_bytes: if complete { 0 } else { reuse.missing_bytes },
             disk_bytes: if complete { 0 } else { disk_bytes },
             reused_files: reuse.reused_files,
@@ -386,8 +392,11 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
             disk_needed = disk_needed.saturating_add(v.disk_bytes);
         }
     }
-    let free = fs4::available_space(&downloads)
-        .map_err(|e| SetupError::bounded("live_setup_config_failed", format!("cannot read free disk space: {e}")))?;
+    let free = match free_override {
+        Some(free) => free,
+        None => fs4::available_space(&downloads)
+            .map_err(|e| SetupError::bounded("live_setup_config_failed", format!("cannot read free disk space: {e}")))?,
+    };
     check_setup_space(free, disk_needed, DEFAULT_SPACE_RESERVE_BYTES)?;
 
     let mut total_bytes = 0u64;
@@ -422,25 +431,10 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
 /// A planned model is complete only when reuse verified every planned file (nothing was counted
 /// as missing/corrupt), the finished folder is present, and the engine-facing staged companions
 /// verify; presence alone must not skip a repair.
-/// Library folders of the original FIT repository (its pinned revision and any sibling revision
-/// folders) that hold the shared companion set the abliterated download reuses.
+/// Library folders of both FIT repositories (the pinned revision and any sibling revision
+/// folders) that hold the shared companion set either choice reuses.
 pub(crate) fn shared_companion_dirs(root: &Path) -> Vec<PathBuf> {
-    let repo = engine::FIT_MODEL_REPO.split('/').fold(root.join("models"), |p, part| p.join(part));
-    let mut dirs = Vec::new();
-    if let Ok(rd) = fs::read_dir(&repo) {
-        for e in rd.flatten() {
-            if e.path().is_dir() {
-                dirs.push(e.path());
-            }
-        }
-    }
-    let pinned = repo.join(engine::FIT_MODEL_REVISION);
-    if pinned.is_dir() {
-        dirs.push(pinned);
-    }
-    dirs.sort();
-    dirs.dedup();
-    dirs
+    model::fit_repo_revision_dirs(root)
 }
 
 fn model_complete(root: &Path, reuse: &model::ModelReuse, dir: &Path, plan: &model::LiveModelPlan) -> bool {
@@ -451,7 +445,7 @@ fn model_complete(root: &Path, reuse: &model::ModelReuse, dir: &Path, plan: &mod
 
 fn location_ready(loc: &engine::ModelLocation) -> bool {
     let missing = engine::model_layout_problems_for(loc);
-    let selected = loc.file.clone().or_else(|| engine::model_path_of(&loc.dir));
+    let selected = loc.file.clone().or_else(|| engine::select_model_file_for(&loc.dir, loc.variant));
     missing.is_empty() && selected.is_some()
 }
 
@@ -469,6 +463,32 @@ fn voice_ready_now(app: &Arc<App>, root: &Path) -> bool {
         Some(preset) => voices::check_voice_dir(&voices::voice_dir(root, preset.id), preset) == voices::VoiceCheck::Ready,
         None => true,
     }
+}
+
+/// Repository paths of the companion set the pre-click size line counts. The licence and
+/// attribution texts are tiny and left out of that estimate.
+fn summary_companion_files(prefer_f16: bool) -> Vec<&'static str> {
+    if prefer_f16 {
+        engine::MODEL_COMPONENTS.to_vec()
+    } else {
+        engine::COMPANIONS_Q8.iter().copied().filter(|p| p.ends_with(".gguf")).collect()
+    }
+}
+
+fn companion_file_present(dirs: &[PathBuf], rel: &str, prefix: Option<&str>) -> bool {
+    dirs.iter().any(|base| {
+        if base.join(rel).is_file() {
+            return true;
+        }
+        if let Some(prefix) = prefix {
+            if let Some(stripped) = rel.strip_prefix(prefix) {
+                if base.join(stripped).is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 /// What the Live page needs before the click: the missing pieces with their sizes and the last
@@ -499,14 +519,35 @@ pub fn summary(
     let model_needed = !model_installed;
     let tier = engine::recommended_tier(hw);
     let variant = engine::selected_model_variant(app);
-    let main_present = model_status["file"].as_str().is_some_and(|s| !s.is_empty());
-    let (model_bytes, model_approx) = if !model_needed {
-        (0, false)
-    } else if main_present {
-        let prefer_f16 = model_status["dir"].as_str().map(Path::new).is_some_and(model::prefer_f16_companions);
-        (if prefer_f16 { F16_COMPANION_BYTES } else { Q8_COMPANION_BYTES }, true)
+    let variant_matches = model_status["variant"].as_str().map(|v| v == variant.id()).unwrap_or(true);
+    let main_present = variant_matches && model_status["file"].as_str().is_some_and(|s| !s.is_empty());
+    let (model_bytes, model_main_bytes, model_companions_bytes, model_approx) = if !model_needed {
+        (0, 0, 0, false)
     } else {
-        (variant.tier_bytes(tier), !tier.exact)
+        let main_bytes = if main_present { 0 } else { variant.tier_bytes(tier) };
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = model_status["dir"].as_str().filter(|s| !s.is_empty()) {
+            let dir = PathBuf::from(dir);
+            dirs.push(model::sibling_q8_dir(&dir));
+            dirs.push(dir);
+        }
+        let engine_root = engine::configured_engine_dir(app).0.as_deref().map(engine::resolve_layout).and_then(|l| l.root);
+        dirs.extend(model::companion_reuse_dirs(root, engine_root.as_deref()));
+        dirs.sort();
+        dirs.dedup();
+        let prefer_f16 = dirs.iter().any(|d| model::prefer_f16_companions(d));
+        let files = summary_companion_files(prefer_f16);
+        let prefix = if prefer_f16 { None } else { Some(engine::Q8_PREFIX) };
+        let missing = files.iter().filter(|rel| !companion_file_present(&dirs, rel, prefix)).count();
+        let total = if prefer_f16 { F16_COMPANION_BYTES } else { Q8_COMPANION_BYTES };
+        let companions_bytes = if missing == 0 {
+            0
+        } else if missing >= files.len() {
+            total
+        } else {
+            total * missing as u64 / files.len() as u64
+        };
+        (main_bytes.saturating_add(companions_bytes), main_bytes, companions_bytes, companions_bytes > 0)
     };
 
     let pi_status = pi_component::status(&EngLibrary::new(root.to_path_buf()));
@@ -549,6 +590,8 @@ pub fn summary(
             "needed": model_needed,
             "installed": model_installed,
             "bytes": model_bytes,
+            "main_bytes": model_main_bytes,
+            "companions_bytes": model_companions_bytes,
             "exact": !model_approx,
             "approx": model_approx,
             "tier": tier.id,
@@ -1281,6 +1324,7 @@ pub fn current_snapshot(app: &App) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::real::live::status;
     use crate::real::state::App;
     fn empty_plan(steps: Vec<&'static str>, weights: Vec<(&'static str, u64)>) -> SetupPlan {
         SetupPlan {
@@ -1833,5 +1877,276 @@ mod tests {
         model::stage_companions(&dir, engine::Q8_PREFIX, &plan.files, &plan.main_file).unwrap();
         assert_eq!(std::fs::read(&corr_vision).unwrap(), std::fs::read(dir.join("Q8_0/vision/MiniCPM-o-5_5-vision-Q8_0.gguf")).unwrap(), "staging replaces the corrupt staged companion from the verified source");
         assert!(model_complete(&root, &reuse, &dir, &plan), "after staging repairs the destination the reused model is complete");
+    }
+
+    fn empty_hw() -> HardwareProfile {
+        HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: vec![],
+            cuda_driver_version: None,
+            volumes: vec![],
+            os: None,
+            summary: Default::default(),
+            notes: vec![],
+            probe_ms: 0,
+        }
+    }
+
+    fn fake_probe(repo: &str, revision: &str, files: Vec<(String, u64, Option<String>)>) -> plinth_hub::ProbeReport {
+        let repo_files: Vec<plinth_hub::repo::RepoFile> = files
+            .into_iter()
+            .map(|(path, size, sha256)| plinth_hub::repo::RepoFile { path, size, sha256 })
+            .collect();
+        let total_bytes = repo_files.iter().map(|f| f.size).sum();
+        plinth_hub::ProbeReport {
+            schema: 1,
+            label: "estimate",
+            repo: repo.into(),
+            revision: revision.into(),
+            source: plinth_hub::RepoSource::HuggingFace,
+            resolved_sha: None,
+            endpoint: "http://127.0.0.1:9".into(),
+            kind: plinth_hub::probe::RepoKind::Gguf,
+            info: Default::default(),
+            file_count: repo_files.len(),
+            total_bytes,
+            model: None,
+            variants: vec![],
+            recommended_variant: None,
+            recommendation: None,
+            compat: vec![],
+            mmproj: vec![],
+            other_gguf: vec![],
+            native_packs: vec![],
+            repo_files,
+            safetensors: None,
+            config_files: Default::default(),
+            header: None,
+            hardware: plinth_hub::Hardware::new(16.0, 32.0),
+            llama_cpp_tag: "b12971".into(),
+            usage: Default::default(),
+            notes: vec![],
+            plan_at: None,
+            shape: None,
+            profile: None,
+        }
+    }
+
+    fn probe_cache_key(repo: &str, revision: &str) -> String {
+        if revision == "main" {
+            format!("{}#auto", repo.to_ascii_lowercase())
+        } else {
+            format!("{}@{}#auto", repo.to_ascii_lowercase(), revision)
+        }
+    }
+
+    /// Seeds the two FIT repository listings (no network) with the real pinned main-model sizes
+    /// and small fake companion files whose bytes and SHA-256 match the local fixture files.
+    fn seed_fit_probes(app: &Arc<App>, companions: &[(String, Vec<u8>, String)]) {
+        let mut fit_files = vec![(
+            engine::FIT_MODEL_FILE.to_string(),
+            18_391_250_208u64,
+            Some("11".repeat(32)),
+        )];
+        for (rel, bytes, sha) in companions {
+            fit_files.push((rel.clone(), bytes.len() as u64, Some(sha.clone())));
+        }
+        let fit = fake_probe(engine::FIT_MODEL_REPO, engine::FIT_MODEL_REVISION, fit_files);
+        let q4 = engine::fit_tier("Q4_K_S").unwrap();
+        let abl = fake_probe(
+            engine::ABLITERATED_FIT_MODEL_REPO,
+            engine::ABLITERATED_FIT_MODEL_REVISION,
+            vec![(
+                engine::ABLITERATED_FIT_MODEL_FILE.to_string(),
+                q4.abliterated_bytes,
+                Some(q4.abliterated_sha256.to_string()),
+            )],
+        );
+        let mut probes = app.probes.lock().unwrap();
+        probes.insert(
+            probe_cache_key(engine::FIT_MODEL_REPO, engine::FIT_MODEL_REVISION),
+            (Instant::now(), Arc::new(fit), 0),
+        );
+        probes.insert(
+            probe_cache_key(engine::ABLITERATED_FIT_MODEL_REPO, engine::ABLITERATED_FIT_MODEL_REVISION),
+            (Instant::now(), Arc::new(abl), 0),
+        );
+    }
+
+    fn write_fit_companions(dir: &Path) -> Vec<(String, Vec<u8>, String)> {
+        let mut out = Vec::new();
+        for rel in engine::MODEL_COMPONENTS {
+            let bytes = format!("fake-companion:{rel}").into_bytes();
+            let sha = plinth_core::hash::sha256_bytes(&bytes);
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, &bytes).unwrap();
+            out.push(((*rel).to_string(), bytes, sha));
+        }
+        out
+    }
+
+    fn setup_test_app(d: &Path, lib: &Path) -> Arc<App> {
+        let app = Arc::new(App::for_test(&d.join("profile")));
+        std::fs::create_dir_all(lib).unwrap();
+        app.settings.lock().unwrap().active_library = Some(lib.to_path_buf());
+        *app.hw.lock().unwrap() = Some(Arc::new(empty_hw()));
+        let engine_dir = d.join("engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let (server, poly) = if cfg!(windows) {
+            ("llama-omni-server.exe", "strata-poly.exe")
+        } else {
+            ("llama-omni-server", "strata-poly")
+        };
+        std::fs::write(engine_dir.join(server), b"fake server").unwrap();
+        std::fs::write(engine_dir.join(poly), b"fake poly").unwrap();
+        app.ui.lock().unwrap()["live_engine_dir"] = json!(engine_dir.display().to_string());
+        app
+    }
+
+    #[tokio::test]
+    async fn abliterated_choice_with_only_the_original_installed_counts_its_missing_main() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("library");
+        let app = setup_test_app(d.path(), &lib);
+        let original_dir = d.path().join("original-model");
+        std::fs::create_dir_all(&original_dir).unwrap();
+        std::fs::write(original_dir.join(engine::LEGACY_FIT_MODEL_FILE), b"fake original main").unwrap();
+        let companions = write_fit_companions(&original_dir);
+        app.ui.lock().unwrap()["live_model_dir"] = json!(original_dir.display().to_string());
+        engine::remember_selected_model_variant(&app, engine::ModelVariant::Abliterated);
+
+        let st = status(&app).await;
+        assert_eq!(st["model_variant"], "abliterated");
+        assert_eq!(st["model"]["variant"], "abliterated");
+        assert_eq!(st["model"]["installed"], false);
+        assert_eq!(st["model"]["file"], Value::Null, "the original main file must not be reported as the abliterated file");
+        assert_eq!(st["model"]["file_variant"], Value::Null);
+        assert_eq!(st["model"]["missing"], json!([engine::ABLITERATED_FIT_MODEL_FILE]));
+        assert_eq!(st["setup"]["model"]["main_present"], false);
+        assert_eq!(st["setup"]["model"]["companions_bytes"], 0, "all nine original F16 companions are reusable");
+        assert_eq!(st["setup"]["model"]["bytes"], 18_391_250_208u64, "only the missing abliterated main is left");
+
+        seed_fit_probes(&app, &companions);
+        let plan = build_plan_with_free_space(&app, Some("Q4_K_S"), Some(u64::MAX)).await.expect("plan without network");
+        assert_eq!(plan.variant, engine::ModelVariant::Abliterated);
+        let model_plan = plan.model.plan.as_ref().expect("model plan");
+        assert_eq!(model_plan.main_file, engine::ABLITERATED_FIT_MODEL_FILE);
+        assert_eq!(plan.model.reused_files, 9);
+        assert_eq!(plan.model.skip.len(), 9);
+        assert!(!plan.model.skip.contains(&model_plan.main_file));
+        assert_eq!(plan.model.bytes, 18_391_250_208u64);
+        assert_eq!(plan.model.fetch_bytes, 18_391_250_208u64);
+        assert!(plan.model.plan.as_ref().unwrap().files[1..].iter().all(|(p, _, _)| plan.model.skip.contains(p)));
+    }
+
+    #[tokio::test]
+    async fn original_choice_with_only_the_abliterated_installed_does_not_substitute_it() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("library");
+        let app = setup_test_app(d.path(), &lib);
+        let abl_dir = model::model_dir_for_repo(
+            &lib,
+            engine::ABLITERATED_FIT_MODEL_REPO,
+            engine::ABLITERATED_FIT_MODEL_REVISION,
+        );
+        std::fs::create_dir_all(&abl_dir).unwrap();
+        std::fs::write(abl_dir.join(engine::ABLITERATED_FIT_MODEL_FILE), b"fake abliterated main").unwrap();
+        let companions = write_fit_companions(&abl_dir);
+        engine::remember_selected_model_variant(&app, engine::ModelVariant::Original);
+
+        let st = status(&app).await;
+        assert_eq!(st["model_variant"], "original");
+        assert_eq!(st["model"]["variant"], "original");
+        assert_eq!(st["model"]["installed"], false);
+        assert_eq!(st["model"]["file"], Value::Null, "the abliterated main file must not satisfy the original choice");
+        assert_eq!(st["model"]["file_variant"], Value::Null);
+        assert!(st["model"]["missing"].as_array().unwrap().iter().any(|x| x == engine::FIT_MODEL_FILE));
+        assert_eq!(st["setup"]["model"]["main_present"], false);
+        assert_eq!(st["setup"]["model"]["companions_bytes"], 0, "the abliterated folder's F16 companions are reusable");
+        assert_eq!(st["setup"]["model"]["bytes"], 18_391_250_208u64);
+
+        seed_fit_probes(&app, &companions);
+        let plan = build_plan_with_free_space(&app, Some("Q4_K_S"), Some(u64::MAX)).await.expect("plan without network");
+        assert_eq!(plan.variant, engine::ModelVariant::Original);
+        let model_plan = plan.model.plan.as_ref().expect("model plan");
+        assert_eq!(model_plan.main_file, engine::FIT_MODEL_FILE);
+        assert_eq!(plan.model.reused_files, 9);
+        assert_eq!(plan.model.skip.len(), 9);
+        assert!(!plan.model.skip.contains(&model_plan.main_file));
+        assert_eq!(plan.model.bytes, 18_391_250_208u64);
+        assert_eq!(plan.model.fetch_bytes, 18_391_250_208u64);
+        assert!(abl_dir.join(engine::ABLITERATED_FIT_MODEL_FILE).is_file(), "reuse never moves or deletes the abliterated model");
+    }
+
+    #[tokio::test]
+    async fn both_variants_installed_select_their_own_main_file_and_need_no_download() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("library");
+        let app = setup_test_app(d.path(), &lib);
+        let fit_dir = model::model_dir_for_repo(&lib, engine::FIT_MODEL_REPO, engine::FIT_MODEL_REVISION);
+        std::fs::create_dir_all(&fit_dir).unwrap();
+        std::fs::write(fit_dir.join(engine::FIT_MODEL_FILE), b"fake original main").unwrap();
+        write_fit_companions(&fit_dir);
+        let abl_dir = model::model_dir_for_repo(
+            &lib,
+            engine::ABLITERATED_FIT_MODEL_REPO,
+            engine::ABLITERATED_FIT_MODEL_REVISION,
+        );
+        std::fs::create_dir_all(&abl_dir).unwrap();
+        std::fs::write(abl_dir.join(engine::ABLITERATED_FIT_MODEL_FILE), b"fake abliterated main").unwrap();
+        write_fit_companions(&abl_dir);
+
+        engine::remember_selected_model_variant(&app, engine::ModelVariant::Original);
+        let st = status(&app).await;
+        assert_eq!(st["model"]["installed"], true);
+        assert_eq!(st["model"]["file"], engine::FIT_MODEL_FILE);
+        assert_eq!(st["setup"]["model"]["bytes"], 0);
+
+        engine::remember_selected_model_variant(&app, engine::ModelVariant::Abliterated);
+        let st = status(&app).await;
+        assert_eq!(st["model"]["installed"], true);
+        assert_eq!(st["model"]["file"], engine::ABLITERATED_FIT_MODEL_FILE);
+        assert_eq!(st["model"]["file_variant"], "abliterated");
+        assert_eq!(st["setup"]["model"]["bytes"], 0);
+    }
+
+    #[tokio::test]
+    async fn configure_after_abliterated_setup_keeps_the_abliterated_main_over_the_old_original_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("library");
+        let app = setup_test_app(d.path(), &lib);
+        let original_dir = d.path().join("original-model");
+        std::fs::create_dir_all(&original_dir).unwrap();
+        std::fs::write(original_dir.join(engine::LEGACY_FIT_MODEL_FILE), b"fake original main").unwrap();
+        let companions = write_fit_companions(&original_dir);
+        app.ui.lock().unwrap()["live_model_dir"] = json!(original_dir.display().to_string());
+        engine::remember_selected_model_variant(&app, engine::ModelVariant::Abliterated);
+        seed_fit_probes(&app, &companions);
+        let plan = build_plan_with_free_space(&app, Some("Q4_K_S"), Some(u64::MAX)).await.expect("plan without network");
+        std::fs::write(plan.model.dir.join(engine::ABLITERATED_FIT_MODEL_FILE), b"fake abliterated main").unwrap();
+        let handle = crate::real::live::tests::real_handle(&app).await;
+        configure_live(&app, &handle, &plan).await.expect("configure finishes the abliterated setup");
+        let st = status(&app).await;
+        assert_eq!(st["model_variant"], "abliterated");
+        assert_eq!(st["model"]["installed"], true);
+        assert_eq!(st["model"]["file"], engine::ABLITERATED_FIT_MODEL_FILE);
+        assert_eq!(st["model"]["file_variant"], "abliterated");
+        assert_eq!(st["model"]["source"], "library");
+        assert!(original_dir.join(engine::LEGACY_FIT_MODEL_FILE).is_file(), "the original model is left on disk");
+    }
+
+    #[tokio::test]
+    async fn fresh_profile_counts_missing_main_and_companions() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = d.path().join("library");
+        let app = setup_test_app(d.path(), &lib);
+        let st = status(&app).await;
+        assert_eq!(st["model_variant"], "original");
+        assert_eq!(st["setup"]["model"]["main_present"], false);
+        assert_eq!(st["setup"]["model"]["companions_bytes"], 2_246_150_464u64);
+        assert_eq!(st["setup"]["model"]["bytes"], 18_391_250_208u64 + 2_246_150_464u64);
+        assert_eq!(st["setup"]["model"]["approx"], true);
     }
 }

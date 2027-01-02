@@ -186,7 +186,7 @@ pub fn existing_tier_in_dir(dir: &Path) -> Option<&'static FitTier> {
     existing_tier_in_dir_for(dir, ModelVariant::Original)
 }
 
-fn sibling_q8_dir(dir: &Path) -> PathBuf {
+pub(crate) fn sibling_q8_dir(dir: &Path) -> PathBuf {
     let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     dir.with_file_name(format!("{name}-q8"))
 }
@@ -378,6 +378,44 @@ pub fn model_dir_for(root: &std::path::Path, revision: &str) -> PathBuf {
 /// `models/<owner>/<name>/<revision>` of a repository.
 pub fn model_dir_for_repo(root: &std::path::Path, repo: &str, revision: &str) -> PathBuf {
     repo.split('/').fold(root.join("models"), |p, part| p.join(part)).join(revision)
+}
+
+/// Library revision folders of both Live FIT releases. Their companion sets are byte-identical
+/// and are reused in either direction (original companions for the abliterated choice and
+/// abliterated companions for the original choice) instead of being downloaded twice.
+pub fn fit_repo_revision_dirs(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for repo in [FIT_MODEL_REPO, ABLITERATED_FIT_MODEL_REPO] {
+        let base = repo.split('/').fold(root.join("models"), |p, part| p.join(part));
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    dirs.push(e.path());
+                }
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Every folder a one-click or settings download can reuse companion files from: both FIT
+/// library repositories, the engine-root model folders (`models` and `models_fit` when an engine
+/// folder is given), and any configured/incomplete model folder. Absent folders are skipped.
+pub fn companion_reuse_dirs(root: &std::path::Path, engine_root: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut dirs = fit_repo_revision_dirs(root);
+    if let Some(engine_root) = engine_root {
+        for folder in ["models", "models_fit"] {
+            let dir = engine_root.join(folder);
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 pub fn model_present(dir: &std::path::Path) -> bool {
