@@ -653,6 +653,7 @@ codes! {
     LibMoveVerifyFailed = "lib_move_verify_failed" ["path"] Text;
     LibMoveBadTarget = "lib_move_bad_target" ["path"] Text;
     LibMoveLink = "lib_move_link" ["path"] Text;
+    LibMoveLayoutLink = "lib_move_layout_link" ["path"] Text;
     // A folder that cannot be resolved at all (a symlink that points at itself, a path the system cannot follow).
     LibFolderUnusable = "lib_folder_unusable" ["path"] WhatWhy;
     // The folder in use cannot be taken out of the known folders (issue #292): the library is there now, so the person
