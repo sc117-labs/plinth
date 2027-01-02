@@ -248,6 +248,7 @@ mod code_tests {
             (Error::Move(crate::MoveError::VerifyFailed { path: p.clone() }), C::LibMoveVerifyFailed),
             (Error::Move(crate::MoveError::BadTarget { path: p.clone() }), C::LibMoveBadTarget),
             (Error::Move(crate::MoveError::Link { path: p.clone() }), C::LibMoveLink),
+            (Error::Move(crate::MoveError::LayoutLink { path: p.clone() }), C::LibMoveLayoutLink),
         ];
         for (e, code) in &all {
             let c = e.coded();
