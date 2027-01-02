@@ -11,6 +11,7 @@ import {
   initialState,
   reduceLiveEvent,
   noteTypedInput,
+  noteAudioUnitSent,
   visibleTools,
 } from '../ui/js/live/protocol.js';
 import { splitCaptionGraphemes, captionCharOpacity } from '../ui/js/live/captions.js';
@@ -131,7 +132,9 @@ test('tool chips belong to the turn that used them; running tools stay until the
     assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only'], 'the late final-only transcript does not hide the tool chip');
     reduceLiveEvent(short, { type: 'response.spoken.end', reason: 'turn_eos', full_text: '好的' }, { now: 8 });
     assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only'], 'the chip remains until the next user turn');
-    // The next short utterance has no partial either: its reply starts a new turn before its final.
+    // The next short utterance has no partial either: its speech onset clears the pending tool
+    // follow-up, then its reply starts a new turn before its final.
+    noteAudioUnitSent(short, 850, true);
     reduceLiveEvent(short, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '第二段' }] }, { now: 9 });
     reduceLiveEvent(short, { type: 'response.tool_call.begin', tool_call_id: 'final-only-2' }, { now: 10 });
     assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only-2'], 'a new turn starts when the next reply does, before its final-only transcript');
@@ -139,6 +142,29 @@ test('tool chips belong to the turn that used them; running tools stay until the
     reduceLiveEvent(short, { type: 'live.tool.result', tool_call_id: 'final-only-2', name: 'web_search', ok: true, summary: { status: 'ok' } }, { now: 12 });
     assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only-2'], 'the second request tool stays visible after its late final and result');
     assert.equal(short.tools.length, 2, 'both tool records stay in 记录');
+  }
+
+  // A filler reply can end (turn_eos) before a tool result; the follow-up summary after the tool
+  // result still belongs to the same user turn and must not hide the completed tool chip.
+  {
+    const cont = initialState();
+    reduceLiveEvent(cont, { type: 'live.started', input_mode: 'omni' }, { now: 1 });
+    reduceLiveEvent(cont, { type: 'session.created' }, { now: 2 });
+    noteTypedInput(cont, '查一下模型', 3);
+    reduceLiveEvent(cont, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '我先看看' }] }, { now: 4 });
+    reduceLiveEvent(cont, { type: 'response.tool_call.begin', tool_call_id: 'tool-cont' }, { now: 5 });
+    reduceLiveEvent(cont, { type: 'response.spoken.end', reason: 'turn_eos', full_text: '我先看看' }, { now: 6 });
+    reduceLiveEvent(cont, { type: 'live.tool.result', tool_call_id: 'tool-cont', name: 'search_models', ok: true, summary: { models: [] } }, { now: 7 });
+    assert.equal(cont.awaitingUser, false);
+    assert.equal(cont.toolFollowup, true);
+    const turnBeforeSummary = cont.turn;
+    reduceLiveEvent(cont, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '找到了这些模型' }] }, { now: 8 });
+    assert.equal(cont.turn, turnBeforeSummary, 'the tool-result summary stays in the same user turn');
+    assert.deepEqual(visibleTools(cont).map((t) => t.id), ['tool-cont'], 'the completed tool chip stays visible during the tool-result summary');
+    reduceLiveEvent(cont, { type: 'response.spoken.end', reason: 'turn_eos', full_text: '找到了这些模型' }, { now: 9 });
+    reduceLiveEvent(cont, { type: 'live.transcript', role: 'user', final: false, text: '下一个问题' }, { now: 10 });
+    assert.equal(visibleTools(cont).length, 0, 'the chip leaves on the next real user turn');
+    assert.equal(cont.tools.length, 1);
   }
 
   // A typed turn also starts a new turn and hides earlier finished tools.

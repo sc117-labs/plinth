@@ -83,6 +83,8 @@ export function initialState() {
     userTurnOpen: false,
     awaitingUser: true,
     turnHasReply: false,
+    toolFollowup: false,
+    speechActive: false,
     confirms: [],
     downloadProgress: {},
     bargeCount: 0,
@@ -131,6 +133,7 @@ function findTool(state, id) {
 /** A new user turn starts: tool chips of the previous turn stop showing (their records stay). */
 export function startUserTurn(state) {
   state.turn = (Number(state.turn) || 0) + 1;
+  state.toolFollowup = false;
   return state.turn;
 }
 
@@ -153,10 +156,18 @@ export function visibleTools(state) {
  */
 function noteAssistantActivity(state) {
   if (state.awaitingUser) {
-    startUserTurn(state);
-    state.awaitingUser = false;
-    state.userTurnOpen = true;
-    state.turnHasReply = false;
+    if (state.toolFollowup) {
+      // The reply continues the same user turn after a tool result; it is not a new user turn.
+      state.awaitingUser = false;
+      state.toolFollowup = false;
+    } else {
+      startUserTurn(state);
+      state.awaitingUser = false;
+      state.userTurnOpen = true;
+      state.turnHasReply = false;
+    }
+  } else if (state.toolFollowup) {
+    state.toolFollowup = false;
   }
   state.turnHasReply = true;
 }
@@ -185,6 +196,8 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.userTurnOpen = false;
     state.awaitingUser = true;
     state.turnHasReply = false;
+    state.toolFollowup = false;
+    state.speechActive = false;
     state.transcript = [];
     state.userPartial = '';
     state.currentText = '';
@@ -243,6 +256,8 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.userTurnOpen = false;
     state.awaitingUser = true;
     state.turnHasReply = false;
+    state.toolFollowup = false;
+    state.speechActive = false;
     state.confirms = [];
     state.contextNotice = { kind: 'renewed', summary: typeof event.summary === 'string' ? event.summary : '', at: now };
     return state;
@@ -341,6 +356,11 @@ export function reduceLiveEvent(state, event, meta = {}) {
     tool.result = event.summary ?? null;
     tool.status = event.ok ? 'done' : 'error';
     if (!event.ok && event.summary?.error) tool.error = event.summary.error;
+    if ((Number(tool.turn) || 0) === (Number(state.turn) || 0)) {
+      // The model's next reply after this result is a continuation of the same user turn.
+      state.toolFollowup = true;
+      state.awaitingUser = false;
+    }
     return state;
   }
   if (type === 'live.tool.status') {
@@ -459,7 +479,13 @@ export function noteAudioUnitSent(state, atMs, hasSpeech) {
     state.lastSpeechSentAt = atMs;
     state.awaitingFirstAudio = true;
     state.firstAudioMs = null;
+    if (!state.speechActive && state.toolFollowup) {
+      // A fresh spoken utterance after a tool result starts a new turn, not a continuation.
+      state.toolFollowup = false;
+      state.awaitingUser = true;
+    }
   }
+  state.speechActive = !!hasSpeech;
   return state;
 }
 
