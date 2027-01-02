@@ -177,9 +177,10 @@ export function taskChipView(entry, now = Date.now()) {
   return { icon: 'warning', name, status: t('live.task_chip_approval'), elapsed: '', pending };
 }
 
-/** The small framed chip row above the message box. Empty with fewer than two cards (no row with one task). */
+/** The small framed chip row above the message box. Empty with one shown card (no row with one task). */
 export function taskChipsHtml(entries, selectedKey, now = Date.now()) {
-  if (!Array.isArray(entries) || entries.length < 2) return '';
+  if (!Array.isArray(entries) || !entries.length) return '';
+  if (entries.length === 1 && entries[0].key === selectedKey) return '';
   return entries.map((entry) => {
     const chip = taskChipView(entry, now);
     const pressed = entry.key === selectedKey ? 'true' : 'false';

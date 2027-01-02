@@ -464,6 +464,18 @@ for (const avatar of ['orb', 'chan']) {
   assert.ok(d.chips.find((c) => c.key === 'confirm:agent-perm-4')?.pending === 'true', 'second approval chip is flagged');
   assert.equal(await page.locator('.live-confirm-card[data-confirm-id="agent-perm-4"]').isVisible(), false);
 
+  // If the shown approval disappears while the pointer is over its button, another pending approval must not open under it.
+  const approve3 = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-3"] [data-action="live-confirm-yes"]').boundingBox();
+  await page.mouse.move(approve3.x + approve3.width / 2, approve3.y + approve3.height / 2);
+  await page.waitForTimeout(80);
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.resolved', id: 'agent-perm-3', status: 'confirmed', reason: 'clicked' }));
+  await page.waitForTimeout(160);
+  const afterGone = await deckState(page);
+  assert.equal(afterGone.visibleCards.length, 0, 'resolving the shown approval under the pointer does not open another card');
+  assert.equal(afterGone.chipRow.display, true, 'flagged chips stay visible after the shown card disappears');
+  assert.ok(afterGone.chips.some((c) => c.key === 'confirm:agent-perm-4' && c.pending === 'true'), 'remaining pending approval chip stays flagged');
+  assert.equal(await page.locator('.live-overlay [data-deck-card]:not([hidden])').count(), 0, 'no approve button appears under the pointer');
+
   // Draft survival for the task add-line field after switching through approvals and back.
   await page.click('.live-task-chip[data-task-key="run:run-1"]');
   await page.waitForTimeout(120);
@@ -505,6 +517,33 @@ for (const avatar of ['orb', 'chan']) {
   await page.click('.live-task-chip[data-task-key="confirm:agent-task-draft"]');
   await page.waitForTimeout(120);
   assert.equal(await draftBox.inputValue(), '改一下标题，再检查链接', 'agent task draft survives switching chips');
+  u.done();
+  await u.browser.close();
+}
+
+// 4b. A first approval arriving while typing with no shown card stays behind its flagged chip.
+{
+  const u = await open('zh-CN', 'dark', [1280, 900], 'orb');
+  const page = u.page;
+  await startCall(page, {});
+  await page.locator('#live-type-input').focus();
+  await page.keyboard.type('hello');
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.request', card: { id: 'agent-first', kind: 'agent_permission', tool: 'agent_permission', requires_click: true, agent: { id: 'pi', name: 'Pi' }, action: 'execute', title: 'rm -rf build', detail: 'rm -rf build', can_allow: true, timeout_s: 600 } }));
+  await page.waitForTimeout(160);
+  const first = await deckState(page);
+  assert.equal(first.visibleCards.length, 0, 'first approval does not auto-open while typing with no shown card');
+  assert.equal(first.chipRow.display, true, 'single pending approval remains accessible as a flagged chip');
+  assert.equal(first.chips.length, 1);
+  assert.equal(first.chips[0].key, 'confirm:agent-first');
+  assert.equal(first.chips[0].pending, 'true');
+  assert.equal(first.chips[0].pressed, 'false');
+  assert.equal(await page.locator('.live-confirm-card[data-confirm-id="agent-first"]').isVisible(), false);
+  assert.equal(await page.locator('#live-type-input').inputValue(), 'hello');
+  await page.click('.live-task-chip[data-task-key="confirm:agent-first"]');
+  await page.waitForTimeout(140);
+  const opened = await deckState(page);
+  assert.deepEqual(opened.visibleCards, ['confirm:agent-first'], 'clicking the flagged chip opens the approval');
+  assert.equal(opened.chipRow.hidden, true, 'with the one card shown there is no chip row');
   u.done();
   await u.browser.close();
 }

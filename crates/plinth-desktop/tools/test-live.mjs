@@ -1576,7 +1576,9 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /resolveTaskDeck\(\{/);
   assert.match(screen, /focusedInShown \|\| activeIsTyping \|\| pointerInOverlay/);
   assert.match(screen, /card\.hidden = card\.dataset\.deckCard !== view\.deckSelected/);
-  assert.match(screen, /chips\.hidden = entries\.length < 2/);
+  assert.match(screen, /const showChips = entries\.length > 1 \|\| \(entries\.length === 1 && view\.deckSelected !== entries\[0\]\.key\);/);
+  assert.match(screen, /chips\.hidden = !showChips;/);
+  assert.match(view, /entries\.length === 1 && entries\[0\]\.key === selectedKey/);
   assert.match(screen, /'live-task-select': \(b\) => \{/);
   assert.match(screen, /view\.deckSelected = key;/);
   assert.match(screen, /class="live-task-chips" id="live-task-chips"/);
@@ -1762,9 +1764,20 @@ test('task deck: switching, approval auto-switch safety and draft preservation',
   assert.equal(s.selected, 'confirm:agent-perm-2');
   assert.deepEqual(s.freshApprovals, ['confirm:agent-perm-3']);
 
-  // A removed selected card falls back to a pending approval first, else the first task.
+  // A removed selected card falls back to a pending approval first, else the first task, but never during an interaction.
   s = resolveTaskDeck({ entries: withNew, selected: 'web:gone', knownApprovals: [...known, 'confirm:agent-perm-2'] });
   assert.equal(s.selected, 'confirm:conf-1');
+  const noPerm2 = taskDeckEntries({ confirms, agentCards: [agentCards[0], agentCards[1], third], run, webTasks });
+  s = resolveTaskDeck({ entries: noPerm2, selected: 'confirm:agent-perm-2', knownApprovals: [...known, 'confirm:agent-perm-2'], blocked: true });
+  assert.equal(s.selected, null, 'a disappearing card does not open another card while blocked');
+  assert.equal(s.changed, true);
+  s = resolveTaskDeck({ entries: noPerm2, selected: 'confirm:agent-perm-2', knownApprovals: [...known, 'confirm:agent-perm-2'], blocked: false });
+  assert.equal(s.selected, 'confirm:conf-1', 'unblocked fallback opens a pending approval');
+  const firstOnly = taskDeckEntries({ agentCards: [agentCards[0]] });
+  s = resolveTaskDeck({ entries: firstOnly, selected: null, knownApprovals: [], blocked: true });
+  assert.equal(s.selected, null, 'a first approval does not auto-open while the user is typing with no shown card');
+  assert.equal(s.changed, false);
+  assert.equal(resolveTaskDeck({ entries: firstOnly, selected: null, knownApprovals: [], blocked: false }).selected, 'confirm:agent-perm-1');
   const single = taskDeckEntries({ webTasks: [webTasks[0]] });
   assert.equal(single.length, 1);
   s = resolveTaskDeck({ entries: single, selected: null, knownApprovals: [] });

@@ -867,7 +867,8 @@ function refreshDynamic(root) {
     const chipScroll = chips.scrollLeft;
     const chipHtml = taskChipsHtml(entries, view.deckSelected);
     if (setHtml(chips, chipHtml)) chips.scrollLeft = chipScroll;
-    chips.hidden = entries.length < 2;
+    const showChips = entries.length > 1 || (entries.length === 1 && view.deckSelected !== entries[0].key);
+    chips.hidden = !showChips;
   }
   paintTaskElapsed(root, run);
 

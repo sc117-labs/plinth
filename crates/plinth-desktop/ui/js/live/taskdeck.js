@@ -37,7 +37,8 @@ export function resolveTaskDeck({ entries = [], selected = null, knownApprovals 
   for (const entry of entries) if (entry.pendingApproval) known.add(entry.key);
   let next = selected && keys.has(selected) ? selected : null;
   if (!next) {
-    const fallback = entries.find((entry) => entry.pendingApproval) || entries[0] || null;
+    // No automatic card change or first-approval reveal while the user is typing, focused in a card or hovering the overlay.
+    const fallback = blocked ? null : (entries.find((entry) => entry.pendingApproval) || entries[0] || null);
     next = fallback ? fallback.key : null;
   } else if (fresh.length) {
     const shown = entries.find((entry) => entry.key === next);
