@@ -180,10 +180,15 @@ Every accepted manifest must pass all of these:
 | `pub_date` is not more than **400 days** old | `app_update_stale` |
 | `pub_date` is not more than **48 hours** in the future (clock-skew allowance) | `app_update_stale` |
 | `pub_date` is not older than the last accepted manifest's `pub_date` | `app_update_stale` (replay) |
+| For an equal `pub_date`: the version is not lower than the last accepted version, and at the same version/date the manifest digest matches when one was recorded | `app_update_stale` (replay) |
 
-The state file is `manifest-state.json` next to the pending package. A missing or unreadable record means "no previous
-manifest" rather than a trusted one. The bounds are constants in `trust.rs` (`DEFAULT_MAX_AGE_DAYS`, `FUTURE_SKEW_SECS`)
-and are deliberately generous: an old release with no newer one is a dead channel, not a reason to accept a replay.
+The state file is `manifest-state.json` next to the pending package. It records `{version, pub_date, pub_date_unix}` and,
+for newer writes, `manifest_sha256` (the SHA-256 of the accepted manifest bytes); older records without the digest stay
+readable, and their same version/date check falls back to version/date only. A missing or unreadable record means "no
+previous manifest" rather than a trusted one. Saves take the state file's cross-process lock, re-read the record and
+write only a strictly newer one (so concurrent checks cannot regress it), using a unique temp file + fsync + atomic
+rename. The bounds are constants in `trust.rs` (`DEFAULT_MAX_AGE_DAYS`, `FUTURE_SKEW_SECS`) and are deliberately
+generous: an old release with no newer one is a dead channel, not a reason to accept a replay.
 
 Linux keeps the existing NSIS/`apt` behaviour: the `.deb` is downloaded and the person runs `sudo apt install`; the
 AppImage replaces itself and keeps `<name>.old` until the next successful start. Neither path changes here.
