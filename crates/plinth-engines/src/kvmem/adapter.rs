@@ -711,7 +711,9 @@ impl EngineAdapter for KvmemAdapter {
             version: info.version.to_string(),
             backend: info.backend,
         };
-        let dir_name = build.dir_name();
+        let dir_name = build.checked_dir_name().map_err(|why| {
+            Error::Unsupported(format!("the KVMem build in {} cannot be imported: {why}; nothing was changed.", found.root.display()))
+        })?;
         let _destination = lock_destination(&self.library, EngineId::Kvmem, &dir_name)?;
         let dest = self.library.build_dir(EngineId::Kvmem, &dir_name);
         if dest.exists() {

@@ -1931,19 +1931,15 @@ pub fn package_shape_conflict(
 /// the staged folder by rename (true). A different shape is refused with `ImportConflict` before anything
 /// is moved or written; the desktop's found-build path uses this after its staging start-up test.
 pub fn publish_staged_build(lib: &Library, staged: &InstalledBuild, found: &FoundBuild) -> Result<(InstalledBuild, bool)> {
-    let name = staged.build.dir_name();
-    let _destination = engine_build::lock_destination(lib, EngineId::Strata, &name)?;
-    let dest = lib.build_dir(EngineId::Strata, &name);
-    if let Some(existing) = engine_build::installed_from(&dest) {
+    let target = engine_build::validate_staged_publish(lib, EngineId::Strata, staged)?;
+    let _destination = engine_build::lock_destination(lib, EngineId::Strata, &target.name)?;
+    if let Some(existing) = engine_build::installed_from(&target.dest) {
         if let Some(err) = package_shape_conflict(&staged.build.version, staged.build.backend.as_str(), &existing.root, &existing.server_exe, &found.root, &found.server_exe) {
             return Err(err);
         }
         return Ok((existing, false));
     }
-    let parent = lib.engines_dir(EngineId::Strata);
-    std::fs::create_dir_all(&parent).map_err(|source| Error::Io { path: parent, source })?;
-    std::fs::rename(&staged.root, &dest).map_err(|source| Error::Io { path: dest.clone(), source })?;
-    let installed = engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "Strata".into() })?;
+    let installed = engine_build::publish_staged_locked(lib, &target, staged)?;
     Ok((installed, true))
 }
 
@@ -2017,6 +2013,13 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
+        if found.engine != EngineId::Strata {
+            return Err(Error::Unsupported(format!("{} is not a Strata build", found.engine.as_str())));
+        }
+        let build_ref = BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: found.backend };
+        let dest_name = build_ref.checked_dir_name().map_err(|why| {
+            Error::Unsupported(format!("the Strata build in {} cannot be imported: {why}; nothing was changed.", found.root.display()))
+        })?;
         for k in ["python", "control_dir", "release_json"] {
             if !found.components.contains_key(k) {
                 return Err(Error::ImportIncomplete(format!(
@@ -2057,7 +2060,7 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: found.backend },
+            build: build_ref,
             commit: found.commit.clone(),
             server_exe_rel: PathBuf::from(&exe_name),
             linked_components: if candidate_q4 {
@@ -2072,7 +2075,6 @@ impl EngineAdapter for StrataAdapter {
         // The same version and backend can be either the q4-lite package (strata-q4-lite.exe) or the upstream
         // strata-engine package (strata.exe). The comparison and the import below are one decision under the
         // destination's cross-process lock, so a concurrent caller sees either the finished winner or neither.
-        let dest_name = meta.build.dir_name();
         let _destination = engine_build::lock_destination(&self.library, EngineId::Strata, &dest_name)?;
         let dest = self.library.build_dir(EngineId::Strata, &dest_name);
         if let Some(existing) = engine_build::installed_from(&dest) {

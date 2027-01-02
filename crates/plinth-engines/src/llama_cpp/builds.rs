@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -317,6 +317,7 @@ pub fn detect(dir: &Path, origin: &str) -> Option<FoundBuild> {
         return None;
     }
     let (version, commit) = read_version(&exe)?;
+    validate_single_path_component(&version).ok()?;
     Some(FoundBuild {
         engine: EngineId::LlamaCpp,
         version,
@@ -334,32 +335,41 @@ pub fn detect(dir: &Path, origin: &str) -> Option<FoundBuild> {
 
 /// The version of a build from what is on disk, without running it: the receipt an import writes (`engine.json`), else the
 /// release-style name of the folder (`llama-b12971-bin-win-cuda-12.4-x64`).
-fn version_from_disk(dir: &Path) -> Option<String> {
+fn version_from_disk(dir: &Path) -> std::result::Result<Option<String>, String> {
     if let Some(j) = std::fs::read(dir.join(ENGINE_JSON)).ok().and_then(|b| serde_json::from_slice::<EngineJson>(&b).ok()) {
         if !j.version.trim().is_empty() {
-            return Some(j.version);
+            validate_single_path_component(&j.version)
+                .map_err(|why| format!("the build version {:?} in engine.json {why}", j.version))?;
+            return Ok(Some(j.version));
         }
     }
     let names = [dir.file_name(), dir.parent().and_then(Path::file_name)];
-    names.into_iter().flatten().find_map(|n| {
+    let version = names.into_iter().flatten().find_map(|n| {
         let name = n.to_string_lossy();
         name.split(|c: char| !c.is_ascii_alphanumeric()).find_map(|t| {
             let digits = t.strip_prefix(['b', 'B'])?;
             (digits.len() >= 3 && digits.chars().all(|c| c.is_ascii_digit())).then(|| format!("b{digits}"))
         })
-    })
+    });
+    Ok(version)
 }
 
 /// Looks at one folder from what is on disk alone: the executable's name, the receipt or the release-style folder name for the
-/// version, the runtime DLLs for the backend. It runs nothing.
+/// version, the runtime DLLs for the backend. It runs nothing. A receipt whose version is not one ordinary
+/// path component is refused instead of listed.
 pub fn detect_static(dir: &Path, origin: &str) -> Option<FoundBuild> {
     let exe = server_exe_in(dir);
     if !exe.is_file() {
         return None;
     }
+    let version = match version_from_disk(dir) {
+        Ok(Some(version)) => version,
+        Ok(None) => UNKNOWN_VERSION.to_string(),
+        Err(_) => return None,
+    };
     Some(FoundBuild {
         engine: EngineId::LlamaCpp,
-        version: version_from_disk(dir).unwrap_or_else(|| UNKNOWN_VERSION.to_string()),
+        version,
         backend: backend_of(dir),
         root: dir.to_path_buf(),
         server_exe: exe,
@@ -424,15 +434,23 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
     std::fs::write(path, bytes).at(path)
 }
 
+pub(crate) use crate::managed::{ensure_managed_engine_dir, is_plain_managed_child, managed_engine_dir, ManagedEngineDir};
+use crate::managed::plain_directory;
+
 pub(crate) fn installed_from(dir: &Path) -> Option<InstalledBuild> {
+    if !plain_directory(dir) {
+        return None;
+    }
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
+    let build = BuildRef { engine: j.engine, version: j.version, backend: j.backend };
+    build.validate().ok()?;
     let bin_dir = match (&j.mode, &j.external_dir) {
         (InstallMode::Referenced, Some(ext)) => ext.clone(),
         _ => dir.to_path_buf(),
     };
     let server_exe = server_exe_in(&bin_dir);
     server_exe.is_file().then(|| InstalledBuild {
-        build: BuildRef { engine: j.engine, version: j.version, backend: j.backend },
+        build,
         root: dir.to_path_buf(),
         bin_dir,
         server_exe,
@@ -444,12 +462,16 @@ pub(crate) fn installed_from(dir: &Path) -> Option<InstalledBuild> {
 
 /// Builds already in the library. The active build (see [`crate::active`]) comes first; the rest
 /// follow best first (backend rank, then newest). Folders with a `.` in their name (`*.installing`)
-/// are unfinished installs and are skipped.
+/// are unfinished installs and are skipped. Only ordinary build folders that are plain direct
+/// children of a validated `<library>/engines/llama_cpp` are listed: a link or junction in that
+/// parent lineage or at a build folder is never followed.
 pub fn installed(lib: &Library) -> Vec<InstalledBuild> {
-    let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(EngineId::LlamaCpp))
+    let Some(managed) = managed_engine_dir(lib, EngineId::LlamaCpp) else { return Vec::new() };
+    let mut v: Vec<InstalledBuild> = std::fs::read_dir(&managed.path)
         .map(|rd| {
             rd.flatten()
                 .filter(|e| !e.file_name().to_string_lossy().contains('.'))
+                .filter(|e| is_plain_managed_child(&managed, &e.path()))
                 .filter_map(|e| installed_from(&e.path()))
                 .collect()
         })
@@ -471,42 +493,94 @@ fn version_num(v: &str) -> u64 {
 
 /// Hardlinks every file of an existing build into `<library>/engines/llama_cpp/<version>-<backend>/`.
 /// Falls back to a reference when links are impossible (other volume). Never writes into the
-/// source folder and never copies the files.
+/// source folder and never copies the files. The import is staged in a fresh private folder, checked
+/// there, and published with an atomic no-replace rename; an existing target (valid, partial, a file
+/// or a link) is never overwritten or cleaned by a failed attempt.
 pub fn import(lib: &Library, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
-    let build = BuildRef { engine: EngineId::LlamaCpp, version: found.version.clone(), backend: found.backend };
-    let dest = lib.build_dir(EngineId::LlamaCpp, &build.dir_name());
-    if let Some(done) = installed_from(&dest) {
-        return Ok(done);
+    import_with_linker(lib, found, sink, |from, to| std::fs::hard_link(from, to))
+}
+
+fn import_with_linker(
+    lib: &Library,
+    found: &FoundBuild,
+    sink: &dyn Progress,
+    mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<InstalledBuild> {
+    if found.engine != EngineId::LlamaCpp {
+        return Err(Error::Unsupported(format!("{} is not a llama.cpp build", found.engine)));
     }
-    std::fs::create_dir_all(&dest).at(&dest)?;
+    let build = BuildRef { engine: EngineId::LlamaCpp, version: found.version.clone(), backend: found.backend };
+    build.validate().map_err(|why| {
+        Error::Unsupported(format!(
+            "the llama.cpp build in {} cannot be imported: {why}; nothing was changed.",
+            found.root.display()
+        ))
+    })?;
+    let name = build.dir_name();
+    let managed = ensure_managed_engine_dir(lib, EngineId::LlamaCpp)?;
+    let managed_id = crate::managed::directory_identity(&managed.path)
+        .ok_or_else(|| Error::Unsupported(format!("{} could not be confirmed as the managed folder", managed.path.display())))?;
+    let dest = managed.path.join(&name);
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.is_dir() && !crate::reparse::metadata_is_link(&dest, &meta) {
+                if let Some(done) = installed_from(&dest) {
+                    return Ok(done);
+                }
+                return Err(Error::Unsupported(format!(
+                    "{} already exists and is not a valid llama.cpp build; Plinth left it in place and did not import over it",
+                    dest.display()
+                )));
+            }
+            return Err(Error::Unsupported(format!(
+                "{} already exists and is not an ordinary build folder; Plinth left it in place and did not import over it",
+                dest.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(Error::Io { path: dest, source }),
+    }
+    let stage = StagingDir::new(&managed.path, "llama-import")?;
+    let staging = stage.path().to_path_buf();
     let task = format!("import {}", build.dir_name());
     let mut linked = 0u64;
-    let mut failure: Option<std::io::Error> = None;
-    let entries: Vec<_> = std::fs::read_dir(&found.root).at(&found.root)?.flatten().collect();
+    let mut failure = false;
+    let mut made: Vec<PathBuf> = Vec::new();
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&found.root).at(&found.root)? {
+        entries.push(entry.map_err(|source| Error::Io { path: found.root.clone(), source })?);
+    }
     let total = entries.len() as u64;
     for e in &entries {
         if crate::engine_build::is_import_metadata_file(&e.file_name().to_string_lossy()) || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue; // top-level files only: llama.cpp release zips are flat
         }
-        if let Err(err) = std::fs::hard_link(e.path(), dest.join(e.file_name())) {
-            failure = Some(err);
-            break;
-        }
-        linked += 1;
-        sink.event(ProgressEvent { task: task.clone(), done_bytes: linked, total_bytes: Some(total), message: None });
-    }
-    let (mode, external) = match failure {
-        None => (InstallMode::Hardlinked, None),
-        Some(_) => {
-            // Remove only the links we made; the originals are untouched.
-            for e in std::fs::read_dir(&dest).at(&dest)?.flatten() {
-                let _ = std::fs::remove_file(e.path());
+        let target = staging.join(e.file_name());
+        match link(&e.path(), &target) {
+            Ok(()) => {
+                made.push(target);
+                linked += 1;
+                sink.event(ProgressEvent { task: task.clone(), done_bytes: linked, total_bytes: Some(total), message: None });
             }
-            (InstallMode::Referenced, Some(found.root.clone()))
+            Err(_) => {
+                failure = true;
+                break;
+            }
         }
+    }
+    let (mode, external) = if !failure {
+        (InstallMode::Hardlinked, None)
+    } else {
+        // Another volume (or any link failure): the build stays where the person keeps it and the
+        // library only records where it is (issue #39, part 5). Nothing is copied and the source is
+        // never written to. Remove only the links this run made inside its own staging folder.
+        for p in &made {
+            let _ = std::fs::remove_file(p);
+        }
+        (InstallMode::Referenced, Some(found.root.clone()))
     };
     write_json(
-        &dest.join(ENGINE_JSON),
+        &staging.join(ENGINE_JSON),
         &EngineJson {
             engine: EngineId::LlamaCpp,
             version: found.version.clone(),
@@ -519,7 +593,55 @@ pub fn import(lib: &Library, found: &FoundBuild, sink: &dyn Progress) -> Result<
             source: None,
         },
     )?;
-    installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
+    // Validate the complete record in the private staging folder before publishing anything.
+    if installed_from(&staging).is_none() {
+        return Err(Error::NoBuild { engine: "llama.cpp".into() });
+    }
+    // Re-check the managed parent lineage and identity immediately before publication, so a
+    // parent swapped for a link while staging cannot redirect the move.
+    let current = ensure_managed_engine_dir(lib, EngineId::LlamaCpp)?;
+    if current != managed
+        || crate::managed::directory_identity(&current.path) != Some(managed_id)
+        || !is_plain_managed_child(&current, &staging)
+    {
+        return Err(Error::Unsupported(
+            "the library's managed engines folder changed while the import was being staged; nothing was published".into(),
+        ));
+    }
+    let dest = current.path.join(&name);
+    match crate::fsretry::rename_no_replace_atomic(&staging, &dest) {
+        Ok(()) => {
+            stage.disarm();
+        }
+        Err(e) => {
+            let existing = std::fs::symlink_metadata(&dest)
+                .is_ok_and(|meta| meta.is_dir() && !crate::reparse::metadata_is_link(&dest, &meta))
+                .then(|| installed_from(&dest))
+                .flatten();
+            if let Some(done) = existing {
+                return Ok(done);
+            }
+            return Err(Error::Unsupported(format!(
+                "{} already exists or appeared while the import was being published ({}); Plinth left it untouched and did not overwrite or remove it",
+                dest.display(),
+                e.error
+            )));
+        }
+    }
+    if !is_plain_managed_child(&current, &dest) {
+        return Err(Error::Unsupported(format!(
+            "{} did not resolve to a plain direct child of the managed llama.cpp folder after publication",
+            dest.display()
+        )));
+    }
+    let done = installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })?;
+    if done.build != build {
+        return Err(Error::Unsupported(format!(
+            "{} does not hold the imported llama.cpp build after publication",
+            dest.display()
+        )));
+    }
+    Ok(done)
 }
 
 /// Downloads the pinned assets for `build`, checks each SHA-256, unpacks them into one folder.
@@ -538,7 +660,10 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, mirrors: &E
             catalog::RELEASE, build.version
         )));
     }
-    let dest = lib.build_dir(EngineId::LlamaCpp, &build.dir_name());
+    build.validate().map_err(|why| Error::Unsupported(format!("the llama.cpp build cannot be installed: {why}")))?;
+    let name = build.dir_name();
+    let managed = ensure_managed_engine_dir(lib, EngineId::LlamaCpp)?;
+    let dest = managed.path.join(&name);
     if let Some(done) = installed_from(&dest) {
         // The build is in place, so this attempt succeeded: the archives an earlier attempt left in `downloads/`
         // (it failed after downloading them) are of no use to anyone now.
@@ -551,8 +676,7 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, mirrors: &E
         let zips: u64 = catalog::assets(build.backend).iter().map(|a| a.size).sum();
         b.check(&format!("install llama.cpp {}", build.dir_name()), zips.saturating_mul(3))?;
     }
-    let parent = dest.parent().ok_or_else(|| Error::Unsupported(format!("{} has no parent folder", dest.display())))?;
-    let mut stage = StagingDir::new(parent, "llama")?;
+    let stage = StagingDir::new(&managed.path, "llama")?;
     let staging = stage.path().to_path_buf();
     for a in catalog::assets(build.backend) {
         let zip_path = lib.downloads_dir().join(a.file);
@@ -584,8 +708,18 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, mirrors: &E
             source: None,
         },
     )?;
-    crate::fsretry::rename(&staging, &dest).at(&dest)?;
+    crate::fsretry::rename_no_replace_atomic(&staging, &dest).map_err(|e| Error::Unsupported(format!(
+        "{} could not be published with an atomic no-replace move ({}); the existing target was left untouched",
+        dest.display(),
+        e.error
+    )))?;
     stage.disarm();
+    if !is_plain_managed_child(&managed, &dest) {
+        return Err(Error::Unsupported(format!(
+            "{} did not resolve to a plain direct child of the managed llama.cpp folder after publication",
+            dest.display()
+        )));
+    }
     // The result is in place and checked: the server executable, `engine.json`, and the folder under its final name.
     // Only now do the archives go; every failure above keeps them, so a retry unpacks the same files again instead
     // of downloading gigabytes a second time.
@@ -612,6 +746,14 @@ pub(crate) fn finalize_download(
     commit: Option<String>,
     mut source: Provenance,
 ) -> Result<InstalledBuild> {
+    build.validate().map_err(|why| Error::Unsupported(format!("the llama.cpp build cannot be published: {why}")))?;
+    let name = build.dir_name();
+    if dest.file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
+        return Err(Error::Unsupported(format!(
+            "{} is not the checked folder name {name:?} for this llama.cpp build",
+            dest.display()
+        )));
+    }
     source.files = hash_tree(staging)?;
     write_json(
         &staging.join(ENGINE_JSON),
@@ -627,7 +769,11 @@ pub(crate) fn finalize_download(
             source: Some(source),
         },
     )?;
-    crate::fsretry::rename(staging, dest).at(dest)?;
+    crate::fsretry::rename_no_replace_atomic(staging, dest).map_err(|e| Error::Unsupported(format!(
+        "{} could not be published with an atomic no-replace move ({}); the existing target was left untouched",
+        dest.display(),
+        e.error
+    )))?;
     installed_from(dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
 }
 
@@ -650,15 +796,26 @@ pub(crate) fn test_build(lib: &Library, version: &str, backend: Backend, extra_f
     finalize_download(&staging, &dest, &build, None, source).expect("the test build is written the way an install writes one")
 }
 
-/// Whether `dir` still holds exactly the files its install record (`engine.json` -> `source.files`) lists,
-/// ignoring Plinth's own capability record (`plinth-caps.json`, which probes may update) and the install record
-/// itself. Links, junctions and extra files end the match: automatic pruning must never delete a folder to which
-/// a person added their own files.
-pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(), String> {
-    let j: EngineJson = std::fs::read(dir.join(ENGINE_JSON))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or_else(|| "its install record (engine.json) cannot be read".to_string())?;
+/// A verified downloaded install: the files `engine.json` -> `source.files` lists and the metadata
+/// files beside it (`engine.json` itself and any existing `plinth-caps.json` records), all with
+/// the size and SHA-256 seen when the folder was verified.
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadInstall {
+    pub(crate) files: Vec<FileRecord>,
+    pub(crate) metadata: Vec<FileRecord>,
+}
+
+/// Verify that `dir` still holds exactly the files and folders its install record (`engine.json` ->
+/// `source.files`) implies, ignoring Plinth's own capability record (`plinth-caps.json`, which probes
+/// may update) and the install record itself. Links, junctions and extra files or folders end the
+/// match: automatic pruning must never delete a folder to which a person added their own files or
+/// even an empty directory. Returns the verified file list and snapshots of the metadata files so
+/// the caller can remove only exactly what was verified. Links, junctions, extra entries and changed
+/// files in the metadata are refused too.
+pub(crate) fn verify_download_install(dir: &Path) -> std::result::Result<DownloadInstall, String> {
+    let engine_path = dir.join(ENGINE_JSON);
+    let engine_bytes = std::fs::read(&engine_path).map_err(|_| "its install record (engine.json) cannot be read".to_string())?;
+    let j: EngineJson = serde_json::from_slice(&engine_bytes).map_err(|_| "its install record (engine.json) cannot be read".to_string())?;
     if j.mode != InstallMode::Downloaded {
         return Err("it was not installed by Plinth (its record is not a downloaded install)".into());
     }
@@ -666,7 +823,27 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
     if src.files.is_empty() {
         return Err("its install record has an empty file list".into());
     }
-    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, FileRecord>) -> std::result::Result<(), String> {
+    let mut metadata = vec![FileRecord {
+        path: ENGINE_JSON.into(),
+        size: engine_bytes.len() as u64,
+        sha256: plinth_core::hash::sha256_bytes(&engine_bytes),
+    }];
+    fn rel_path(root: &Path, path: &Path) -> std::result::Result<String, String> {
+        Ok(path
+            .strip_prefix(root)
+            .map_err(|e| e.to_string())?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"))
+    }
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<String, FileRecord>,
+        metadata: &mut Vec<FileRecord>,
+        dirs: &mut std::collections::BTreeSet<String>,
+    ) -> std::result::Result<(), String> {
         let rd = std::fs::read_dir(dir).map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
         for e in rd {
             let e = e.map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
@@ -676,20 +853,19 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
                 return Err(format!("{} is a link or junction", p.display()));
             }
             if meta.is_dir() {
-                walk(root, &p, out)?;
+                dirs.insert(rel_path(root, &p)?);
+                walk(root, &p, out, metadata, dirs)?;
             } else if meta.is_file() {
-                let rel = p
-                    .strip_prefix(root)
-                    .map_err(|e| e.to_string())?
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if rel == ENGINE_JSON || crate::caps::record::is_record_name(&rel) {
+                let rel = rel_path(root, &p)?;
+                if rel == ENGINE_JSON {
                     continue;
                 }
                 let size = meta.len();
                 let sha256 = crate::download::sha256_file(&p).map_err(|e| e.to_string())?;
+                if crate::caps::record::is_record_name(&rel) {
+                    metadata.push(FileRecord { path: rel, size, sha256 });
+                    continue;
+                }
                 out.insert(rel.clone(), FileRecord { path: rel, size, sha256 });
             } else {
                 return Err(format!("{} is not a plain file or folder", p.display()));
@@ -698,11 +874,29 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
         Ok(())
     }
     let mut now = std::collections::BTreeMap::new();
-    walk(dir, dir, &mut now)?;
+    let mut dirs = std::collections::BTreeSet::new();
+    walk(dir, dir, &mut now, &mut metadata, &mut dirs)?;
+    let mut expected_dirs = std::collections::BTreeSet::new();
+    for file in src.files.iter().filter(|f| f.path != ENGINE_JSON && !crate::caps::record::is_record_name(&f.path)) {
+        let parts: Vec<&str> = file.path.split('/').collect();
+        if parts.iter().any(|part| part.is_empty() || *part == "." || *part == ".." || part.contains('\\')) {
+            return Err(format!("{} is not a safe path", file.path));
+        }
+        for n in 1..parts.len() {
+            expected_dirs.insert(parts[..n].join("/"));
+        }
+    }
+    if let Some(path) = dirs.iter().find(|p| !expected_dirs.contains(*p)) {
+        return Err(format!("{path} was added"));
+    }
+    if let Some(path) = expected_dirs.iter().find(|p| !dirs.contains(*p)) {
+        return Err(format!("{path} is missing"));
+    }
     let mut was: std::collections::BTreeMap<String, FileRecord> = src
         .files
-        .into_iter()
+        .iter()
         .filter(|f| f.path != ENGINE_JSON && !crate::caps::record::is_record_name(&f.path))
+        .cloned()
         .map(|f| (f.path.clone(), f))
         .collect();
     if let Some(path) = was.keys().find(|p| !now.contains_key(*p)) {
@@ -717,7 +911,20 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
             return Err(format!("{} was changed", path));
         }
     }
-    Ok(())
+    let mut files: Vec<FileRecord> = src
+        .files
+        .into_iter()
+        .filter(|f| f.path != ENGINE_JSON && !crate::caps::record::is_record_name(&f.path))
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    metadata.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(DownloadInstall { files, metadata })
+}
+
+/// Whether `dir` still holds exactly the files its install record (`engine.json` -> `source.files`) lists.
+#[allow(dead_code)]
+pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(), String> {
+    verify_download_install(dir).map(|_| ())
 }
 
 /// Every file below `dir` (except the install record itself), sorted by path.
@@ -963,6 +1170,136 @@ mod tests {
         }
     }
 
+    fn fixture_paths(root: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                out.push(path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"));
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    walk(root, &path, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn detect_static_refuses_a_path_like_receipt_version_instead_of_listing_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("crafted");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(server_exe_name()), b"exe").unwrap();
+        let record = serde_json::json!({
+            "engine": "llama_cpp", "version": "../../../escape", "backend": "cpu", "commit": null,
+            "mode": "downloaded", "external_dir": null, "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        });
+        std::fs::write(dir.join(ENGINE_JSON), record.to_string()).unwrap();
+        assert!(detect_static(&dir, "test").is_none(), "a receipt with a path-like version must not be listed");
+        // A valid receipt version is still listed.
+        let valid = serde_json::json!({
+            "engine": "llama_cpp", "version": "b123", "backend": "cpu", "commit": null,
+            "mode": "downloaded", "external_dir": null, "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        });
+        std::fs::write(dir.join(ENGINE_JSON), valid.to_string()).unwrap();
+        assert_eq!(detect_static(&dir, "test").unwrap().version, "b123");
+    }
+
+    #[test]
+    fn unicode_and_malformed_receipt_versions_are_checked_without_panicking() {
+        for version in ["abé", "😀", "COMé"] {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let dir = lib.build_dir(EngineId::LlamaCpp, &format!("{version}-cpu"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(server_exe_name()), b"exe").unwrap();
+            let record = serde_json::json!({
+                "engine": "llama_cpp", "version": version, "backend": "cpu", "commit": null,
+                "mode": "downloaded", "external_dir": null, "imported_from": null,
+                "created_at": "2026-01-01T00:00:00.000Z"
+            });
+            std::fs::write(dir.join(ENGINE_JSON), record.to_string()).unwrap();
+            let found = detect_static(&dir, "test").expect("a safe Unicode receipt version is still listed");
+            assert_eq!(found.version, version);
+            let from_dir = installed_from(&dir).expect("a safe Unicode installed record reads back");
+            assert_eq!(from_dir.build.version, version);
+            let listed = installed(&lib);
+            assert_eq!(listed.iter().map(|b| b.build.version.as_str()).collect::<Vec<_>>(), vec![version]);
+        }
+        // Reserved and malformed metadata is refused or skipped with no panic anywhere in the chain.
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dir = lib.build_dir(EngineId::LlamaCpp, "crafted");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(server_exe_name()), b"exe").unwrap();
+        let reserved = serde_json::json!({
+            "engine": "llama_cpp", "version": "COM1", "backend": "cpu", "commit": null,
+            "mode": "downloaded", "external_dir": null, "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        });
+        std::fs::write(dir.join(ENGINE_JSON), reserved.to_string()).unwrap();
+        assert!(detect_static(&dir, "test").is_none(), "a reserved receipt version is refused from static listing");
+        assert!(installed_from(&dir).is_none(), "a reserved receipt version is not an installed build");
+        assert!(installed(&lib).is_empty(), "installed-build enumeration skips the malformed record safely");
+        std::fs::write(dir.join(ENGINE_JSON), b"{\"engine\":\"llama_cpp\",\"version\":\"\xff\"}").unwrap();
+        let _ = detect_static(&dir, "test");
+        assert!(installed_from(&dir).is_none(), "malformed UTF-8 metadata is not an installed build");
+        assert!(installed(&lib).is_empty());
+    }
+
+    #[test]
+    fn import_refuses_path_like_versions_without_creating_any_folder_or_staging() {
+        let bad_versions = [
+            "../../../escape",
+            "../../escape",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "CON",
+            "NUL",
+            "file.",
+            "file ",
+            "",
+        ];
+        for version in bad_versions {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("work");
+            let src = root.join("source");
+            let mut found = fake_found(&src);
+            found.version = version.into();
+            let lib = Library::new(root.join("lib"));
+            let before = fixture_paths(&root);
+            let err = import(&lib, &found, &NoProgress).expect_err("a path-like version must be refused before publication");
+            assert!(!err.to_string().is_empty(), "{version:?}");
+            assert_eq!(fixture_paths(&root), before, "version {version:?} must not create an escaped or staging folder");
+            assert!(!root.join("escape-cpu").exists(), "version {version:?} must not publish outside the managed folder");
+            assert!(!lib.root().exists(), "version {version:?} must be refused before the library is touched");
+        }
+    }
+
+    #[test]
+    fn import_refuses_an_absolute_path_in_a_found_version_without_creating_it() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("work");
+        let src = root.join("source");
+        let mut found = fake_found(&src);
+        let absolute = root.join("absolute-escape").to_string_lossy().into_owned();
+        found.version = absolute;
+        let lib = Library::new(root.join("lib"));
+        let before = fixture_paths(&root);
+        let err = import(&lib, &found, &NoProgress).expect_err("an absolute version must be refused");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(fixture_paths(&root), before, "no escaped folder may be created for an absolute version");
+        assert!(!root.join("absolute-escape-cpu").exists());
+        assert!(!lib.root().exists());
+    }
+
     #[test]
     fn import_hardlinks_and_leaves_source_untouched() {
         let t = tempfile::tempdir().unwrap();
@@ -979,6 +1316,126 @@ mod tests {
         let again = import(&lib, &found, &crate::adapter::NoProgress).unwrap();
         assert_eq!(again.root, b.root);
         assert_eq!(installed(&lib).len(), 1);
+    }
+
+    #[test]
+    fn import_does_not_touch_a_preexisting_invalid_target_with_user_notes() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("my-notes.txt"), b"precious user notes").unwrap();
+        std::fs::write(dest.join(ENGINE_JSON), b"{ broken user record").unwrap();
+        let err = import(&lib, &found, &crate::adapter::NoProgress).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(dest.join("my-notes.txt")).unwrap(), b"precious user notes", "an existing invalid target and the user's notes are left untouched");
+        assert_eq!(std::fs::read(dest.join(ENGINE_JSON)).unwrap(), b"{ broken user record", "the broken record in the pre-existing target is not overwritten");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2, "nothing was imported into the pre-existing target folder");
+    }
+
+    #[test]
+    fn import_does_not_touch_a_preexisting_user_file_at_the_target_path() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"user file with the build folder's name").unwrap();
+        let err = import(&lib, &found, &crate::adapter::NoProgress).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"user file with the build folder's name", "a same-name user file is left untouched");
+        assert_eq!(std::fs::read_dir(dest.parent().unwrap()).unwrap().filter(|e| e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".plinth-staging-"))).count(), 0);
+    }
+
+    #[test]
+    fn import_does_not_delete_preexisting_files_when_a_hardlink_would_fail() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        std::fs::create_dir_all(&dest).unwrap();
+        // A pre-existing file with the same name as a source file makes the old direct hardlink fail;
+        // its cleanup loop then deleted every top-level entry of the target folder, notes included.
+        std::fs::write(dest.join(SERVER_EXE), b"user's own server file").unwrap();
+        std::fs::write(dest.join("my-notes.txt"), b"precious user notes").unwrap();
+        let err = import(&lib, &found, &crate::adapter::NoProgress).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(dest.join("my-notes.txt")).unwrap(), b"precious user notes", "notes survive a failed import");
+        assert_eq!(std::fs::read(dest.join(SERVER_EXE)).unwrap(), b"user's own server file", "the same-name user file survives a failed import");
+        assert!(!dest.join("ggml.dll").exists());
+        assert!(!dest.join(ENGINE_JSON).exists(), "no install record was written into the pre-existing folder");
+    }
+
+    #[test]
+    fn import_clean_build_leaves_no_private_staging_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let b = import(&lib, &found, &crate::adapter::NoProgress).unwrap();
+        assert!(b.server_exe.is_file());
+        let parent = lib.engines_dir(EngineId::LlamaCpp);
+        let leftovers: Vec<_> = std::fs::read_dir(&parent).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".plinth-staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "a successful import publishes its staging folder and leaves no staging behind: {:?}", leftovers.iter().map(|e| e.path()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn hardlink_failure_falls_back_to_a_reference_and_cleans_only_its_staged_links() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let calls = std::cell::Cell::new(0u32);
+        let b = import_with_linker(&lib, &found, &crate::adapter::NoProgress, |from, to| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 1 {
+                std::fs::hard_link(from, to)
+            } else {
+                // Like a hardlink refused across volumes (EXDEV on Unix, cross-device on Windows).
+                Err(std::io::Error::from_raw_os_error(18))
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2, "the simulated cross-volume failure happens after one link was staged");
+        assert_eq!(b.mode, InstallMode::Referenced);
+        assert_eq!(b.bin_dir, src, "the referenced build still runs from its source folder");
+        assert_eq!(b.server_exe, src.join(SERVER_EXE));
+        assert!(src.join("ggml.dll").is_file(), "the source folder is untouched");
+        let entries: Vec<_> = std::fs::read_dir(&b.root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries, vec![ENGINE_JSON], "only the reference record is published, no staged links remain: {entries:?}");
+        let parent = lib.engines_dir(EngineId::LlamaCpp);
+        assert!(std::fs::read_dir(&parent).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".plinth-staging-")), "the failed attempt's staging folder is gone");
+        assert_eq!(installed(&lib).len(), 1);
+    }
+
+    #[test]
+    fn a_target_appearing_during_staging_is_never_overwritten_and_only_staging_is_cleaned() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        let dest_for_link = dest.clone();
+        let err = import_with_linker(&lib, &found, &crate::adapter::NoProgress, move |from, to| {
+            if std::fs::symlink_metadata(&dest_for_link).is_err() {
+                std::fs::create_dir(&dest_for_link).unwrap();
+                std::fs::write(dest_for_link.join("my-notes.txt"), b"appeared during import").unwrap();
+            }
+            std::fs::hard_link(from, to)
+        })
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(dest.join("my-notes.txt")).unwrap(), b"appeared during import", "a target that appeared while staging is left untouched");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "the attempt did not overwrite or add anything to the target");
+        let parent = lib.engines_dir(EngineId::LlamaCpp);
+        assert!(std::fs::read_dir(&parent).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".plinth-staging-")), "only the attempt's own private staging folder was cleaned");
     }
 
     fn cpu_build() -> BuildRef {
@@ -1185,7 +1642,6 @@ mod tests {
         std::fs::create_dir_all(lib.downloads_dir()).unwrap();
         std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
         let dest = lib.build_dir(EngineId::LlamaCpp, &cpu_build().dir_name());
-        std::fs::create_dir_all(&dest).unwrap();
         // The old installer used a fixed sibling `<dest>.installing` and deleted it first. A directory a
         // person already keeps there (even one named exactly that) must be preserved, and a unique private
         // staging folder used instead.

@@ -541,7 +541,9 @@ impl EngineAdapter for NinferAdapter {
             });
         }
         let build = BuildRef { engine: EngineId::Ninfer, version: found.version.clone(), backend: found.backend };
-        let dir_name = build.dir_name();
+        let dir_name = build.checked_dir_name().map_err(|why| {
+            Error::Unsupported(format!("the NInfer build in {} cannot be imported: {why}; nothing was changed.", found.root.display()))
+        })?;
         // The version parsed from a bare ninfer-serve.exe is always "local". Serialize
         // registration and never let a second source silently replace the first receipt.
         let _destination = lock_destination(&self.library, EngineId::Ninfer, &dir_name)?;

@@ -18,12 +18,28 @@ use crate::llama_cpp::builds::{self, Provenance, ProvenanceAsset};
 use crate::update::apply_pin;
 use crate::staging::StagingDir;
 
-/// True when `exe` is held open by a running process (Windows refuses a write open of a running
-/// program). Works across processes, so a `plinth run` in another console is seen too.
+/// True when `exe` is held open by a running process: Windows refuses a write open of a running
+/// program with sharing/lock errors 32/33, and Unix refuses it with `ETXTBSY`. Works across
+/// processes (including a copied executable running from an old build folder), so a server started
+/// in another console is seen too.
 pub fn exe_in_use(exe: &Path) -> bool {
     match std::fs::OpenOptions::new().write(true).open(exe) {
         Ok(_) => false,
-        Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)),
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                matches!(e.raw_os_error(), Some(32) | Some(33))
+            }
+            #[cfg(unix)]
+            {
+                e.raw_os_error() == Some(libc::ETXTBSY)
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                let _ = e;
+                false
+            }
+        }
     }
 }
 
@@ -92,7 +108,23 @@ impl Updater {
             }
         };
         let to_ref = BuildRef { engine, version: target.build_tag.clone(), backend };
-        let dest = self.lib.build_dir(engine, &to_ref.dir_name());
+        let dir_name = match to_ref.checked_dir_name() {
+            Ok(name) => name,
+            Err(why) => {
+                return Ok(self.failed(
+                    &current,
+                    Some(&target),
+                    Fail::new(
+                        "lookup",
+                        Coded::new(Code::UpdateLookupFailed).with("detail", why.clone()),
+                        format!("The update target name cannot be used: {why}. Nothing was downloaded or changed."),
+                    ),
+                    t0,
+                    None,
+                ));
+            }
+        };
+        let dest = self.lib.build_dir(engine, &dir_name);
         let same_as_active = current.build.version == target.build_tag && current.build.backend == backend;
         // The check offers an update only when the newest build is *known* to be newer (`check_llama`: `== Some(Greater)`),
         // and the update has to decide the same way. Without an explicit --to, a build that is already newer than the
@@ -627,5 +659,20 @@ enum UpdateError {
 impl From<Fail> for UpdateError {
     fn from(f: Fail) -> Self {
         UpdateError::Fail(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exe_in_use;
+
+    #[test]
+    fn a_running_program_is_seen_as_in_use_and_a_plain_file_is_not() {
+        let running = std::env::current_exe().unwrap();
+        assert!(exe_in_use(&running), "the currently running test program must be detected as in use on every platform: {}", running.display());
+        let t = tempfile::tempdir().unwrap();
+        let idle = t.path().join("not-running");
+        std::fs::write(&idle, b"not a running program").unwrap();
+        assert!(!exe_in_use(&idle), "a plain file is not in use");
     }
 }

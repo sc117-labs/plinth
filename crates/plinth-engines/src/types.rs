@@ -297,10 +297,74 @@ pub struct BuildRef {
     pub backend: Backend,
 }
 
+/// Whether `name` is exactly one ordinary relative path component on every supported platform.
+/// Rejects empty names, `.`/`..`, path separators, drive/UNC/rooted forms, control characters,
+/// characters Windows does not allow in a file name, trailing dots or spaces, and Windows reserved
+/// device names. Callers validate a build version and its final folder name before joining either
+/// to a library path.
+pub fn validate_single_path_component(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("is empty".into());
+    }
+    if name == "." || name == ".." {
+        return Err("is not an ordinary name".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("contains a control character".into());
+    }
+    if name.contains(['/', '\\']) {
+        return Err("contains a path separator".into());
+    }
+    if name.contains(':') {
+        return Err("contains a drive or stream separator".into());
+    }
+    if name.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+        return Err("contains a character not allowed in a file name".into());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("ends with a dot or space".into());
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    // Compare byte prefixes rather than `&upper[..3]`: arbitrary on-disk Unicode metadata can
+    // have a multibyte character whose boundary lies inside the first three bytes.
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (bytes.len() == 4
+            && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+            && matches!(bytes[3], b'1'..=b'9'))
+        || matches!(stem, "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³");
+    if reserved {
+        return Err("is a reserved device name".into());
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(part)), None) if part == std::ffi::OsStr::new(name) => Ok(()),
+        _ => Err("is not one ordinary relative path component".into()),
+    }
+}
+
 impl BuildRef {
     /// Folder name inside `<library>/engines/<engine>/`.
     pub fn dir_name(&self) -> String {
         format!("{}-{}", self.version, self.backend.as_str())
+    }
+
+    /// Validates the version and final folder name as one ordinary relative component each, so
+    /// joining `dir_name()` below a managed engine folder can never traverse or escape it.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        validate_single_path_component(&self.version)
+            .map_err(|why| format!("the {} build version {:?} {why}", self.engine.as_str(), self.version))?;
+        let name = self.dir_name();
+        validate_single_path_component(&name)
+            .map_err(|why| format!("the build folder name {name:?} {why}"))?;
+        Ok(())
+    }
+
+    /// `dir_name()` after [`validate`](Self::validate).
+    pub fn checked_dir_name(&self) -> std::result::Result<String, String> {
+        self.validate()?;
+        Ok(self.dir_name())
     }
 }
 
@@ -2209,6 +2273,41 @@ pub fn check_extra_args_for(engine: EngineId, strata_native: bool, args: &[Strin
 mod tests {
     use super::*;
     use crate::gguf::testutil::Builder;
+
+    #[test]
+    fn build_versions_and_folder_names_must_be_one_ordinary_component() {
+        for bad in [
+            "", ".", "..", "../escape", "../../../escape", "a/b", "a\\b", "/escape", "\\escape", "//server/share/escape",
+            "C:\\escape", "C:/escape", "C:escape", "file.", "file ", "CON", "con.txt", "NUL", "COM1", "LPT9", "a:b", "a*b", "a\0b", "a\nb",
+        ] {
+            assert!(validate_single_path_component(bad).is_err(), "{bad:?} must be refused as a single component");
+        }
+        for good in ["b12971", "b12971-cpu", "0.1.80-cuda12", "0.1.66+3232ad0b", "120a", "unknown", "0.20.poly2"] {
+            assert!(validate_single_path_component(good).is_ok(), "{good:?} is one ordinary component");
+        }
+        for version in ["../../../escape", "C:\\escape", "\\\\server\\share\\escape", "a/b", "..", "file.", "CON"] {
+            let b = BuildRef { engine: EngineId::LlamaCpp, version: version.into(), backend: Backend::Cpu };
+            assert!(b.validate().is_err(), "version {version:?} must be refused before any join");
+            assert!(b.checked_dir_name().is_err());
+        }
+        let ok = BuildRef { engine: EngineId::LlamaCpp, version: "b12971".into(), backend: Backend::Cuda12 };
+        assert_eq!(ok.checked_dir_name().unwrap(), "b12971-cuda12");
+    }
+
+    #[test]
+    fn reserved_name_prefix_check_handles_multibyte_unicode_without_panicking() {
+        // Four UTF-8 bytes where byte index 3 is inside a multibyte character used to panic in
+        // `&upper[..3]`; valid Unicode names remain valid single path components.
+        for good in ["abé", "😀", "aéx", "éab", "COMé"] {
+            assert!(validate_single_path_component(good).is_ok(), "{good:?} is one ordinary component");
+            let b = BuildRef { engine: EngineId::LlamaCpp, version: good.into(), backend: Backend::Cpu };
+            assert!(b.validate().is_ok(), "version {good:?} must validate without panicking");
+            assert_eq!(b.checked_dir_name().unwrap(), format!("{good}-cpu"));
+        }
+        for bad in ["COM1", "com9", "LPT1", "lpt9", "COM¹", "LPT³"] {
+            assert!(validate_single_path_component(bad).is_err(), "{bad:?} is a reserved device name");
+        }
+    }
 
     #[test]
     fn typed_extra_arguments_split_one_element_per_argument() {

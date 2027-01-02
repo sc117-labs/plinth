@@ -35,6 +35,9 @@ bytes.workspace = true
 zip.workspace = true
 zstd = "0.14"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 nvml-wrapper.workspace = true
 # `GetWindowsDirectoryW`, and the shell's own known folders (`SHGetKnownFolderPath`) for the program folder old drivers install under:

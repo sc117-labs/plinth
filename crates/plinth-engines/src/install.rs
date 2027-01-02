@@ -1472,6 +1472,10 @@ fn install_engine_files(
         check_unpack_space(ctx.lib, &archive, engine.label())?;
         unpack(&archive, &staging)?;
         let (meta, dir_name) = finish(&staging)?;
+        meta.build.validate().map_err(|why| Error::Unsupported(format!("the installed {} build cannot be published: {why}; nothing was changed.", engine.as_str())))?;
+        crate::types::validate_single_path_component(&dir_name).map_err(|why| {
+            Error::Unsupported(format!("the installed {} folder name {dir_name:?} {why}; nothing was changed.", engine.as_str()))
+        })?;
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
