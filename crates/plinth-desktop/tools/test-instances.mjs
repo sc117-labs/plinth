@@ -43,11 +43,18 @@ setupDlg.innerHTML = '';
 Object.defineProperty(setupDlg, 'textContent', { get: () => String(setupDlg.innerHTML).replace(/<[^>]*>/g, ' ').trim() });
 setupDlg.showModal = () => { setupDlg.open = true; };
 setupDlg.close = () => { setupDlg.open = false; };
+const launchDlg = fakeEl();
+launchDlg.open = false;
+launchDlg.innerHTML = '';
+Object.defineProperty(launchDlg, 'textContent', { get: () => String(launchDlg.innerHTML).replace(/<[^>]*>/g, ' ').trim() });
+launchDlg.showModal = () => { launchDlg.open = true; };
+launchDlg.close = () => { launchDlg.open = false; };
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
   addEventListener() {},
   querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : fakeEl()),
-  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: (id) => (id === 'dlg-setup' ? setupDlg : null),
+  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(),
+  getElementById: (id) => (id === 'dlg-setup' ? setupDlg : id === 'dlg-instance-launch' ? launchDlg : null),
 };
 globalThis.location = { hash: '#/instances' };
 globalThis.window.__TAURI__ = {
@@ -257,8 +264,8 @@ test('a stopped instance shows its model alias and stopped/not-loaded hint with 
       assert.ok(disabled(out, 'ins-stop', 'alpha'), `${lang}: Stop stays disabled while stopped`);
       assert.match(rows[0], /data-action="ins-start" data-alias="alpha"/, `${lang}: Start binds this alias`);
       assert.deepEqual(rows[0].match(/data-action="[^"]+"/g), [
-        'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"',
-      ], `${lang}: no new row action is added`);
+        'data-action="ins-launch"', 'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"',
+      ], `${lang}: the row carries launch settings and the four lifecycle actions`);
       // Running row shows its model alias but never the stopped/not-loaded hint.
       assert.ok(rows[1].includes(esc(t('instances.model_alias', { model_alias: 'beta-chat' }))), `${lang}: a running model alias is shown`);
       assert.ok(!rows[1].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped hint is not shown while running`);
@@ -698,6 +705,151 @@ test('running instances show their own launch pid, invalid or non-running pids h
       await store.loadInstances();
       assert.ok(!html().includes('ins-pid'), `${lang}: stopped refresh removes every pid label`);
     }
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+const LAUNCH_ROW = () => ({
+  ...WRITER,
+  alias: 'default',
+  state: 'stopped',
+  model_alias: 'main',
+  build_state: {
+    configured: 'v0.7.1-cpu', configured_version: 'v0.7.1', follow_active: false,
+    active: 'v0.12.0-cpu', active_version: 'v0.12.0', active_backend: 'cpu',
+    active_build_dir: 'engines/llama_cpp/v0.12.0-cpu', behind: true,
+    resolved: 'v0.7.1-cpu', resolved_version: 'v0.7.1', problem: null,
+  },
+  launch_defaults: {
+    preset: 'balanced', context: 32768, devices: 'auto', gpu_layers: null, n_cpu_moe: null,
+    cache_type: null, flash_attn: null, batch_size: null, threads: null, embedding: false,
+    mtp: false, extra_args: [], tuning: {}, profile: 'params-file',
+  },
+  launch_overrides: ['context', 'threads'],
+  launch_fields: [
+    { key: 'preset', kind: 'preset', instance: 'balanced', model: 'balanced', effective: 'balanced', explicit: true, overridden: false, editable: true },
+    { key: 'context', kind: 'number', instance: 205824, model: 32768, effective: 205824, explicit: true, overridden: true, editable: true },
+    { key: 'threads', kind: 'number', instance: 6, model: null, effective: 6, explicit: true, overridden: true, editable: true },
+  ],
+  definition: {
+    ...WRITER.definition,
+    alias: 'default',
+    launch: { preset: 'balanced', context: 205824, devices: 'auto', threads: 6, extra_args: [], embedding: false },
+  },
+});
+
+test('pinned builds show a short chip and an explicit switch action, in both languages', () => {
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [LAUNCH_ROW()] });
+      const out = html();
+      assert.ok(out.includes(esc(t('instances.pinned_build', { version: 'v0.7.1' }))), `${lang}: the pinned version chip is shown`);
+      assert.match(out, /data-action="ins-use-build"[^>]*data-build-dir="engines\/llama_cpp\/v0\.12\.0-cpu"/, `${lang}: switch action targets the active build`);
+      assert.ok(out.includes(esc(t('instances.switch_to_build', { version: 'v0.12.0' }))), `${lang}: the action names the current build`);
+      assert.ok(!/aria-disabled="true"[^>]*data-action="ins-use-build"|data-action="ins-use-build"[^>]*aria-disabled="true"/.test(out), `${lang}: a stopped instance can switch explicitly`);
+      assert.ok(out.includes(esc(t('instances.launch_chip', { field: t('params.context'), value: '205824', model: '32768' }))), `${lang}: the row chip shows the effective value next to the model value`);
+      assert.ok(out.includes(esc(t('instances.launch_settings'))), `${lang}: launch settings are reachable from the row`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+test('launch settings dialog marks overrides, resets only the chosen field or all, and offers undo', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  let current = LAUNCH_ROW();
+  const calls = [];
+  const applyChanges = (changes) => {
+    for (const c of changes) {
+      const f = current.launch_fields.find((x) => x.key === c.field);
+      if (!f) continue;
+      f.instance = c.value;
+      f.effective = c.value;
+      f.overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model);
+      current.launch_overrides = current.launch_fields.filter((x) => x.overridden).map((x) => x.key);
+    }
+  };
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      applyChanges(args.req.changes);
+      return { schema: 1, updated: true, definition: current.definition };
+    }
+    if (cmd === 'instances_list') {
+      return { schema: 1, instances: [current], library: 'C:/lib', routing: false, refused: null, migration: null };
+    }
+    if (cmd === 'instance_set_engine') {
+      calls.push(args.req);
+      return { schema: 1, updated: true, definition: current.definition };
+    }
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [current] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    assert.equal(launchDlg.open, true, 'the launch dialog opens');
+    let dlg = launchDlg.innerHTML;
+    assert.ok(dlg.includes(esc(t('instances.launch_model_default'))), 'the dialog labels the model default column');
+    assert.ok(dlg.includes(esc(t('instances.launch_will_use'))), 'and the effective value column');
+    assert.ok(dlg.includes('32768') && dlg.includes('205824'), 'both the model value and the instance value are shown');
+    assert.ok(dlg.includes(esc(t('instances.launch_override'))), 'the overridden field carries a chip');
+    assert.ok(dlg.includes(esc(t('instances.launch_use_default'))), 'each field offers Use model default');
+    assert.ok(dlg.includes(esc(t('instances.launch_use_all'))), 'and the dialog offers using all model defaults');
+    // The reset for one field sends only that field.
+    await screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 32768 }] });
+    assert.equal(current.launch_fields.find((f) => f.key === 'threads').instance, 6, 'the other explicit setting is untouched');
+    dlg = launchDlg.innerHTML;
+    assert.ok(dlg.includes(esc(t('instances.launch_undo'))), 'the dialog shows Undo after the reset');
+    // Undo puts the previous explicit value back through the same command.
+    await screen.actions['il-undo']({});
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 205824 }] });
+    assert.equal(current.launch_fields.find((f) => f.key === 'context').instance, 205824, 'Undo restored the explicit value');
+    // Use all sends only the fields that presently differ from the model defaults, never the matching preset.
+    calls.length = 0;
+    await screen.actions['il-use-all']({});
+    const sent = calls.at(-1);
+    assert.deepEqual(sent.changes.map((c) => c.field).sort(), ['context', 'threads'], 'only overridden fields are reset');
+    assert.deepEqual(sent.changes.find((c) => c.field === 'context'), { field: 'context', value: 32768 });
+    assert.deepEqual(sent.changes.find((c) => c.field === 'threads'), { field: 'threads', value: null });
+    assert.ok(!sent.changes.some((c) => c.field === 'preset'), 'a setting equal to the model default is not touched');
+    // Editing one field saves only that changed field.
+    calls.length = 0;
+    current = LAUNCH_ROW();
+    setup({ rows: [current] });
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    screen.onInput({ target: { closest: (sel) => (sel === '[data-il-field]' || sel === '#dlg-instance-launch' ? { dataset: { ilField: 'context' }, value: '65536' } : null) } });
+    await screen.actions['il-save']({});
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 65536 }] });
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+test('the full log button is visible in the log panel and loads the whole log', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const calls = [];
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_logs') { calls.push(args.req); return { alias: args.req.alias, tail: '[stderr.log]\\nfull line', run_dir: 'C:/lib/runs/writer/1', lines: args.req.lines }; }
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup();
+    screen.actions['ins-logs']({ dataset: { alias: 'writer', scope: String(store.instancesScopeToken()) } });
+    await new Promise((r) => setImmediate(r));
+    const out = html();
+    assert.match(out, /data-action="ins-logs-full"/, 'the log panel has a visible full-log entry');
+    assert.match(out, /data-action="diag-export"/, 'and the shared diagnostics export entry');
+    calls.length = 0;
+    await screen.actions['ins-logs-full']({ dataset: { alias: 'writer', scope: String(store.instancesScopeToken()) } });
+    assert.equal(calls.at(-1).lines, 10000, 'full log asks for the maximum tail');
   } finally {
     i18n.setLanguage('zh-CN');
     globalThis.window.__TAURI__.core.invoke = real;

@@ -5,7 +5,7 @@ use super::{hw, state::App};
 use plinth_core::msg::Code;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::{io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, sync::{Arc, OnceLock, RwLock}, time::SystemTime};
+use std::{io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, RwLock}, time::SystemTime};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -277,9 +277,22 @@ fn bundle_readme(engine_log: bool) -> String {
     )
 }
 
-/// Write the diagnostics zip into `<data dir>\diagnostics\`. Returns the path and the names of the files in it. The engine's raw
-/// log goes in only when `include_engine_log` is true (the user asked for it).
-pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, String> {
+/// The complete, already-redacted contents of one diagnostics bundle. Built once in memory so the
+/// preview shows exactly what a confirmed export writes, and so confirming never builds a different
+/// package from the one the person read.
+struct DiagnosticsBundle {
+    include_engine_log: bool,
+    files: Vec<(String, String)>,
+}
+
+/// Where diagnostics are written: `<data dir>/diagnostics`.
+fn out_dir(app: &App) -> PathBuf {
+    let dir = app.store.path().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    dir.join("diagnostics")
+}
+
+/// Collects every bundle file, clean: the same redaction rules for the preview and for the zip.
+async fn build_bundle(app: &Arc<App>, include_engine_log: bool) -> Result<DiagnosticsBundle, String> {
     if let Some(t) = super::feedback::token() {
         track_secret(&t);
     }
@@ -295,10 +308,6 @@ pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, S
     }
     let summary = hardware_summary(app).await;
     let hw_json = redact_json(&hw::profile_json(&*app.hardware().await));
-    let dir = app.store.path().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let out_dir = dir.join("diagnostics");
-    std::fs::create_dir_all(&out_dir).map_err(|e| super::errors::err(Code::DiagCreateFolderFailed, &[("path", json!(redact(&out_dir.display().to_string()))), ("detail", json!(e.to_string()))]))?;
-    let path = out_dir.join(format!("plinth-diagnostics-{}.zip", plinth_engines::library::utc_compact(SystemTime::now())));
     let settings = settings_for_bundle(read_json(app.store.path()), &app.settings());
     let ui = redact_json(&app.ui.lock().unwrap().clone());
     let app_log = redact(&log_lines(app, 800).join("\n"));
@@ -308,31 +317,139 @@ pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, S
     let launch = app.launch_spec.lock().unwrap().clone().map(|s| redact(&s)).unwrap_or_default();
     let inst = redact_json(&serde_json::to_value(app.instance.lock().unwrap().clone()).unwrap_or(Value::Null));
     let readme = bundle_readme(include_engine_log);
+    let mut files: Vec<(String, String)> = vec![
+        ("README.txt".into(), readme),
+        ("summary.txt".into(), format!("{summary}\nInstance state: {}\n", inst)),
+        ("settings.json".into(), serde_json::to_string_pretty(&settings).unwrap_or_default()),
+        ("desktop-ui.json".into(), serde_json::to_string_pretty(&ui).unwrap_or_default()),
+        ("hardware.json".into(), serde_json::to_string_pretty(&hw_json).unwrap_or_default()),
+        ("app.log".into(), app_log),
+    ];
+    if let Some(log) = engine_log {
+        files.push(("engine-stderr.log".into(), log));
+    }
+    files.push(("gateway-access.jsonl".into(), access));
+    files.push(("launch.txt".into(), launch));
+    Ok(DiagnosticsBundle { include_engine_log, files })
+}
+
+/// Writes a built bundle into `<data dir>/diagnostics/` and returns the saved path and its files.
+fn write_bundle(app: &Arc<App>, bundle: &DiagnosticsBundle) -> Result<Value, String> {
+    let out_dir = out_dir(app);
+    std::fs::create_dir_all(&out_dir).map_err(|e| super::errors::err(Code::DiagCreateFolderFailed, &[("path", json!(redact(&out_dir.display().to_string()))), ("detail", json!(e.to_string()))]))?;
+    let path = out_dir.join(format!("plinth-diagnostics-{}.zip", plinth_engines::library::utc_compact(SystemTime::now())));
     let res = (|| -> Result<Vec<String>, String> {
         let f = std::fs::File::create(&path).map_err(|e| super::errors::err(Code::DiagCreateFailed, &[("detail", json!(e.to_string()))]))?;
         let mut zip = zip::ZipWriter::new(f);
         let mut names = vec![];
-        add(&mut zip, "README.txt", &readme, &mut names)?;
-        add(&mut zip, "summary.txt", &format!("{summary}\nInstance state: {}\n", inst), &mut names)?;
-        add(&mut zip, "settings.json", &serde_json::to_string_pretty(&settings).unwrap_or_default(), &mut names)?;
-        add(&mut zip, "desktop-ui.json", &serde_json::to_string_pretty(&ui).unwrap_or_default(), &mut names)?;
-        add(&mut zip, "hardware.json", &serde_json::to_string_pretty(&hw_json).unwrap_or_default(), &mut names)?;
-        add(&mut zip, "app.log", &app_log, &mut names)?;
-        if let Some(log) = &engine_log {
-            add(&mut zip, "engine-stderr.log", log, &mut names)?;
+        for (name, body) in &bundle.files {
+            add(&mut zip, name, body, &mut names)?;
         }
-        add(&mut zip, "gateway-access.jsonl", &access, &mut names)?;
-        add(&mut zip, "launch.txt", &launch, &mut names)?;
         zip.finish().map_err(|e| e.to_string())?;
         Ok(names)
     })();
     match res {
-        Ok(names) => Ok(json!({ "path": path.to_string_lossy(), "dir": out_dir.to_string_lossy(), "files": names, "engine_log": include_engine_log, "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) })),
+        Ok(names) => Ok(json!({
+            "path": path.to_string_lossy(),
+            "dir": out_dir.to_string_lossy(),
+            "files": names,
+            "engine_log": bundle.include_engine_log,
+            "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        })),
         Err(e) => {
             let _ = std::fs::remove_file(&path);
             Err(e)
         }
     }
+}
+
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+fn preview_json(app: &Arc<App>, bundle: &DiagnosticsBundle, id: &str) -> Value {
+    let files: Vec<&str> = bundle.files.iter().map(|(name, _)| name.as_str()).collect();
+    let bytes: usize = bundle.files.iter().map(|(_, body)| body.len()).sum();
+    let app_log_preview = last_lines(
+        &bundle
+            .files
+            .iter()
+            .find(|(name, _)| name == "app.log")
+            .map(|(_, body)| body.as_str())
+            .unwrap_or(""),
+        20,
+    );
+    let engine_log_preview = bundle
+        .files
+        .iter()
+        .find(|(name, _)| name == "engine-stderr.log")
+        .map(|(_, body)| last_lines(body, 20));
+    let settings_preview = bundle
+        .files
+        .iter()
+        .find(|(name, _)| name == "settings.json")
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    json!({
+        "preview": true,
+        "written": false,
+        "preview_id": id,
+        "engine_log": bundle.include_engine_log,
+        "folder": out_dir(app).to_string_lossy(),
+        "files": files,
+        "bytes": bytes,
+        "app_log_preview": app_log_preview,
+        "engine_log_preview": engine_log_preview,
+        "settings_preview": settings_preview,
+    })
+}
+
+/// The last preview the person was shown (id + built bundle). A confirmed export writes only this
+/// bundle and only once; a mismatched or reused id writes nothing and returns a fresh preview.
+static PREVIEW: Mutex<Option<(String, DiagnosticsBundle)>> = Mutex::new(None);
+
+/// Build the bundle and show it locally without writing anything. The person confirms before the
+/// zip exists; every file in the preview is already redacted exactly as the saved one will be.
+pub async fn preview(app: &Arc<App>, include_engine_log: bool) -> Result<Value, String> {
+    let bundle = build_bundle(app, include_engine_log).await?;
+    let id = app.next_id("diag");
+    let out = preview_json(app, &bundle, &id);
+    *PREVIEW.lock().unwrap_or_else(|p| p.into_inner()) = Some((id, bundle));
+    Ok(out)
+}
+
+/// Write the exact bundle the person was shown, identified by `preview_id`. Without a matching
+/// preview nothing is written: a fresh preview comes back instead (`written: false`).
+pub async fn export_previewed(app: &Arc<App>, preview_id: Option<&str>, include_engine_log: bool) -> Result<Value, String> {
+    let taken = {
+        let mut g = PREVIEW.lock().unwrap_or_else(|p| p.into_inner());
+        match (preview_id, g.as_ref()) {
+            (Some(id), Some((sid, bundle))) if id == sid && bundle.include_engine_log == include_engine_log => g.take().map(|(_, b)| b),
+            _ => None,
+        }
+    };
+    let Some(bundle) = taken else {
+        let bundle = build_bundle(app, include_engine_log).await?;
+        let id = app.next_id("diag");
+        let out = preview_json(app, &bundle, &id);
+        *PREVIEW.lock().unwrap_or_else(|p| p.into_inner()) = Some((id, bundle));
+        return Ok(out);
+    };
+    let mut v = write_bundle(app, &bundle)?;
+    v["written"] = json!(true);
+    v["preview"] = json!(false);
+    Ok(v)
+}
+
+/// Write the diagnostics zip into `<data dir>\diagnostics\`. Returns the path and the names of the files in it. The engine's raw
+/// log goes in only when `include_engine_log` is true (the user asked for it).
+pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, String> {
+    let bundle = build_bundle(app, include_engine_log).await?;
+    let mut v = write_bundle(app, &bundle)?;
+    v["written"] = json!(true);
+    v["preview"] = json!(false);
+    Ok(v)
 }
 #[cfg(test)]
 mod tests {
@@ -546,6 +663,45 @@ mod tests {
             notes: Vec::new(),
             probe_ms: 0,
         }
+    }
+
+    /// The preview is local and redacted: it writes nothing and shows the cleaned text; only the
+    /// exact preview the person confirmed writes the zip, once, through the same built bundle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn diagnostics_preview_is_local_and_confirmed_export_writes_only_the_shown_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let token = "SYNTH-PREVIEW-TOKEN-0123456789abcdef";
+        track_secret(token);
+        app.logs.lock().unwrap().push_back(super::super::state::LogLine {
+            ts_ms: 1, level: "error", source: "test",
+            text: format!(r"calling with {token} from C:\Users\Alice\secret\file.gguf failed"),
+        });
+        let p = preview(&app, false).await.unwrap();
+        assert_eq!(p["written"], json!(false));
+        assert_eq!(p["preview"], json!(true));
+        assert!(p["preview_id"].is_string(), "{p}");
+        assert!(p["files"].as_array().unwrap().iter().any(|f| f == "app.log"), "{p}");
+        let shown = p["app_log_preview"].as_str().unwrap();
+        assert!(!shown.contains(token), "the preview never shows a tracked token: {shown}");
+        assert!(!shown.contains("Alice"), "the preview never shows the user name: {shown}");
+        assert!(shown.contains("<secret>") && shown.contains("<user>"), "{shown}");
+        assert!(!dir.path().join("diagnostics").exists(), "a preview writes no folder or file");
+
+        // A wrong preview id writes nothing either.
+        let wrong = export_previewed(&app, Some("not-a-preview"), false).await.unwrap();
+        assert_eq!(wrong["written"], json!(false));
+        assert!(wrong["preview_id"].is_string());
+        assert!(!dir.path().join("diagnostics").exists(), "a mismatched preview id writes nothing");
+
+        // The confirmed preview writes exactly the bundle that was previewed, once.
+        let fresh = preview(&app, false).await.unwrap();
+        let out = export_previewed(&app, fresh["preview_id"].as_str(), false).await.unwrap();
+        assert_eq!(out["written"], json!(true));
+        let path = PathBuf::from(out["path"].as_str().unwrap());
+        assert!(path.is_file(), "{out}");
+        let reused = export_previewed(&app, fresh["preview_id"].as_str(), false).await.unwrap();
+        assert_eq!(reused["written"], json!(false), "one preview exports once");
     }
 
     /// Runs the real `export`, opens the zip again and checks every entry: the desktop log queue really reaches

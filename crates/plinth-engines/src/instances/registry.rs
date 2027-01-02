@@ -897,6 +897,98 @@ pub struct RegistryInstance {
     pub queue: QueueSnapshot,
 }
 
+/// Applies one partial launch-parameter edit to a definition: only the named keys are touched.
+/// `tuning.<key>` addresses one entry of the raw tuning object (a `null` removes it); the fixed
+/// fields are the same keys `LaunchParams` carries. Values are validated afterwards by
+/// `Instance::validate`, so an out-of-range number or an unknown tuning key is refused whole
+/// and the previous file stays as it was.
+fn apply_launch_changes(
+    launch: &mut crate::instances::LaunchParams,
+    changes: &[(String, serde_json::Value)],
+) -> std::result::Result<(), String> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut v = serde_json::to_value(&*launch).map_err(|e| format!("launch settings cannot be written: {e}"))?;
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| "the launch settings are not an object".to_string())?;
+    for (field, value) in changes {
+        if let Some(key) = field.strip_prefix("tuning.") {
+            if key.is_empty() || key.contains('.') || key.starts_with('_') {
+                return Err(format!("launch.{field} is not a tuning field this version can change"));
+            }
+            if value.is_null() {
+                let remove = match obj.get_mut("tuning") {
+                    Some(serde_json::Value::Object(t)) => {
+                        t.remove(key);
+                        t.is_empty()
+                    }
+                    _ => false,
+                };
+                if remove {
+                    obj.remove("tuning");
+                }
+            } else {
+                let entry = obj
+                    .entry("tuning")
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if !entry.is_object() {
+                    *entry = serde_json::Value::Object(serde_json::Map::new());
+                }
+                entry.as_object_mut().unwrap().insert(key.to_string(), value.clone());
+            }
+            continue;
+        }
+        match field.as_str() {
+            "preset" | "devices" => {
+                if value.is_null() {
+                    return Err(format!("launch.{field} cannot be empty"));
+                }
+                obj.insert(field.clone(), value.clone());
+            }
+            "embedding" => {
+                if !value.is_boolean() {
+                    return Err("launch.embedding must be true or false".into());
+                }
+                obj.insert(field.clone(), value.clone());
+            }
+            "mtp" => {
+                if !value.is_boolean() {
+                    return Err("launch.mtp must be true or false".into());
+                }
+                if value == &serde_json::Value::Bool(false) {
+                    obj.remove(field);
+                } else {
+                    obj.insert(field.clone(), value.clone());
+                }
+            }
+            "context" | "gpu_layers" | "n_cpu_moe" | "cache_type" | "flash_attn" | "batch_size" | "threads" => {
+                if value.is_null() {
+                    obj.remove(field);
+                } else {
+                    obj.insert(field.clone(), value.clone());
+                }
+            }
+            "extra_args" => {
+                if !value.is_array() {
+                    return Err("launch.extra_args must be a list of arguments".into());
+                }
+                if value.as_array().is_some_and(|a| a.is_empty()) {
+                    obj.remove(field);
+                } else {
+                    obj.insert(field.clone(), value.clone());
+                }
+            }
+            _ => {
+                return Err(format!("launch.{field} cannot be changed from this screen"));
+            }
+        }
+    }
+    *launch = serde_json::from_value(v).map_err(|e| format!("launch settings are not valid: {e}"))?;
+    Ok(())
+}
+
 /// Alias → runner, owned by the host (see the module doc). Clones share one registry.
 #[derive(Clone)]
 pub struct InstanceRegistry {
@@ -1352,6 +1444,72 @@ impl InstanceRegistry {
         drop(entries);
         // The write is now on disk: refresh the fingerprints so the next `refresh` does not
         // re-read this same change (a running instance's definition is never replaced under it).
+        self.refresh_fingerprints().await;
+        Ok(stored)
+    }
+
+    /// Changes launch parameters on a stopped definition: only the named fields are written;
+    /// every other explicit setting, the engine pin and the diagnostics stay exactly as they
+    /// were. A running, starting or stopping instance is refused with 409 `instance_running`:
+    /// the process keeps the values it started with, and a definition that changed under it
+    /// would make configured and actual disagree. The write goes through the store, under its
+    /// lock, and the entries are updated before this answers.
+    pub async fn set_launch(&self, alias: &str, changes: &[(String, serde_json::Value)]) -> Result<Instance, ManageError> {
+        let key = alias.trim().to_ascii_lowercase();
+        let entries = self.inner.entries.lock().await;
+        let Some(entry) = entries.get(&key).cloned() else {
+            return Err(mem_err(
+                404,
+                Code::InstanceUnknown,
+                format!("there is no instance called {alias:?}"),
+            )
+            .with("alias", alias.to_string()));
+        };
+        let _lifecycle = match entry.lifecycle.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(mem_err(
+                    409,
+                    Code::InstanceRunning,
+                    format!(
+                        "instance {:?} is starting; wait for the start to finish or fail before changing its launch settings",
+                        entry.definition().alias
+                    ),
+                )
+                .with("alias", entry.definition().alias)
+                .with("state", "starting".to_string()));
+            }
+        };
+        let view = entry.runner.view();
+        if entry.busy() {
+            return Err(mem_err(
+                409,
+                Code::InstanceRunning,
+                format!(
+                    "instance {:?} is {}; stop it before changing its launch settings (the running process keeps the values it started with)",
+                    entry.definition().alias,
+                    view.state.as_str()
+                ),
+            )
+            .with("alias", entry.definition().alias)
+            .with("state", view.state.as_str().to_string()));
+        }
+        if entry.session.is_some() {
+            return Err(mem_err(409, Code::InstanceInvalid, "workbench launches have no saved launch settings"));
+        }
+        let mut def = self.inner.store.get(&entry.definition().alias)?;
+        apply_launch_changes(&mut def.launch, changes).map_err(|detail| {
+            mem_err(400, Code::InstanceInvalid, detail).with("alias", def.alias.clone())
+        })?;
+        def.validate().map_err(|reason| {
+            mem_err(400, Code::InstanceInvalid, reason).with("alias", def.alias.clone())
+        })?;
+        self.inner.store.put(&def)?;
+        let stored = self.inner.store.get(&def.alias)?;
+        entry.set_definition(stored.clone());
+        drop(_lifecycle);
+        drop(entry);
+        drop(entries);
         self.refresh_fingerprints().await;
         Ok(stored)
     }
@@ -2314,6 +2472,29 @@ mod tests {
         q.reset_for(2);
         assert!(q.wall().is_none());
         assert!(q.acquire().await.is_ok());
+    }
+
+    #[test]
+    fn partial_launch_changes_keep_every_other_explicit_field() {
+        let mut l = crate::instances::LaunchParams {
+            context: Some(205824),
+            threads: Some(6),
+            extra_args: vec!["--temp".into(), "0.7".into()],
+            ..Default::default()
+        };
+        apply_launch_changes(&mut l, &[("context".into(), serde_json::json!(32768))]).unwrap();
+        assert_eq!(l.context, Some(32768));
+        assert_eq!(l.threads, Some(6), "another explicit field is untouched");
+        assert_eq!(l.extra_args, vec!["--temp".to_string(), "0.7".to_string()]);
+        apply_launch_changes(&mut l, &[("context".into(), serde_json::Value::Null)]).unwrap();
+        assert_eq!(l.context, None, "null clears an optional field instead of writing a sentinel");
+        assert_eq!(l.threads, Some(6));
+        apply_launch_changes(&mut l, &[("tuning.parallel".into(), serde_json::json!(2))]).unwrap();
+        assert_eq!(l.tuning.as_ref().unwrap()["parallel"], 2);
+        assert_eq!(l.threads, Some(6));
+        assert!(apply_launch_changes(&mut l, &[("preset".into(), serde_json::Value::Null)]).is_err());
+        assert_eq!(l.context, None, "a refused edit leaves the record unchanged");
+        assert_eq!(l.threads, Some(6));
     }
 
     /// A late `Running` event of the same launch generation must not lift the wall a stop put

@@ -605,6 +605,7 @@ pub(super) async fn publish_instance_inner(
     {
         let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
         let mmproj = mmproj.clone();
+        *app.run_dir.lock().unwrap() = view.run_dir.clone();
         engine::set_instance_opt(app, handle, move |i| {
             i.state = "running";
             i.port = port;
@@ -1095,6 +1096,89 @@ pub async fn instance_logs(handle: AppHandle, app: A<'_>, req: InstanceLogsReq) 
     instances::logs(&layer, &req.alias, req.lines).await.map_err(|u| u.plain())
 }
 
+#[derive(Deserialize)]
+pub struct InstanceLaunchChange {
+    field: String,
+    value: Value,
+}
+
+#[derive(Deserialize)]
+pub struct InstanceLaunchReq {
+    alias: String,
+    changes: Vec<InstanceLaunchChange>,
+}
+
+/// Change named launch settings on one stopped instance. Never resets anything by itself: the caller
+/// sends each changed field explicitly, and every other explicit setting stays as it was.
+#[tauri::command]
+pub async fn instance_launch_update(handle: AppHandle, app: A<'_>, req: InstanceLaunchReq) -> R<Value> {
+    let app = app.inner().clone();
+    let _write = app.begin_write()?;
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let changes: Vec<(String, Value)> = req.changes.into_iter().map(|c| (c.field, c.value)).collect();
+    let out = instances::update_launch(&layer, &req.alias, changes).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} launch settings updated", req.alias));
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct InstanceEngineReq {
+    alias: String,
+    /// Library-relative build folder (`engines/<engine>/<version>-<backend>`) to pin.
+    #[serde(default)]
+    build_dir: Option<String>,
+    #[serde(default)]
+    follow_active: bool,
+}
+
+/// Pin one stopped instance to an installed build, or make it follow the engine's active build.
+/// Nothing switches automatically: after an engine update a pinned instance stays on its build
+/// until this explicit choice (#313, #849).
+#[tauri::command]
+pub async fn instance_set_engine(handle: AppHandle, app: A<'_>, req: InstanceEngineReq) -> R<Value> {
+    let app = app.inner().clone();
+    let _write = app.begin_write()?;
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::set_engine(&layer, &req.alias, req.build_dir, req.follow_active).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} build choice saved", req.alias));
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct RunLogsReq {
+    /// How many lines of the run folder's own log; 0 means the default of 80.
+    #[serde(default)]
+    lines: usize,
+    /// The run folder named by a failed start's error, when the page still knows it. Only a folder
+    /// under the active library is accepted; otherwise the current run folder is used.
+    #[serde(default)]
+    run_dir: Option<String>,
+}
+
+/// The full log tail of the current (or last failed) run on the workbench, read by the same
+/// supervisor reader the instances screen uses. No second log format or log file is made.
+#[tauri::command]
+pub async fn run_logs(app: A<'_>, req: RunLogsReq) -> R<Value> {
+    let app = app.inner().clone();
+    let lines = if req.lines == 0 { instances::DEFAULT_LOG_LINES } else { req.lines.min(instances::MAX_LOG_LINES) };
+    let root = app.library_root().await;
+    let root_c = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let mut dir = app.run_dir.lock().unwrap().clone();
+    if let Some(given) = req.run_dir.filter(|s| !s.trim().is_empty()) {
+        let p = std::path::PathBuf::from(given);
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if canon.starts_with(&root_c) {
+            dir = Some(p);
+        }
+    }
+    let tail = dir.as_ref().map(|d| plinth_engines::supervisor::log_tail(d, lines)).unwrap_or_default();
+    Ok(json!({
+        "run_dir": dir.map(|d| d.to_string_lossy().replace('\\', "/")),
+        "lines": lines,
+        "tail": tail,
+    }))
+}
+
 #[tauri::command]
 pub async fn gateway_status(app: A<'_>) -> R<Value> {
     // The status reads the gateway slot under an async lock, so the command owns its App for the await.
@@ -1363,12 +1447,28 @@ pub struct DiagReq {
     /// Include the engine's raw log. Off unless the user asks for it.
     #[serde(default)]
     engine_log: bool,
+    /// Build the redacted bundle and return a local preview without writing anything.
+    #[serde(default)]
+    preview: bool,
+    /// The preview the person was shown. Only that exact bundle is written; a missing or
+    /// mismatched id writes nothing and answers a fresh preview instead.
+    #[serde(default)]
+    preview_id: Option<String>,
 }
 
 #[tauri::command]
 pub async fn diagnostics_export(handle: AppHandle, app: A<'_>, req: Option<DiagReq>) -> R<Value> {
-    let v = diag::export(app.inner(), req.unwrap_or_default().engine_log).await?;
-    app.log(&handle, "info", "diag", format!("The diagnostics package was saved: {}", v["path"].as_str().unwrap_or("")));
+    let req = req.unwrap_or_default();
+    let v = if req.preview {
+        diag::preview(app.inner(), req.engine_log).await?
+    } else if req.preview_id.is_some() {
+        diag::export_previewed(app.inner(), req.preview_id.as_deref(), req.engine_log).await?
+    } else {
+        diag::export(app.inner(), req.engine_log).await?
+    };
+    if v["written"] == json!(true) {
+        app.log(&handle, "info", "diag", format!("The diagnostics package was saved: {}", v["path"].as_str().unwrap_or("")));
+    }
     Ok(v)
 }
 

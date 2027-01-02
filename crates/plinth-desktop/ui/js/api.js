@@ -183,6 +183,9 @@ export const api = {
   instancesStart: (alias) => call('instances_start', { alias }),
   instancesStop: (alias) => call('instances_stop', { alias }),
   instancesRestart: (alias) => call('instances_restart', { alias }),
+  instanceSetEngine: (alias, buildDir = null, followActive = false) => call('instance_set_engine', { alias, build_dir: buildDir ?? null, follow_active: !!followActive }),
+  instanceLaunchUpdate: (alias, changes) => call('instance_launch_update', { alias, changes }),
+  runLogs: (lines = 0, runDir = null) => call('run_logs', { lines, ...(runDir ? { run_dir: runDir } : {}) }),
   // What the composer may attach (issue #239): whether the running model can see, from the same facts the library card shows.
   chatCapabilities: () => call('chat_capabilities'),
   chatCancel: (id) => call('chat_cancel', { id }),
@@ -250,6 +253,8 @@ export const api = {
   linuxUpdateRelaunch: () => call('linux_update_relaunch'),
   linuxUpdateOpenFolder: () => call('linux_update_open_folder'),
   diagnostics: (engineLog = false) => call('diagnostics_export', { engine_log: !!engineLog }),
+  diagnosticsPreview: (engineLog = false) => call('diagnostics_export', { engine_log: !!engineLog, preview: true }),
+  diagnosticsConfirm: (engineLog = false, previewId) => call('diagnostics_export', { engine_log: !!engineLog, preview_id: previewId }),
   reveal: (path) => call('reveal_path', { path }),
   cacheScan: () => call('cache_scan'),
   cacheClean: (confirm) => call('cache_clean', { confirm }),

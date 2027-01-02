@@ -1,5 +1,5 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml, tabBar } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml, tabBar, infoDialog } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
@@ -202,6 +202,10 @@ export function render() {
   // what it means: repeating it as "this combination will be slower" would be a second, wrong sentence.
   if (isPlainSlow(verdict) && cur && h.state === 'stopped') attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
   const expanded = el().querySelector('.studio-more')?.open;
+  // A running or failed instance always offers the full log and the diagnostics bundle right here,
+  // next to the run bar / failure notice: one visible entry each, reusing the shared log reader and
+  // the existing diagnostics export (local preview, then confirm).
+  const logDiag = on || h.state === 'error';
   const paint = () => {
   el().innerHTML = `
   ${legacyBanner()}
@@ -224,6 +228,10 @@ export function render() {
       ${runtimeWarning}
       ${h.retry ? `<p class="launch-check" role="alert">${esc(msgText(i.message))}</p>` : blocking ? launchNotice(blocking, { preview: !h.err }) : ''}
       ${advice ? launchAdvice(advice) : ''}
+      ${logDiag ? `<div class="slab-diag" id="slab-diag">
+        <button class="btn btn-slab-ghost sm" type="button" data-action="ws-full-log" id="ws-full-log">${ico('logs', true)}<span>${t('instances.full_log')}</span></button>
+        <button class="btn btn-slab-ghost sm" type="button" data-action="diag-export" id="ws-diag-export">${ico('save', true)}<span>${t('common.export_diagnostics_bundle')}</span></button>
+      </div>` : ''}
       <div class="acts">
         <button class="btn btn-slab" id="slab-main" ${h.retry ? `data-action="ws-retry-stop" data-retry="${esc(h.retry)}"` : 'data-action="ws-main"'} ${(h.busy && !h.to) || (h.retry && retrying === h.retry) ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true)}<span>${esc(h.main[1])}</span></button>
         ${h.state === 'empty' ? `<button id="ws-import" class="btn btn-slab-ghost" data-action="import-open">${ico('folder', true)}${t('studio.import_local')}</button>` : ''}
@@ -266,6 +274,19 @@ export function render() {
 }
 
 export const actions = {
+  /** The full tail of the current (or last failed) run. Reuses the supervisor log reader through
+   *  `run_logs`; the dialog's Export diagnostics button is the one shared preview-and-confirm action. */
+  async 'ws-full-log'() {
+    const inst = S.instance;
+    const run = inst?.message?.params?.run_dir || null;
+    let r;
+    try { r = await api.runLogs(10000, run); } catch (e) { toast(e.message, 'error'); return; }
+    const alias = inst?.alias || inst?.name || '';
+    const title = alias ? t('instances.full_log_title', { alias }) : t('instances.full_log_title_plain');
+    const body = `${r.run_dir ? `<p class="t-meta mono">${esc(r.run_dir)}</p>` : ''}<pre class="code ins-log" tabindex="0">${esc(r.tail || t('instances.logs_empty'))}</pre>${r.run_dir ? `<div class="chips"><button class="btn btn-outline sm" type="button" data-action="ws-reveal" data-path="${esc(r.run_dir)}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : ''}`;
+    infoDialog({ title, body, buttons: [{ label: t('common.export_diagnostics_bundle'), action: 'diag-export', primary: true }] });
+  },
+  async 'ws-reveal'(b) { try { await api.reveal(b.dataset.path); } catch (e) { toast(e.message, 'error'); } },
   // The four-step strip (issue #770) only navigates: it never starts, stops or downloads anything, so a running
   // instance is never touched by it. With everything ready its Start step lands here and points at the slab's own
   // Start button instead of navigating.
