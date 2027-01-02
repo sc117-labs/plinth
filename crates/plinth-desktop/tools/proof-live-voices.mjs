@@ -82,6 +82,12 @@ function seed(cfg) {
       const fn = window.events['live://event']; if (fn) fn({ type: 'live.stopped', reason: 'stopped' });
       return status();
     },
+    live_stop_choice: () => {
+      const v = window.__mockVoice;
+      v.active = false; v.engineRunning = false;
+      const fn = window.events['live://event']; if (fn) fn({ type: 'live.stopped', reason: 'stopped' });
+      return status();
+    },
     live_append_audio: () => ({ ok: true }),
     live_send_text: () => ({ ok: true }),
     live_set_typing: () => ({ ok: true }),
