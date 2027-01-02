@@ -233,6 +233,38 @@ export function invalidateInstancesScope() {
   resetInstancesScope(S.settings?.library_root || '', { uncertain: true, notify: true });
 }
 
+/** Whether an answer requested at `epoch` still belongs to the current active library. */
+function settingsAnswerIsCurrent(answer, epoch) {
+  if (epoch === settingsRootEpoch) return true;
+  const root = settingsRootOf(answer);
+  const gen = settingsGenerationOf(answer);
+  return !scopeUncertain && !!root && !!observedRoot && sameLibrary(root, observedRoot)
+    && (!gen || !observedGeneration || gen >= observedGeneration);
+}
+
+/**
+ * One guarded settings read that does not assign. Every direct `api.settings()` caller that can replace S.settings goes
+ * through readSettings()/loadSettings(): a read started before a library switch or activation, or superseded by a newer
+ * read, is discarded and marked stale instead of restoring the previous library's settings.
+ */
+export async function readSettings() {
+  const read = ++settingsRead;
+  const epoch = settingsRootEpoch;
+  const answer = await api.settings();
+  if (read !== settingsRead) { markStaleSettings(answer); return null; }
+  if (!settingsAnswerIsCurrent(answer, epoch)) { markStaleSettings(answer); return null; }
+  return answer;
+}
+
+/** Read and adopt the settings snapshot under the same read/epoch guard. Returns null when the reply was stale. */
+export async function loadSettings() {
+  const answer = await readSettings();
+  if (!answer) return null;
+  S.settings = answer;
+  if (S.settings !== answer) { markStaleSettings(answer); return null; }
+  return answer;
+}
+
 export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']) {
   const jobs = {
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
@@ -241,21 +273,8 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     engines: async () => { S.enginesRev = (S.enginesRev || 0) + 1; S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
     settings: async () => {
-        const read = ++settingsRead;
-        const epoch = settingsRootEpoch;
-        const answer = await api.settings();
-        const root = settingsRootOf(answer);
-        const gen = settingsGenerationOf(answer);
-        if (read !== settingsRead) { markStaleSettings(answer); return; }
-        if (epoch !== settingsRootEpoch) {
-          // Another job or activation changed the library while this read was in flight. Only an answer for the
-          // library that is now observed may be adopted; a late old settings answer is discarded.
-          const matches = !scopeUncertain && !!root && !!observedRoot && sameLibrary(root, observedRoot)
-            && (!gen || !observedGeneration || gen >= observedGeneration);
-          if (!matches) { markStaleSettings(answer); return; }
-        }
-        S.settings = answer;
-        if (S.settings !== answer) { markStaleSettings(answer); return; }
+        const answer = await loadSettings();
+        if (!answer) return;
         const saved = S.settings.current_model ?? null;
         S.current = withPackEngine(saved);
         if (saved && S.current !== saved) {
@@ -653,7 +672,7 @@ export async function setCurrent(sel, { loadCard = true, report = true } = {}) {
     // saved another selection, or a remembered file, after this one failed).
     void (async () => {
       try {
-        const now = await api.settings();
+        const now = await readSettings();
         if (ticket !== currentWrite || !now || typeof now !== 'object' || !('current_model' in now)) return;
         const saved = now.current_model ?? null;
         if (S.settings) {
@@ -953,7 +972,13 @@ export async function wire() {
     api.engineUpdatesCheck(false).then((c) => { S.engUpd = c; notify('engupd'); }).catch(() => {});
     notify('engupd');
   });
-  await listen('github://state', (p) => { S.gh = p; if (p.state === 'signed_in' || p.state === 'starred') api.settings().then((s) => { S.settings = s; notify('github'); }).catch(() => {}); notify('github'); });
+  await listen('github://state', (p) => {
+    S.gh = p;
+    if (p.state === 'signed_in' || p.state === 'starred') {
+      loadSettings().then((s) => { if (s) notify('github'); }).catch(() => {});
+    }
+    notify('github');
+  });
   await listen('metrics://sample', (p) => { if (document.hidden) return; pushSample(p); notify('sample'); });
   await listen('metrics://state', (p) => { S.mon.model = p; notify('mstate'); });
   await listen('metrics://request', (p) => { S.mon.recent.push(p); if (S.mon.recent.length > 20) S.mon.recent.shift(); notify('mrequest'); });

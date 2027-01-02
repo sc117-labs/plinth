@@ -22,7 +22,7 @@ import { createAvatarController } from '../live/avatar-stage.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 import { voiceSectionHtml, voiceReady } from '../live/voices.js';
 import * as prompts from '../prompts.js';
-import { S, refresh as refreshStore, invalidateInstancesScope } from '../store.js';
+import { S, refresh as refreshStore, invalidateInstancesScope, loadSettings } from '../store.js';
 
 const { call } = session;
 const el = () => $('[data-view=live]');
@@ -1843,7 +1843,7 @@ async function chooseSetupFolder() {
     if (added && typeof added === 'object') S.settings = { ...(S.settings || {}), ...added };
     const activated = await api.libraryRootActivate(folder, 'path');
     if (activated?.settings && typeof activated.settings === 'object') S.settings = { ...(S.settings || {}), ...activated.settings };
-    else if (!added || typeof added !== 'object' || !('library_root' in added)) S.settings = await api.settings();
+    else if (!added || typeof added !== 'object' || !('library_root' in added)) await loadSettings();
     invalidateInstancesScope();
     await refreshStore(['library', 'engines']).catch(() => {});
     if (!view) return;

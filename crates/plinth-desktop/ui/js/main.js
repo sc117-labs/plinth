@@ -2,7 +2,7 @@
 import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps, joined } from './util.js';
 import { closeInfo } from './info.js';
 import { pillStart, settlePill, followControl, swapView, viewPosition, slideView, glideRail, syncSegs } from './motion.js';
-import { S, liveDownloads, init, refresh, subscribe, running, saveFailureDetail } from './store.js';
+import { S, liveDownloads, init, refresh, readSettings, subscribe, running, saveFailureDetail } from './store.js';
 import { inTauri, api } from './api.js';
 import * as workspace from './screens/workspace.js';
 import * as instances from './screens/instances.js';
@@ -70,7 +70,7 @@ export async function setTheme(mode, silent = true) {
     // The saved appearance is the page's truth: ask the backend rather than trusting the click's own copy.
     let actual = previous;
     try {
-      const now = await api.settings();
+      const now = await readSettings();
       if (now && typeof now === 'object') {
         S.settings = { ...(S.settings || {}), ...now };
         actual = now.theme || 'system';

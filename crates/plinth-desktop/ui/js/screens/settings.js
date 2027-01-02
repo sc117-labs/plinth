@@ -1,7 +1,7 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
 import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts, infoButton, infoLine, showSection } from '../util.js';
 import { parse } from '../routes.js';
-import { S, refresh, notify, refreshRemote, invalidateInstancesScope } from '../store.js';
+import { S, refresh, notify, refreshRemote, invalidateInstancesScope, loadSettings, readSettings } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime, fmtBytes } from '../i18n.js';
@@ -317,7 +317,7 @@ async function downloadChange(box) {
     toast(t('settings.settings_saved'));
   } catch (e) {
     toast(e.message, 'error');
-    S.settings = await api.settings().catch(() => S.settings);
+    await loadSettings().catch(() => {});
   }
 }
 
@@ -1187,7 +1187,7 @@ async function saveUiFont(target, rawForRetry) {
     return true;
   } catch {
     try {
-      const now = await api.settings();
+      const now = await readSettings();
       if (now && typeof now === 'object') S.settings = { ...(S.settings || {}), ...now };
     } catch { /* keep the previous saved snapshot for the revert */ }
     applyUiFont(S.settings?.ui_font);
@@ -1232,7 +1232,7 @@ async function patch(p, msg = lz('settings.settings_saved')) {
   catch (e) {
     saved = false;
     toast(e?.message || String(e), 'error');
-    try { S.settings = await api.settings(); } catch { /* keep the previous snapshot; the save error was already shown */ }
+    try { await loadSettings(); } catch { /* keep the previous snapshot; the save error was already shown */ }
   }
   // The effective source follows the setting, so the address field must not show the old one after a change.
   if (Object.prototype.hasOwnProperty.call(p, 'update_endpoint')) S.update = await api.updateStatus().catch(() => S.update);

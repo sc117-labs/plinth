@@ -101,6 +101,7 @@ i18n.setCatalogs({
 await import(file(path.join('screens', 'settings.js')));
 const store = await import(file('store.js'));
 const screen = await import(file(path.join('screens', 'instances.js')));
+await store.wire();
 const { S } = store;
 after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -407,6 +408,75 @@ test('manual refresh before migration activation: a scope-changed list error cle
   await settleScreen(payload([row('shared', 'new-model', 'stopped')], 'C:/new-lib'));
   const freshButton = extractButton(viewEl.innerHTML, 'ins-stop', 'shared');
   await expectDispatch(freshButton, 'fresh B stop button after migration recovery');
+});
+
+test('github://state late settings reply after A -> B switch cannot overwrite B settings or clear B instances', async () => {
+  assert.equal(typeof listeners['github://state'], 'function', 'store wire registered the github listener');
+  const oldShared = row('shared', 'old-model', 'running', 6201, 17891);
+  const newShared = row('shared', 'new-model', 'running', 7301, 17892);
+  const stoppedNew = row('shared', 'new-model', 'stopped');
+  reset({ rows: [oldShared], root: 'C:/old-lib' });
+  screen.render();
+  const oldButton = extractButton(viewEl.innerHTML, 'ins-stop', 'shared');
+
+  // The github listener starts its own settings read while the backend is still on A.
+  deferSettings = true;
+  listeners['github://state']({ payload: { state: 'signed_in' } });
+  await flush(10);
+  assert.equal(pendingSettings.length, 1, 'the github listener issued settings_get');
+  const lateSettingsReq = pendingSettings.shift();
+
+  // The active library switches A -> B while that read is still in flight (host has no library_generation).
+  settingsRoot = 'C:/new-lib';
+  currentSettingsPayload = settingsFor('C:/new-lib');
+  deferSettings = false;
+  S.settings = settingsFor('C:/new-lib');
+  currentInstancesPayload = payload([newShared], 'C:/new-lib');
+  await store.loadInstances();
+  assert.equal(S.settings.library_root, 'C:/new-lib');
+  assert.equal(S.instances.library, 'C:/new-lib');
+  const scopeBeforeLate = String(store.instancesScopeToken());
+
+  // The old A reply now answers the github listener; it must be discarded, not adopted as a new switch.
+  lateSettingsReq.resolve(settingsFor('C:/old-lib'));
+  await flush(30);
+  assert.equal(S.settings.library_root, 'C:/new-lib', 'late old settings reply did not overwrite B settings');
+  assert.ok(!S.settings.library_generation, 'the shipped host shape carries no generation');
+  assert.equal(S.instances.library, 'C:/new-lib', 'B instance library stayed current');
+  assert.equal(S.instances.loaded, true, 'B instances were not cleared or left unloaded');
+  assert.deepEqual(S.instances.rows.map((r) => r.model_alias), ['new-model'], 'B rows stayed');
+  assert.equal(String(store.instancesScopeToken()), scopeBeforeLate, 'the stale reply did not advance/clear B scope');
+  await expectRejectedAction(oldButton, 'old A stop button after late github settings reply');
+
+  currentInstancesPayload = payload([stoppedNew], 'C:/new-lib');
+  await settleScreen(payload([stoppedNew], 'C:/new-lib'));
+  const freshButton = extractButton(viewEl.innerHTML, 'ins-stop', 'shared');
+  await expectDispatch(freshButton, 'fresh B stop button after late github settings reply');
+});
+
+test('github://state settings reply for the current library still applies normally', async () => {
+  const currentShared = row('shared', 'new-model', 'running', 7301, 17892);
+  reset({ rows: [currentShared], root: 'C:/new-lib' });
+  currentSettingsPayload = { ...settingsFor('C:/new-lib'), network_source: 'default', github_token: { saved: false } };
+  S.settings = { ...currentSettingsPayload };
+  screen.render();
+  const scopeBefore = String(store.instancesScopeToken());
+
+  deferSettings = true;
+  listeners['github://state']({ payload: { state: 'signed_in' } });
+  await flush(10);
+  assert.equal(pendingSettings.length, 1, 'the github listener issued settings_get');
+  const currentReq = pendingSettings.shift();
+  const currentReply = { ...settingsFor('C:/new-lib'), network_source: 'manual', github_token: { saved: true, source: 'store' } };
+  currentSettingsPayload = currentReply;
+  currentReq.resolve(currentReply);
+  await flush(30);
+  assert.equal(S.settings.library_root, 'C:/new-lib');
+  assert.equal(S.settings.network_source, 'manual', 'the current settings reply updated the store');
+  assert.equal(S.settings.github_token.saved, true, 'the github fields from the reply are visible');
+  assert.equal(S.instances.library, 'C:/new-lib');
+  assert.deepEqual(S.instances.rows.map((r) => r.model_alias), ['new-model'], 'current settings reply leaves instance rows intact');
+  assert.equal(String(store.instancesScopeToken()), scopeBefore, 'current settings reply does not invalidate the scope');
 });
 
 test('host-provided library_generation: stale settings/actions reject while the new generation works', async () => {

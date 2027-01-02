@@ -1,7 +1,7 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME, infoButton, infoLine } from '../util.js';
 import { openLastGood, targetEngineFor } from '../lastgood.js';
-import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName, sameSelection, buildKeyOf } from '../store.js';
+import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName, sameSelection, buildKeyOf, loadSettings } from '../store.js';
 import { api } from '../api.js';
 import { searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
@@ -682,7 +682,13 @@ export const actions = {
     later(focusWhenReady, 0);
   },
   async 'hf-check'(b) {
-    try { await api.hfCheck(); S.settings = await api.settings(); render(); toast((S.settings.hf_updates || []).length ? t('assets.some_models_have_been_updated') : t('assets.all_downloaded_models_are_up')); } catch (e) { toast(e.message, 'error'); }
+    try {
+      await api.hfCheck();
+      const s = await loadSettings();
+      render();
+      if (!s) return;
+      toast((S.settings.hf_updates || []).length ? t('assets.some_models_have_been_updated') : t('assets.all_downloaded_models_are_up'));
+    } catch (e) { toast(e.message, 'error'); }
   },
   // Use or switch to a library model (issue #163). A row with several model files opens the picker, which lists every
   // file with its role, size and quantization; a companion (a GGUF projector, an MTP draft layer) is never the model.
