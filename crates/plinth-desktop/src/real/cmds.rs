@@ -1454,17 +1454,28 @@ pub struct DiagReq {
     /// mismatched id writes nothing and answers a fresh preview instead.
     #[serde(default)]
     preview_id: Option<String>,
+    /// The instance and run the export was opened from (an instance log card, a failed run); without
+    /// these the workbench's current run is exported.
+    #[serde(default)]
+    run_dir: Option<String>,
+    #[serde(default)]
+    instance: Option<String>,
 }
 
 #[tauri::command]
 pub async fn diagnostics_export(handle: AppHandle, app: A<'_>, req: Option<DiagReq>) -> R<Value> {
     let req = req.unwrap_or_default();
-    let v = if req.preview {
-        diag::preview(app.inner(), req.engine_log).await?
-    } else if req.preview_id.is_some() {
-        diag::export_previewed(app.inner(), req.preview_id.as_deref(), req.engine_log).await?
+    let selection = if req.run_dir.is_some() || req.instance.is_some() {
+        Some(diag::DiagSelection { run_dir: req.run_dir.clone(), instance: req.instance.clone() })
     } else {
-        diag::export(app.inner(), req.engine_log).await?
+        None
+    };
+    let v = if req.preview {
+        diag::preview_with(app.inner(), req.engine_log, selection).await?
+    } else if req.preview_id.is_some() {
+        diag::export_previewed_with(app.inner(), req.preview_id.as_deref(), req.engine_log, selection).await?
+    } else {
+        diag::export_with(app.inner(), req.engine_log, selection).await?
     };
     if v["written"] == json!(true) {
         app.log(&handle, "info", "diag", format!("The diagnostics package was saved: {}", v["path"].as_str().unwrap_or("")));

@@ -17,17 +17,18 @@ PASS  switching pins the record to v0.12.0 with fixed semantics (no follow_activ
 PASS  the pinned-build chip and switch action are gone once it is on the active build
 PASS  the running instance reports b100 and the page/list agree on the same build version  -- {"page":"b100","row":"b100","state":"running"}
 PASS  the real launched process command line comes from the b100 build folder  -- @echo off
-rem Plinth launch: llama_cpp on port 2854
+rem Plinth launch: llama_cpp on port 6272
 cd /d F:\Workspace\plinth\tmp\proof-849\lib
 "\\?\F:\Workspace\plinth\tmp\proof-849\lib\engines\llama_cpp\
 PASS  the workspace run bar shows Full log and Export diagnostics while running
 PASS  the workspace run bar has no horizontal overflow at 720x400  -- {"sw":720,"cw":720}
-PASS  Full log opens a visible dialog with the run folder and the fake engine log  -- 完整日志 · runner F:/Workspace/plinth/tmp/proof-849/lib/runs/20270102-025729-llama_cpp-runner [stderr.log] fake llama-server 100 listening on 2854 (model: true) published: health /health answered, port 2854 ownership proven, warmup not declared — instance "runner" is running 在文件夹里显示 关闭 导出诊断包
+PASS  Full log opens a visible dialog with the run folder and the fake engine log  -- 完整日志 · runner F:/Workspace/plinth/tmp/proof-849/lib/runs/20270102-034534-llama_cpp-runner [stderr.log] fake llama-server 100 listening on 6272 (model: true) published: health /health answered, port 6272 ownership proven, warmup not declared — instance "runner" is running 在文件夹里显示 关闭 导出诊断包
 PASS  no diagnostics folder exists before export
 PASS  export opens a local preview that says nothing is saved yet and keys/tokens/paths are redacted  -- 诊断包预览 包含文件 README.txt · summary.txt · settings.json · desktop-ui.json · hardware.json · app.log · gateway-access.jsonl · launch.txt 引擎原始日志 未包含 保存位置 F:/Workspace/plinth/tmp/proof-849/profile\diagnostics 还没有写入文件；密钥、令牌和用户路径已剔除 应用日志预览（已脱敏） 取消 保存诊断包
 PASS  the preview lists the bundle files and the engine-log option
 PASS  nothing is written while the preview is open
 PASS  Cancel writes no diagnostics folder
-PASS  Confirm saves the diagnostics bundle and shows its path  -- plinth-diagnostics-20270102-025740.zip
-PASS  a failed instance log card shows Full log and Export diagnostics entries  -- failing 的日志 完整日志 导出诊断包 关闭 最近一次运行的日志，不上传 运行目录 F:/Workspace/plinth/tmp/proof-849/lib/runs/20270102-025741-llama_cpp-failing 在文件夹里显示 [stderr.log] boom: the backend could not be initialised (simulated) crashed (exit code 3): boom: the backend could not be initialised (simulated) 
+PASS  Confirm saves the diagnostics bundle and shows its path  -- plinth-diagnostics-20270102-034545.zip
+PASS  a failed instance log card shows Full log and Export diagnostics entries  -- failing 的日志 完整日志 导出诊断包 关闭 最近一次运行的日志，不上传 运行目录 F:/Workspace/plinth/tmp/proof-849/lib/runs/20270102-034546-llama_cpp-failing 在文件夹里显示 [stderr.log] boom: the backend could not be initialised (simulated) crashed (exit code 3): boom: the backend could not be initialised (simulated) 
+PASS  diagnostics exported from the failed instance log card names that instance and its run  -- true true
 PASS  no page errors

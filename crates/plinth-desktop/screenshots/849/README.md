@@ -27,4 +27,4 @@ Screenshots:
 - `failed-instance-logs-zh-dark.png`, `failed-instance-logs-zh-light.png`: a failed instance's log card with the
   same full-log and diagnostics entries.
 - `workspace-*-720x400-zh-*.png`: the running run bar at 720x400.
-- `proof.txt`: the 30 acceptance checks that passed.
+- `proof.txt`: the 31 acceptance checks that passed.

@@ -844,17 +844,26 @@ fn build_state(lib: &plinth_engines::library::Library, def: &Instance) -> Value 
 }
 
 /// The launch values of an instance in the shape the screen compares with the model page.
+/// A fixed field wins in `manage::instance_options`; when it is unset, a duplicate raw tuning
+/// fallback (`tuning.threads`, `tuning.batch`, `tuning.cache_type`, `tuning.flash_attn`) is what
+/// really runs, so the effective value reported here is that fallback.
 fn launch_snapshot(l: &LaunchParams) -> Value {
+    let raw = l.tuning.as_ref().and_then(Value::as_object);
+    let fallback = |key: &str| raw.and_then(|m| m.get(key)).cloned().filter(|v| !v.is_null()).unwrap_or(Value::Null);
+    let cache_type = l.cache_type.as_ref().map(|v| serde_json::to_value(v).unwrap_or(Value::Null)).unwrap_or_else(|| fallback("cache_type"));
+    let flash_attn = l.flash_attn.map(|v| json!(v)).unwrap_or_else(|| fallback("flash_attn"));
+    let batch_size = l.batch_size.map(|v| json!(v)).unwrap_or_else(|| fallback("batch"));
+    let threads = l.threads.map(|v| json!(v)).unwrap_or_else(|| fallback("threads"));
     json!({
         "preset": l.preset,
         "context": l.context,
         "devices": l.devices,
         "gpu_layers": l.gpu_layers,
         "n_cpu_moe": l.n_cpu_moe,
-        "cache_type": l.cache_type,
-        "flash_attn": l.flash_attn,
-        "batch_size": l.batch_size,
-        "threads": l.threads,
+        "cache_type": cache_type,
+        "flash_attn": flash_attn,
+        "batch_size": batch_size,
+        "threads": threads,
         "embedding": l.embedding,
         "mtp": l.mtp,
         "extra_args": l.extra_args,
@@ -1559,6 +1568,56 @@ mod tests {
         std::fs::write(&canonical, &first_bytes).unwrap();
         std::fs::remove_file(model_dir.join("m-00001-of-00002-3.gguf")).unwrap();
         verify_prepared_launch_before_stop(&inst, &def, &launch).await.expect("restored ordered split verifies again");
+    }
+
+    #[test]
+    fn launch_snapshot_shows_raw_tuning_fallbacks_as_effective_values() {
+        let l = LaunchParams {
+            tuning: Some(json!({ "threads": 8, "batch": 64, "cache_type": "q8_0", "flash_attn": true, "parallel": 2 })),
+            ..Default::default()
+        };
+        let snap = launch_snapshot(&l);
+        assert_eq!(snap["threads"], 8, "raw tuning.threads is the effective value when fixed threads is unset");
+        assert_eq!(snap["batch_size"], 64, "raw tuning.batch is the effective batch size");
+        assert_eq!(snap["cache_type"], "q8_0");
+        assert_eq!(snap["flash_attn"], true);
+        assert_eq!(snap["tuning"]["parallel"], 2);
+        assert!(snap["tuning"].get("threads").is_none(), "the named fallback is not shown twice");
+        assert!(snap["tuning"].get("batch").is_none());
+        assert!(snap["tuning"].get("cache_type").is_none());
+        assert!(snap["tuning"].get("flash_attn").is_none());
+        // A model default of 4 threads leaves this instance visibly overriding it with 8.
+        let model = json!({ "preset": "balanced", "context": null, "devices": "auto", "gpu_layers": null, "n_cpu_moe": null, "cache_type": null, "flash_attn": null, "batch_size": null, "threads": 4, "embedding": false, "mtp": false, "extra_args": [], "tuning": {} });
+        let (fields, overrides) = launch_fields(&snap, Some(&model));
+        let threads = fields.iter().find(|f| f["key"] == "threads").unwrap();
+        assert_eq!(threads["instance"], 8);
+        assert_eq!(threads["effective"], 8);
+        assert_eq!(threads["model"], 4);
+        assert_eq!(threads["overridden"], true);
+        assert_eq!(threads["explicit"], true);
+        assert!(overrides.iter().any(|k| k == "threads"));
+    }
+
+    /// An old record carrying a raw `tuning` fallback shows its effective value in the list, and
+    /// resetting that fixed field clears the duplicate fallback too so nothing hidden appears later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_shows_raw_tuning_fallback_and_reset_clears_the_duplicate() {
+        let rig = Rig::new(false);
+        let mut d = rig.definition("threads-raw");
+        d.launch.tuning = Some(json!({ "threads": 8, "parallel": 2 }));
+        rig.inst.store.put(&d).unwrap();
+        let listed = list(&rig.inst).await.unwrap();
+        let row = listed["instances"].as_array().unwrap().iter().find(|r| r["alias"] == "threads-raw").unwrap();
+        let threads = row["launch_fields"].as_array().unwrap().iter().find(|f| f["key"] == "threads").unwrap();
+        assert_eq!(threads["instance"], 8, "{threads}");
+        assert_eq!(threads["effective"], 8, "{threads}");
+        assert_eq!(threads["explicit"], true, "{threads}");
+        assert!(row["launch_overrides"].as_array().unwrap().iter().any(|k| k == "threads"), "{row}");
+        update_launch(&rig.inst, "threads-raw", vec![("threads".to_string(), Value::Null)]).await.unwrap();
+        let after = rig.inst.store.get("threads-raw").unwrap();
+        assert_eq!(after.launch.threads, None);
+        assert!(after.launch.tuning.as_ref().unwrap().get("threads").is_none(), "the duplicate fallback was cleared: {:?}", after.launch.tuning);
+        assert_eq!(after.launch.tuning.as_ref().unwrap()["parallel"], 2, "the other tuning setting is untouched");
     }
 
     /// A launcher that resolves the definition's build exactly as the real host does (pinned or

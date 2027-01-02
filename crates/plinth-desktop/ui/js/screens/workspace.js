@@ -206,6 +206,7 @@ export function render() {
   // next to the run bar / failure notice: one visible entry each, reusing the shared log reader and
   // the existing diagnostics export (local preview, then confirm).
   const logDiag = on || h.state === 'error';
+  const failedRun = typeof i.message?.params?.run_dir === 'string' ? i.message.params.run_dir : '';
   const paint = () => {
   el().innerHTML = `
   ${legacyBanner()}
@@ -230,7 +231,7 @@ export function render() {
       ${advice ? launchAdvice(advice) : ''}
       ${logDiag ? `<div class="slab-diag" id="slab-diag">
         <button class="btn btn-slab-ghost sm" type="button" data-action="ws-full-log" id="ws-full-log">${ico('logs', true)}<span>${t('instances.full_log')}</span></button>
-        <button class="btn btn-slab-ghost sm" type="button" data-action="diag-export" id="ws-diag-export">${ico('save', true)}<span>${t('common.export_diagnostics_bundle')}</span></button>
+        <button class="btn btn-slab-ghost sm" type="button" data-action="diag-export" id="ws-diag-export"${failedRun ? ` data-run-dir="${esc(failedRun)}"` : ''}>${ico('save', true)}<span>${t('common.export_diagnostics_bundle')}</span></button>
       </div>` : ''}
       <div class="acts">
         <button class="btn btn-slab" id="slab-main" ${h.retry ? `data-action="ws-retry-stop" data-retry="${esc(h.retry)}"` : 'data-action="ws-main"'} ${(h.busy && !h.to) || (h.retry && retrying === h.retry) ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true)}<span>${esc(h.main[1])}</span></button>
@@ -284,7 +285,7 @@ export const actions = {
     const alias = inst?.alias || inst?.name || '';
     const title = alias ? t('instances.full_log_title', { alias }) : t('instances.full_log_title_plain');
     const body = `${r.run_dir ? `<p class="t-meta mono">${esc(r.run_dir)}</p>` : ''}<pre class="code ins-log" tabindex="0">${esc(r.tail || t('instances.logs_empty'))}</pre>${r.run_dir ? `<div class="chips"><button class="btn btn-outline sm" type="button" data-action="ws-reveal" data-path="${esc(r.run_dir)}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : ''}`;
-    infoDialog({ title, body, buttons: [{ label: t('common.export_diagnostics_bundle'), action: 'diag-export', primary: true }] });
+    infoDialog({ title, body, buttons: [{ label: t('common.export_diagnostics_bundle'), action: 'diag-export', primary: true, data: r.run_dir ? { 'run-dir': r.run_dir } : {} }] });
   },
   async 'ws-reveal'(b) { try { await api.reveal(b.dataset.path); } catch (e) { toast(e.message, 'error'); } },
   // The four-step strip (issue #770) only navigates: it never starts, stops or downloads anything, so a running

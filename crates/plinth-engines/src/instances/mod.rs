@@ -1409,6 +1409,25 @@ impl InstanceStore {
         self.write_locked(inst)
     }
 
+    /// Read one definition, apply a partial edit and write it back in one cross-process write-lock
+    /// critical section. A concurrent edit by another process (a CLI engine pin, a setting change) is
+    /// therefore kept: the edit sees the current file and changes only what it names, and a removed
+    /// alias is never recreated. The edited record is validated and conflict-checked like `put`.
+    pub fn edit(
+        &self,
+        alias: &str,
+        edit: impl FnOnce(&mut Instance) -> StoreResult<()>,
+    ) -> StoreResult<Instance> {
+        let _lock = self.lock_write()?;
+        let mut disk = self.get(alias)?;
+        edit(&mut disk)?;
+        disk.validate()
+            .map_err(|reason| mem_err(400, Code::InstanceInvalid, reason))?;
+        self.check_conflicts(&disk)?;
+        self.write_locked(&disk)?;
+        self.get(&disk.alias)
+    }
+
     /// Compare and update in the same cross-process critical section. Never
     /// recreate a removed alias or overwrite a concurrent schema-one edit.
     fn update_current(
@@ -2278,6 +2297,46 @@ mod tests {
         let (_d, s) = store();
         let e = s.get("ghost").unwrap_err();
         assert_eq!(e.code, "instance_unknown");
+    }
+
+    /// `edit` reads, changes and writes under one cross-process lock: a second edit waits for the
+    /// first write and then works on the record the first one left, so neither change is lost.
+    #[test]
+    fn concurrent_edits_are_serialized_and_both_changes_are_kept() {
+        use std::sync::mpsc;
+        let (_d, s) = store();
+        s.put(&sample("alpha")).unwrap();
+        let s1 = s.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first = std::thread::spawn(move || {
+            s1.edit("alpha", |disk| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                disk.launch.threads = Some(6);
+                Ok(())
+            })
+            .unwrap()
+        });
+        started_rx.recv().unwrap();
+        let s2 = s.clone();
+        let second = std::thread::spawn(move || {
+            s2.edit("alpha", |disk| {
+                disk.launch.context = Some(32768);
+                disk.auto_load = AutoLoad::Allow;
+                Ok(())
+            })
+            .unwrap()
+        });
+        // Give the second edit time to block on the store's write lock, then let the first finish.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        let got = s.get("alpha").unwrap();
+        assert_eq!(got.launch.threads, Some(6), "first edit kept");
+        assert_eq!(got.launch.context, Some(32768), "second edit kept on top of the first write");
+        assert_eq!(got.auto_load, AutoLoad::Allow);
     }
 
     #[test]

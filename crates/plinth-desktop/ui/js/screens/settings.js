@@ -1715,12 +1715,15 @@ export const actions = {
   async 'diag-export'(b) {
     if (T.busyDiag) return;
     T.busyDiag = true;
+    // A log card or failed run passes its own instance/run; Settings and the workbench use the current run.
+    const sel = b?.dataset || {};
+    const opts = { ...(sel.runDir ? { run_dir: sel.runDir } : {}), ...(sel.instanceAlias ? { instance: sel.instanceAlias } : {}) };
     try {
       // Local preview first: the person sees the redacted files and log excerpts before anything is written.
-      const p = await api.diagnosticsPreview(!!T.diagEngine);
+      const p = await api.diagnosticsPreview(!!T.diagEngine, opts);
       const ok = await confirmDialog({ title: t('settings.diagnostics_preview_title'), body: diagPreviewHtml(p), ok: t('settings.diagnostics_confirm_export') });
       if (!ok) return;
-      T.diag = await api.diagnosticsConfirm(!!T.diagEngine, p.preview_id);
+      T.diag = await api.diagnosticsConfirm(!!T.diagEngine, p.preview_id, opts);
       if (T.diag?.written !== true) { toast(t('settings.diagnostics_not_confirmed'), 'warning'); return; }
       S.diag = T.diag;
       toast(t('settings.diagnostics_bundle_saved'), 'save');

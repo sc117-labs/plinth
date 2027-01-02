@@ -49,9 +49,10 @@ launchDlg.innerHTML = '';
 Object.defineProperty(launchDlg, 'textContent', { get: () => String(launchDlg.innerHTML).replace(/<[^>]*>/g, ' ').trim() });
 launchDlg.showModal = () => { launchDlg.open = true; };
 launchDlg.close = () => { launchDlg.open = false; };
+const docListeners = [];
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
-  addEventListener() {},
+  addEventListener: (type, fn, opts) => { docListeners.push({ type, fn, opts }); },
   querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : fakeEl()),
   querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(),
   getElementById: (id) => (id === 'dlg-setup' ? setupDlg : id === 'dlg-instance-launch' ? launchDlg : null),
@@ -846,12 +847,140 @@ test('the full log button is visible in the log panel and loads the whole log', 
     await new Promise((r) => setImmediate(r));
     const out = html();
     assert.match(out, /data-action="ins-logs-full"/, 'the log panel has a visible full-log entry');
-    assert.match(out, /data-action="diag-export"/, 'and the shared diagnostics export entry');
+    assert.match(out, /data-action="diag-export"[^>]*data-run-dir="C:\/lib\/runs\/writer\/1"[^>]*data-instance-alias="writer"/, 'and the shared diagnostics export entry carries this instance and run');
     calls.length = 0;
     await screen.actions['ins-logs-full']({ dataset: { alias: 'writer', scope: String(store.instancesScopeToken()) } });
     assert.equal(calls.at(-1).lines, 10000, 'full log asks for the maximum tail');
   } finally {
     i18n.setLanguage('zh-CN');
     globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+test('a pending save from instance A cannot leak Undo or draft changes into instance B', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const rowA = () => ({ ...LAUNCH_ROW(), alias: 'alpha', definition: { ...LAUNCH_ROW().definition, alias: 'alpha' } });
+  const rowB = () => ({ ...LAUNCH_ROW(), alias: 'beta', definition: { ...LAUNCH_ROW().definition, alias: 'beta' } });
+  let resolveSave;
+  const calls = [];
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      return await new Promise((resolve) => { resolveSave = () => resolve({ schema: 1, updated: true }); });
+    }
+    if (cmd === 'instances_list') return { schema: 1, instances: [rowA(), rowB()], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [rowA(), rowB()] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'alpha', scope } });
+    const pending = screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    await Promise.resolve(); await Promise.resolve();
+    assert.ok(calls.length === 1 && calls[0].alias === 'alpha', 'alpha save is pending');
+    screen.actions['il-close']({});
+    await screen.actions['ins-launch']({ dataset: { alias: 'beta', scope } });
+    screen.onInput({ target: { closest: (sel) => (sel === '[data-il-field]' || sel === '#dlg-instance-launch' ? { dataset: { ilField: 'context' }, value: '999' } : null) } });
+    resolveSave();
+    await pending;
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    assert.equal(launchDlg.open, true, 'B dialog stays open');
+    assert.ok(!launchDlg.innerHTML.includes('il-undo'), 'A undo values are not installed into B dialog');
+    assert.ok(!launchDlg.innerHTML.includes('已改用模型默认值'), 'A notice is not shown in B dialog');
+    assert.ok(launchDlg.innerHTML.includes('value="999"'), 'B draft survives the late A continuation');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+
+test('a refused Undo keeps its values so it can be retried after the instance is stopped', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  let current = LAUNCH_ROW();
+  let refuse = false;
+  const calls = [];
+  const applyChanges = (changes) => {
+    for (const c of changes) {
+      const f = current.launch_fields.find((x) => x.key === c.field);
+      if (!f) continue;
+      f.instance = c.value; f.effective = c.value;
+      f.overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model);
+      current.launch_overrides = current.launch_fields.filter((x) => x.overridden).map((x) => x.key);
+    }
+  };
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      if (refuse) throw JSON.stringify({ code: 'instance_running', params: { alias: 'default', state: 'running' } });
+      applyChanges(args.req.changes);
+      return { schema: 1, updated: true };
+    }
+    if (cmd === 'instances_list') return { schema: 1, instances: [current], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [current] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    await screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    assert.ok(launchDlg.innerHTML.includes('data-action="il-undo"'), 'Undo is offered after the successful reset');
+    refuse = true; // the backend refuses the next write while the instance is running
+    await screen.actions['il-undo']({});
+    assert.ok(/il-undo|data-action="il-undo"/.test(launchDlg.innerHTML) || launchDlg.innerHTML.includes('撤销'), 'a refused Undo keeps the Undo action for a retry');
+    assert.equal(current.launch_fields.find((f) => f.key === 'context').instance, 32768, 'the refused Undo did not change the row');
+    refuse = false;
+    await screen.actions['il-undo']({});
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 205824 }] });
+    assert.equal(current.launch_fields.find((f) => f.key === 'context').instance, 205824, 'the retry restored the previous value');
+    assert.ok(!launchDlg.innerHTML.includes('data-action="il-undo"'), 'a successful Undo is consumed');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+test('the launch dialog listens for native close in the capture phase and stops redrawing once closed', async () => {
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [LAUNCH_ROW()] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    launchDlg.id = 'dlg-instance-launch';
+    const capture = docListeners.find((l) => l.type === 'close' && l.opts === true && String(l.fn).includes('dlg-instance-launch'));
+    assert.ok(capture, 'the non-bubbling close event is observed in the capture phase');
+    launchDlg.innerHTML = 'closed-sentinel';
+    launchDlg.open = false;
+    capture.fn({ target: launchDlg });
+    screen.update('instances');
+    assert.equal(launchDlg.innerHTML, 'closed-sentinel', 'a list refresh does not redraw a closed dialog');
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+test('a dialog refresh keeps focus and selection in the field being typed in', async () => {
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [LAUNCH_ROW()] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    const active = { id: 'il-context', isConnected: true, selectionStart: 2, selectionEnd: 4, focus() {} };
+    let focused = false, selected = null;
+    const next = { id: 'il-context', focus() { focused = true; }, setSelectionRange(a, b) { selected = [a, b]; } };
+    const oldContains = launchDlg.contains, oldQsa = launchDlg.querySelectorAll;
+    document.activeElement = active;
+    launchDlg.contains = (node) => node === active;
+    launchDlg.querySelectorAll = (sel) => (sel === '[id]' ? [next] : []);
+    screen.render();
+    assert.equal(focused, true, 'focus returns to the same field after the refresh redraw');
+    assert.deepEqual(selected, [2, 4], 'the selection in the field is kept');
+    document.activeElement = null;
+    launchDlg.contains = oldContains;
+    launchDlg.querySelectorAll = oldQsa;
+  } finally {
+    i18n.setLanguage('zh-CN');
   }
 });

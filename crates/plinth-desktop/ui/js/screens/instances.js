@@ -3,7 +3,7 @@
 // the run folder's own log. The list is read when the page opens and again after every operation: the answer is the
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
-import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine, tabBar, errorBlock, openDlg, closeDlg, go } from '../util.js';
+import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine, tabBar, errorBlock, openDlg, closeDlg, go, redrawKeepFocus } from '../util.js';
 import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
@@ -14,14 +14,16 @@ import { gatewayErrorHtml } from './logs.js';
 const el = () => $('[data-view=instances]');
 /** The launch-settings dialog: one alias open at a time, its unsaved edits, and the last applied
  *  change so "Undo" can put every previous explicit value back through the same update command. */
-const L = { alias: '', open: false, busy: false, error: null, notice: '', undo: null, draft: {}, scope: null };
-// Esc / backdrop close leaves the dialog element open=false; forget the dialog state with it so a background
-// list refresh never redraws a closed dialog, and the next open starts from the fresh row.
+const L = { alias: '', open: false, busy: false, error: null, notice: '', undo: null, draft: {}, scope: null, seq: 0 };
+// The native `close` event does not bubble, so listen in the capture phase. Esc / backdrop close clears the
+// dialog state too: a background list refresh never redraws a closed dialog and a pending save cannot write
+// into the next dialog opened for another instance.
 document.addEventListener?.('close', (e) => {
   if (e.target?.id === 'dlg-instance-launch') {
+    L.seq += 1;
     L.open = false; L.alias = ''; L.draft = {}; L.undo = null; L.notice = ''; L.error = null;
   }
-});
+}, true);
 
 /** One colour, one glyph and one word per runner state (`RunnerState` in plinth-engines). `unknown` is a `<alias>.json`
  *  that cannot be used: the store lists it in place instead of hiding it (§1.5). */
@@ -304,7 +306,7 @@ function logsCard() {
     <header><h2 class="t-card" id="h-inslogs" tabindex="-1">${esc(t('instances.logs_title', { alias: l.alias }))}</h2>
       <span class="chips ins-log-actions">
         <button class="btn btn-outline sm" type="button" data-action="ins-logs-full" data-alias="${esc(l.alias)}" data-scope="${instancesScopeToken()}"${l.loading ? ' aria-disabled="true"' : ''}>${ico('logs', true)}${esc(t('instances.full_log'))}</button>
-        <button class="btn btn-outline sm" type="button" data-action="diag-export">${ico('save', true)}${esc(t('common.export_diagnostics_bundle'))}</button>
+        <button class="btn btn-outline sm" type="button" data-action="diag-export"${l.run_dir ? ` data-run-dir="${esc(l.run_dir)}"` : ''} data-instance-alias="${esc(l.alias)}">${ico('save', true)}${esc(t('common.export_diagnostics_bundle'))}</button>
         <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close" data-scope="${instancesScopeToken()}">${ico('close', true)}${esc(t('common.close'))}</button>
       </span></header>
     <p class="t-meta">${esc(t('instances.logs_note'))}</p>
@@ -437,8 +439,12 @@ function drawLaunchDialog() {
     dlg.innerHTML = `<div class="in"><h2 class="t-section">${esc(t('instances.launch_title', { alias: L.alias }))}</h2><p class="t-item">${esc(t('instances.unavailable'))}</p><div class="foot"><button class="btn btn-ghost" type="button" data-action="il-close">${esc(t('common.close'))}</button></div></div>`;
     return;
   }
-  dlg.innerHTML = launchDialogHtml(row);
-  applyVars(dlg);
+  // A background list read can arrive while the person is already typing: keep focus and selection in
+  // the same field id, and keep the draft value already shown.
+  redrawKeepFocus(dlg, () => {
+    dlg.innerHTML = launchDialogHtml(row);
+    applyVars(dlg);
+  });
 }
 
 function syncLaunchDraft() {
@@ -451,28 +457,46 @@ function syncLaunchDraft() {
 
 /** Applies an explicit change list to this instance through the shared update command. `undo` is the
  *  exact reverse change list kept for the Undo button; a reset never touches fields not named here. */
-async function applyLaunchChanges(changes, undoChanges, notice) {
+async function applyLaunchChanges(changes, undoChanges, notice, opts = {}) {
   if (L.busy || !L.open || L.scope !== instancesScopeToken()) return;
   const row = launchRow();
   if (!row) return;
   if (!changes.length) { toast(t('instances.launch_no_change'), 'info'); return; }
-  L.busy = true; L.error = null; L.notice = '';
+  // Bind this continuation to the exact dialog that started it: closing A and opening B while A's
+  // save is pending must not put A's Undo values or draft clearing into B's dialog.
+  const alias = row.alias;
+  const seq = L.seq;
+  const scope = instancesScopeToken();
+  const sameDialog = () => L.open && L.alias === alias && L.seq === seq && L.scope === scope && scope === instancesScopeToken();
+  L.busy = true; L.error = null;
   drawLaunchDialog();
   try {
-    await api.instanceLaunchUpdate(row.alias, changes);
-    if (L.scope !== instancesScopeToken()) return;
-    if (undoChanges && undoChanges.length) L.undo = { changes: undoChanges };
-    L.draft = {};
-    L.notice = notice || '';
+    await api.instanceLaunchUpdate(alias, changes);
+    if (scope !== instancesScopeToken()) return;
+    if (sameDialog()) {
+      if (opts.clearUndo) L.undo = null;
+      else if (undoChanges && undoChanges.length) L.undo = { alias, changes: undoChanges };
+      L.draft = {};
+      L.notice = notice || '';
+      L.busy = false;
+    }
     await loadInstances();
-    if (L.open && L.scope === instancesScopeToken()) drawLaunchDialog();
+    if (sameDialog()) drawLaunchDialog();
   } catch (e) {
-    L.error = e?.message || t('instances.unavailable');
-    bad(null, L.error);
-    drawLaunchDialog();
+    if (scope !== instancesScopeToken()) return;
+    if (sameDialog()) {
+      L.error = e?.message || t('instances.unavailable');
+      L.busy = false;
+      bad(null, L.error);
+      drawLaunchDialog();
+    } else {
+      bad(null, e?.message || t('instances.unavailable'));
+    }
   } finally {
-    L.busy = false;
-    if (L.open && L.scope === instancesScopeToken()) drawLaunchDialog();
+    if (sameDialog()) {
+      L.busy = false;
+      drawLaunchDialog();
+    }
   }
 }
 
@@ -655,6 +679,8 @@ export const actions = {
     if (b?.dataset?.scope !== String(scope)) return;
     const row = S.instances.rows.find((r) => r.alias === alias);
     if (!row || !row.definition) return;
+    L.seq += 1;
+    const seq = L.seq;
     L.alias = alias; L.open = true; L.scope = scope;
     L.busy = false; L.error = null; L.notice = ''; L.undo = null; L.draft = {};
     const dlg = document.getElementById('dlg-instance-launch');
@@ -662,10 +688,11 @@ export const actions = {
     openDlg(dlg);
     // The model page may have saved new defaults while this page stayed open: read them before deciding.
     loadInstances()
-      .then(() => { if (L.open && L.alias === alias && L.scope === scope && scope === instancesScopeToken()) drawLaunchDialog(); })
+      .then(() => { if (L.open && L.alias === alias && L.seq === seq && L.scope === scope && scope === instancesScopeToken()) drawLaunchDialog(); })
       .catch(() => { /* keep the row we already have; the dialog words a missing model default itself */ });
   },
   'il-close'() {
+    L.seq += 1;
     L.open = false; L.alias = ''; L.draft = {}; L.undo = null; L.notice = ''; L.error = null;
     closeDlg(document.getElementById('dlg-instance-launch'));
   },
@@ -694,10 +721,11 @@ export const actions = {
     await applyLaunchChanges(changes, undoChanges, t('instances.launch_reset_all', { count: changes.length }));
   },
   async 'il-undo'() {
-    if (L.busy || !L.undo || L.scope !== instancesScopeToken()) return;
     const undo = L.undo;
-    L.undo = null;
-    await applyLaunchChanges(undo.changes, null, t('instances.launch_undo_done'));
+    if (L.busy || !undo || L.scope !== instancesScopeToken() || (undo.alias && undo.alias !== L.alias)) return;
+    // The undo record stays until the write succeeds, so a refused Undo (for example the instance
+    // started elsewhere) can be retried after stopping it.
+    await applyLaunchChanges(undo.changes, null, t('instances.launch_undo_done'), { clearUndo: true });
   },
   async 'il-save'() { return saveLaunchDraft(); },
   async 'ins-use-build'(b) {

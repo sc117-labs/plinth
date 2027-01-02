@@ -984,6 +984,29 @@ fn apply_launch_changes(
                 return Err(format!("launch.{field} cannot be changed from this screen"));
             }
         }
+        // Some older files carry a duplicated raw tuning fallback for a fixed field. The launcher lets
+        // the fixed field win; removing the duplicate when that fixed field changes keeps a later reset
+        // from exposing a hidden value the screen never showed as an explicit setting.
+        let duplicate = match field.as_str() {
+            "cache_type" => Some("cache_type"),
+            "flash_attn" => Some("flash_attn"),
+            "batch_size" => Some("batch"),
+            "threads" => Some("threads"),
+            "devices" => Some("devices"),
+            _ => None,
+        };
+        if let Some(raw_key) = duplicate {
+            let empty = match obj.get_mut("tuning") {
+                Some(serde_json::Value::Object(t)) => {
+                    t.remove(raw_key);
+                    t.is_empty()
+                }
+                _ => false,
+            };
+            if empty {
+                obj.remove("tuning");
+            }
+        }
     }
     *launch = serde_json::from_value(v).map_err(|e| format!("launch settings are not valid: {e}"))?;
     Ok(())
@@ -1421,23 +1444,24 @@ impl InstanceRegistry {
         if entry.session.is_some() {
             return Err(mem_err(409, Code::InstanceInvalid, "workbench launches have no saved pin"));
         }
-        let mut def = self.inner.store.get(&entry.definition().alias)?;
-        if def.engine.id != engine.id {
-            return Err(mem_err(
-                400,
-                Code::InstanceInvalid,
-                format!(
-                    "instance {:?} runs {}; this command chooses a build of that engine, it does not change the engine",
-                    def.alias,
-                    def.engine.id.label()
-                ),
-            )
-            .with("alias", def.alias.clone())
-            .with("engine", def.engine.id.as_str()));
-        }
-        def.engine = engine;
-        self.inner.store.put(&def)?;
-        let stored = self.inner.store.get(&def.alias)?;
+        let alias = entry.definition().alias;
+        let stored = self.inner.store.edit(&alias, |def| {
+            if def.engine.id != engine.id {
+                return Err(mem_err(
+                    400,
+                    Code::InstanceInvalid,
+                    format!(
+                        "instance {:?} runs {}; this command chooses a build of that engine, it does not change the engine",
+                        def.alias,
+                        def.engine.id.label()
+                    ),
+                )
+                .with("alias", def.alias.clone())
+                .with("engine", def.engine.id.as_str()));
+            }
+            def.engine = engine;
+            Ok(())
+        })?;
         entry.set_definition(stored.clone());
         drop(_lifecycle);
         drop(entry);
@@ -1497,15 +1521,13 @@ impl InstanceRegistry {
         if entry.session.is_some() {
             return Err(mem_err(409, Code::InstanceInvalid, "workbench launches have no saved launch settings"));
         }
-        let mut def = self.inner.store.get(&entry.definition().alias)?;
-        apply_launch_changes(&mut def.launch, changes).map_err(|detail| {
-            mem_err(400, Code::InstanceInvalid, detail).with("alias", def.alias.clone())
+        let alias = entry.definition().alias;
+        let stored = self.inner.store.edit(&alias, |def| {
+            apply_launch_changes(&mut def.launch, changes).map_err(|detail| {
+                mem_err(400, Code::InstanceInvalid, detail).with("alias", def.alias.clone())
+            })?;
+            Ok(())
         })?;
-        def.validate().map_err(|reason| {
-            mem_err(400, Code::InstanceInvalid, reason).with("alias", def.alias.clone())
-        })?;
-        self.inner.store.put(&def)?;
-        let stored = self.inner.store.get(&def.alias)?;
         entry.set_definition(stored.clone());
         drop(_lifecycle);
         drop(entry);
@@ -2495,6 +2517,19 @@ mod tests {
         assert!(apply_launch_changes(&mut l, &[("preset".into(), serde_json::Value::Null)]).is_err());
         assert_eq!(l.context, None, "a refused edit leaves the record unchanged");
         assert_eq!(l.threads, Some(6));
+
+        // A fixed field edited or cleared also removes a duplicate raw tuning fallback of the same setting.
+        let mut raw = crate::instances::LaunchParams {
+            tuning: Some(serde_json::json!({"threads": 8, "parallel": 2})),
+            ..Default::default()
+        };
+        apply_launch_changes(&mut raw, &[("threads".into(), serde_json::json!(6))]).unwrap();
+        assert_eq!(raw.threads, Some(6));
+        assert!(raw.tuning.as_ref().unwrap().get("threads").is_none());
+        assert_eq!(raw.tuning.as_ref().unwrap()["parallel"], 2, "another tuning setting is untouched");
+        apply_launch_changes(&mut raw, &[("threads".into(), serde_json::Value::Null)]).unwrap();
+        assert_eq!(raw.threads, None, "clearing does not expose the old raw fallback");
+        assert!(raw.tuning.as_ref().unwrap().get("threads").is_none());
     }
 
     /// A late `Running` event of the same launch generation must not lift the wall a stop put

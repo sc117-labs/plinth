@@ -307,6 +307,29 @@ try {
   await shot('failed-instance-logs-zh-dark');
   await theme('light'); await shot('failed-instance-logs-zh-light');
 
+  // Export diagnostics from the failed instance's own log card: the preview and saved bundle carry
+  // this instance and its run folder, not another run's state.
+  await theme('dark');
+  await page.click('#ins-logs [data-action="diag-export"]');
+  await page.waitForSelector('#dlg-confirm[open]', { timeout: 10000 });
+  await page.click('#dc-ok');
+  await page.waitForSelector('#dlg-info[open]', { timeout: 10000 });
+  const failedSaved = await page.locator('#dlg-info').innerText();
+  const failedZip = failedSaved.match(/plinth-diagnostics-[^\s]+\.zip/);
+  let selectedOk = false, selectedDetail = failedSaved.slice(0, 160);
+  if (failedZip) {
+    const zip = `${profile}/diagnostics/${failedZip[0]}`;
+    const { execFileSync } = await import('node:child_process');
+    const text = execFileSync('powershell', ['-NoProfile', '-Command',
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead('${zip}'); foreach($n in @('summary.txt','engine-stderr.log')) { $e=$z.GetEntry($n); if($e){ $r=New-Object IO.StreamReader($e.Open()); Write-Output ('---'+$n); Write-Output $r.ReadToEnd(); $r.Close() } }; $z.Dispose()`],
+      { encoding: 'utf8' });
+    selectedOk = text.includes('Selected instance: failing') && text.includes('boom: the backend could not be initialised');
+    selectedDetail = `${text.includes('Selected instance: failing')} ${text.includes('boom: the backend could not be initialised')}`;
+  }
+  check('diagnostics exported from the failed instance log card names that instance and its run', selectedOk, selectedDetail);
+  await page.click('#dlg-info [data-action="dlg-close"]');
+  await page.waitForTimeout(300);
+
   // Clean up the running fake engine.
   await inv('instance_stop', {});
   await page.waitForTimeout(600);
