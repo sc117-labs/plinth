@@ -212,13 +212,71 @@ fn a_version_below_the_installed_one_is_a_downgrade_and_the_next_source_is_tried
 
 #[test]
 fn a_replayed_manifest_is_refused() {
-    let last = AcceptedState { version: "0.1.9".into(), pub_date: "2026-05-20T00:00:00Z".into(), pub_date_unix: parse_pub_date("2026-05-20T00:00:00Z").unwrap() };
+    let last = AcceptedState { version: "0.1.9".into(), pub_date: "2026-05-20T00:00:00Z".into(), pub_date_unix: parse_pub_date("2026-05-20T00:00:00Z").unwrap(), manifest_sha256: None };
     let e = gate(&manifest("0.1.10", "2026-05-10T00:00:00Z"), None, &Trust::unsigned(), "0.1.7", Some(&last), now()).unwrap_err();
     assert!(matches!(e, GateError::Replay { .. }), "{e}");
     assert_eq!(e.code(), Code::AppUpdateStale);
     assert!(e.retry_next());
     // a newer date is accepted
     assert!(gate(&manifest("0.1.10", "2026-05-25T00:00:00Z"), None, &Trust::unsigned(), "0.1.7", Some(&last), now()).is_ok());
+}
+
+#[test]
+fn same_pub_date_older_version_is_replayed() {
+    let key = TestKey::new(1);
+    let trust = Trust::required(vec![key.manifest_key()]);
+    let shared_date = "2026-05-20T00:00:00Z";
+    let last = AcceptedState {
+        version: "0.3.0".into(),
+        pub_date: shared_date.into(),
+        pub_date_unix: parse_pub_date(shared_date).unwrap(),
+        manifest_sha256: None,
+    };
+    // Installed 0.2.0; 0.3.0 with this pub_date was already accepted. A signed 0.2.5 with the same pub_date is newer
+    // than the installed build but older than the accepted manifest, so it must be refused as a replay.
+    let body = manifest("0.2.5", shared_date);
+    let sig = key.sign(body.as_bytes(), &comment("0.2.5"));
+    let e = gate(&body, Some(&sig), &trust, "0.2.0", Some(&last), now()).unwrap_err();
+    assert_eq!(e, GateError::Replay { version: "0.2.5".into(), pub_date: shared_date.into(), last_pub_date: shared_date.into() });
+    assert_eq!(e.code(), Code::AppUpdateStale);
+    assert!(e.retry_next());
+    // A higher version at the same pub_date (and a later pub_date with an older version) is still accepted.
+    let higher = manifest("0.3.1", shared_date);
+    assert!(gate(&higher, Some(&key.sign(higher.as_bytes(), &comment("0.3.1"))), &trust, "0.2.0", Some(&last), now()).is_ok());
+    let later = manifest("0.2.5", "2026-05-21T00:00:00Z");
+    assert!(gate(&later, Some(&key.sign(later.as_bytes(), &comment("0.2.5"))), &trust, "0.2.0", Some(&last), now()).is_ok());
+}
+
+#[test]
+fn same_version_and_pub_date_must_have_the_same_manifest_digest() {
+    let key = TestKey::new(1);
+    let trust = Trust::required(vec![key.manifest_key()]);
+    let date = "2026-05-20T00:00:00Z";
+    let body = manifest("0.3.0", date);
+    let sig = key.sign(body.as_bytes(), &comment("0.3.0"));
+    let first = gate(&body, Some(&sig), &trust, "0.2.0", None, now()).unwrap();
+    assert!(first.state.manifest_sha256.is_some(), "the accepted bytes are recorded for same version/date re-signs");
+    // Fetching the exact same signed bytes again is fine (same version, date and digest).
+    assert!(gate(&body, Some(&sig), &trust, "0.2.0", Some(&first.state), now()).is_ok());
+    // A validly signed manifest with the same version and date but different content (a different note) is a replay.
+    let re_signed = manifest("0.3.0", date).replace("Plinth 0.3.0", "Plinth 0.3.0 re-signed");
+    let e = gate(&re_signed, Some(&key.sign(re_signed.as_bytes(), &comment("0.3.0"))), &trust, "0.2.0", Some(&first.state), now()).unwrap_err();
+    assert!(matches!(e, GateError::Replay { .. }), "{e}");
+    // A legacy state record without a digest still gets the version/date checks and is upgraded when re-accepted.
+    let legacy = AcceptedState { manifest_sha256: None, ..first.state.clone() };
+    let again = gate(&body, Some(&sig), &trust, "0.2.0", Some(&legacy), now()).unwrap();
+    assert_eq!(again.state.manifest_sha256, first.state.manifest_sha256);
+    assert!(again.state.supersedes(&legacy));
+
+    // Supersedes follows the replay order: later date, then version, then digest upgrade only; older states never win.
+    let newer = AcceptedState { version: "0.3.1".into(), pub_date: date.into(), pub_date_unix: parse_pub_date(date).unwrap(), manifest_sha256: None };
+    assert!(newer.supersedes(&first.state));
+    assert!(!first.state.supersedes(&newer));
+    let older = AcceptedState { version: "0.2.5".into(), pub_date: date.into(), pub_date_unix: parse_pub_date(date).unwrap(), manifest_sha256: None };
+    assert!(!older.supersedes(&first.state));
+    let same = AcceptedState { version: "0.3.0".into(), pub_date: date.into(), pub_date_unix: parse_pub_date(date).unwrap(), manifest_sha256: Some("ff".repeat(32)) };
+    assert!(!same.supersedes(&first.state), "the first accepted manifest stays recorded for a same version/date re-sign");
+    assert!(!first.state.supersedes(&same));
 }
 
 #[test]
@@ -303,10 +361,15 @@ fn the_reason_for_a_whole_walk_prefers_a_signature_then_a_stale_mirror_then_the_
 
 #[test]
 fn the_state_file_round_trips_and_an_unreadable_record_is_ignored() {
-    let a = AcceptedState { version: "0.1.8".into(), pub_date: "2026-05-30T12:00:00Z".into(), pub_date_unix: parse_pub_date("2026-05-30T12:00:00Z").unwrap() };
+    let a = AcceptedState { version: "0.1.8".into(), pub_date: "2026-05-30T12:00:00Z".into(), pub_date_unix: parse_pub_date("2026-05-30T12:00:00Z").unwrap(), manifest_sha256: Some("ab".repeat(32)) };
     assert_eq!(AcceptedState::from_json(&a.to_json()), Some(a));
     // A state without the cached unix time is recomputed from pub_date (a file written by hand).
     assert!(AcceptedState::from_json(&serde_json::json!({ "version": "0.1.8", "pub_date": "2026-05-30T12:00:00Z" })).is_some());
+    // A record written before the digest field existed stays readable with no digest; a malformed one is ignored.
+    let legacy = AcceptedState::from_json(&serde_json::json!({ "version": "0.1.8", "pub_date": "2026-05-30T12:00:00Z" })).unwrap();
+    assert_eq!(legacy.manifest_sha256, None);
+    let malformed = AcceptedState::from_json(&serde_json::json!({ "version": "0.1.8", "pub_date": "2026-05-30T12:00:00Z", "manifest_sha256": "not-a-digest" })).unwrap();
+    assert_eq!(malformed.manifest_sha256, None);
     assert!(AcceptedState::from_json(&serde_json::json!({ "version": "v0.1.8", "pub_date": "2026-05-30T12:00:00Z" })).is_none());
 }
 

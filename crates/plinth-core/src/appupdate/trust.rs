@@ -271,21 +271,29 @@ fn check_trusted_comment(comment: &str, version: &str) -> Result<(), SignatureEr
 
 // ---- the manifest gate --------------------------------------------------------------------------------------------
 
-/// The last accepted `{version, pub_date}`, kept across starts so a replayed manifest is recognised.
+/// The last accepted `{version, pub_date}` (and the digest of the accepted manifest bytes when recorded), kept across
+/// starts so a replayed or re-signed manifest is recognised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedState {
     pub version: String,
     pub pub_date: String,
     pub pub_date_unix: i64,
+    /// SHA-256 of the exact manifest bytes that were accepted. `None` for state files written before this field existed.
+    pub manifest_sha256: Option<String>,
 }
 
 impl AcceptedState {
     pub fn to_json(&self) -> Value {
-        serde_json::json!({ "version": self.version, "pub_date": self.pub_date, "pub_date_unix": self.pub_date_unix })
+        let mut v = serde_json::json!({ "version": self.version, "pub_date": self.pub_date, "pub_date_unix": self.pub_date_unix });
+        if let Some(sha) = &self.manifest_sha256 {
+            v["manifest_sha256"] = Value::String(sha.clone());
+        }
+        v
     }
 
     /// Read a state file. A record without a comparable version is ignored rather than trusted (it cannot make a
-    /// manifest stale if it cannot be read).
+    /// manifest stale if it cannot be read). An older record without `manifest_sha256` is still valid; a malformed
+    /// digest is ignored rather than dropping the version/date watermark.
     pub fn from_json(v: &Value) -> Option<Self> {
         let version = v.get("version").and_then(Value::as_str)?.trim().to_string();
         let pub_date = v.get("pub_date").and_then(Value::as_str)?.trim().to_string();
@@ -294,7 +302,26 @@ impl AcceptedState {
             .and_then(Value::as_i64)
             .or_else(|| parse_pub_date(&pub_date))?;
         parse_version(&version).ok()?;
-        Some(Self { version, pub_date, pub_date_unix })
+        let manifest_sha256 = v
+            .get("manifest_sha256")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| crate::hash::is_valid_sha256(s));
+        Some(Self { version, pub_date, pub_date_unix, manifest_sha256 })
+    }
+
+    /// Whether `self` is strictly newer than `other` under the replay order: a later `pub_date`, or the same `pub_date`
+    /// with a higher version. At the same version and date, a record with a digest only supersedes a legacy record
+    /// without one; otherwise the existing record wins (the first accepted manifest stays recorded).
+    pub fn supersedes(&self, other: &AcceptedState) -> bool {
+        if self.pub_date_unix != other.pub_date_unix {
+            return self.pub_date_unix > other.pub_date_unix;
+        }
+        match (parse_version(&self.version), parse_version(&other.version)) {
+            (Ok(new), Ok(old)) if new != old => new > old,
+            (Ok(_), Ok(_)) => other.manifest_sha256.is_none() && self.manifest_sha256.is_some(),
+            _ => false,
+        }
     }
 }
 
@@ -393,6 +420,7 @@ pub fn gate_bytes(
     if body.len() > MAX_MANIFEST_BYTES {
         return Err(GateError::Manifest("the manifest is larger than 1 MiB".into()));
     }
+    let manifest_sha256 = crate::hash::sha256_bytes(body);
     let (comment, signed) = match (trust.enforced(), signature) {
         (true, None) => return Err(GateError::MissingSignature),
         (true, Some(sig)) => {
@@ -412,16 +440,16 @@ pub fn gate_bytes(
     if let Some(comment) = comment {
         check_trusted_comment(&comment, &manifest.version).map_err(|e| GateError::InvalidSignature(e.to_string()))?;
     }
-    let verdict = match parse_version(&manifest.version) {
-        Ok(offered) => match parse_version(installed) {
-            Ok(current) if offered > current => Verdict::Newer,
-            Ok(current) if offered == current => Verdict::UpToDate,
-            Ok(current) => {
+    let offered = parse_version(&manifest.version).map_err(|e| GateError::Manifest(e.to_string()))?;
+    let verdict = match parse_version(installed) {
+        Ok(current) => match offered.cmp(&current) {
+            std::cmp::Ordering::Greater => Verdict::Newer,
+            std::cmp::Ordering::Equal => Verdict::UpToDate,
+            std::cmp::Ordering::Less => {
                 return Err(GateError::Downgrade { offered: manifest.version.clone(), installed: current.to_string() });
             }
-            Err(e) => return Err(GateError::Manifest(format!("the running version cannot be compared: {e}"))),
         },
-        Err(e) => return Err(GateError::Manifest(e.to_string())),
+        Err(e) => return Err(GateError::Manifest(format!("the running version cannot be compared: {e}"))),
     };
     let pub_date = manifest.pub_date.clone().ok_or_else(|| GateError::Manifest("it has no pub_date".into()))?;
     let published = parse_pub_date(&pub_date).ok_or_else(|| GateError::Manifest(format!("its pub_date {pub_date:?} is not an RFC 3339 UTC time")))?;
@@ -433,14 +461,33 @@ pub fn gate_bytes(
         return Err(GateError::Stale { pub_date: pub_date.clone(), age_days: age.div_euclid(86_400), max_days: trust.max_age_secs.div_euclid(86_400) });
     }
     if let Some(last) = last {
+        let replay = || GateError::Replay {
+            version: manifest.version.clone(),
+            pub_date: pub_date.clone(),
+            last_pub_date: last.pub_date.clone(),
+        };
         if published < last.pub_date_unix {
-            return Err(GateError::Replay { version: manifest.version.clone(), pub_date: pub_date.clone(), last_pub_date: last.pub_date.clone() });
+            return Err(replay());
         }
-        // The same version and the same date is the same manifest: fine. A lower version is already a downgrade above.
-        let _ = &last.version;
+        if published == last.pub_date_unix {
+            // Equal pub_date: compare versions, so a signed older version stamped with the same date is a replay.
+            if let Ok(accepted) = parse_version(&last.version) {
+                match offered.cmp(&accepted) {
+                    std::cmp::Ordering::Less => return Err(replay()),
+                    std::cmp::Ordering::Equal => {
+                        // Same version and date must be the same manifest bytes when the accepted digest is known;
+                        // a re-signed document with different content (or URL/checksum) is a replay too.
+                        if last.manifest_sha256.as_deref().is_some_and(|sha| !sha.eq_ignore_ascii_case(&manifest_sha256)) {
+                            return Err(replay());
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
+        }
     }
     Ok(Accepted {
-        state: AcceptedState { version: manifest.version.clone(), pub_date, pub_date_unix: published },
+        state: AcceptedState { version: manifest.version.clone(), pub_date, pub_date_unix: published, manifest_sha256: Some(manifest_sha256) },
         manifest,
         signed,
         pub_date_unix: published,

@@ -29,7 +29,7 @@ use plinth_core::appupdate::Manifest;
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tauri::AppHandle;
@@ -350,20 +350,42 @@ fn state_path(app: &App) -> PathBuf {
 }
 
 /// The record of the newest manifest this client accepted. Unreadable or missing is simply "none".
+/// Takes the same cross-process lock as a save while reading, so a reader on Windows cannot hold
+/// the state file open across another check's atomic rename; the lock is optional so a read-only
+/// folder still reads the old record.
 pub fn load_state(app: &App) -> Option<AcceptedState> {
-    let text = std::fs::read_to_string(state_path(app)).ok()?;
+    let path = state_path(app);
+    if !path.is_file() {
+        return None;
+    }
+    let _lock = plinth_runtime::settings::lock_json_file(&path).ok();
+    load_state_at(&path)
+}
+
+fn load_state_at(path: &Path) -> Option<AcceptedState> {
+    let text = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     AcceptedState::from_json(&v)
 }
 
-/// Keep the newest `{version, pub_date}` so a later start can recognise a replayed manifest.
+/// Keep the newest `{version, pub_date}` so a later start can recognise a replayed manifest. The
+/// check-and-write runs under the state file's cross-process lock: it re-reads what is on disk
+/// and writes only when `state` supersedes it under the replay order (later pub_date, then higher
+/// version, then a digest upgrade), so concurrent checks cannot corrupt the file or regress the
+/// recorded state. The write itself is a unique temp file + fsync + atomic rename.
 pub fn save_state(app: &App, state: &AcceptedState) -> std::io::Result<()> {
-    let path = state_path(app);
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+    save_state_at(&state_path(app), state)
+}
+
+fn save_state_at(path: &Path, state: &AcceptedState) -> std::io::Result<()> {
+    let _lock = plinth_runtime::settings::lock_json_file(path)?;
+    if let Some(current) = load_state_at(path) {
+        if !state.supersedes(&current) {
+            return Ok(());
+        }
     }
     let text = serde_json::to_vec_pretty(&state.to_json()).unwrap_or_default();
-    std::fs::write(path, text)
+    plinth_runtime::settings::atomic_write_bytes(path, &text)
 }
 
 /// Whether the signed channel is enabled for this build (for the card's honesty line).
@@ -379,7 +401,121 @@ pub fn stamp_check(app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::read_capped;
+    use super::{load_state, read_capped, save_state, state_path, App};
+    use plinth_core::appupdate::trust::{parse_pub_date, AcceptedState};
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    };
+
+    fn accepted(version: &str, pub_date: &str, digest: Option<char>) -> AcceptedState {
+        AcceptedState {
+            version: version.into(),
+            pub_date: pub_date.into(),
+            pub_date_unix: parse_pub_date(pub_date).unwrap(),
+            manifest_sha256: digest.map(|c| c.to_string().repeat(64)),
+        }
+    }
+
+    fn temp_leftovers(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".plinth-write-") || n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn state_is_written_atomically_with_a_unique_temp_and_never_regressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::for_test(dir.path());
+        let path = state_path(&app);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // The old non-atomic writer used the fixed `<state>.json.tmp` path; a directory with that name must not block
+        // the new unique-temp + rename write.
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let older_same_date = accepted("0.2.5", "2026-05-20T12:00:00Z", Some('a'));
+        let newer_same_date = accepted("0.3.0", "2026-05-20T12:00:00Z", Some('b'));
+        let older_date = accepted("0.4.0", "2026-05-19T12:00:00Z", Some('c'));
+        save_state(&app, &older_same_date).unwrap();
+        assert_eq!(load_state(&app), Some(older_same_date.clone()));
+        save_state(&app, &newer_same_date).unwrap();
+        assert_eq!(load_state(&app), Some(newer_same_date.clone()));
+        // A lower version at the same date, a lower date, and a same-version/date re-sign with another digest must
+        // not replace the newer accepted record.
+        save_state(&app, &older_same_date).unwrap();
+        save_state(&app, &older_date).unwrap();
+        let re_signed = accepted("0.3.0", "2026-05-20T12:00:00Z", Some('d'));
+        save_state(&app, &re_signed).unwrap();
+        assert_eq!(load_state(&app), Some(newer_same_date));
+        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["version"], "0.3.0");
+        let leftovers = temp_leftovers(path.parent().unwrap());
+        assert_eq!(leftovers, vec!["manifest-state.json.tmp".to_string()], "only the planted obstacle remains; the atomic writer leaves no temp file");
+    }
+
+    #[test]
+    fn concurrent_state_saves_are_serialized_and_never_corrupt_or_regress_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let current = accepted("0.3.0", "2026-05-20T12:00:00Z", Some('a'));
+        let same_date_newer = accepted("0.3.1", "2026-05-20T12:00:00Z", Some('b'));
+        let later_date = accepted("0.3.0", "2026-05-21T12:00:00Z", Some('c'));
+        save_state(&app, &current).unwrap();
+        let barrier = Arc::new(Barrier::new(5));
+        let done = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let reader_app = app.clone();
+            let reader_barrier = barrier.clone();
+            let reader_done = done.clone();
+            let reader = scope.spawn(move || {
+                reader_barrier.wait();
+                let mut reads = 0usize;
+                loop {
+                    match load_state(&reader_app) {
+                        Some(s) => {
+                            assert!(s.pub_date_unix == parse_pub_date("2026-05-20T12:00:00Z").unwrap() || s.pub_date_unix == parse_pub_date("2026-05-21T12:00:00Z").unwrap());
+                            reads += 1;
+                        }
+                        None => panic!("a concurrent save must never expose a torn, empty or half-written state file"),
+                    }
+                    if reader_done.load(Ordering::SeqCst) || reads >= 300 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                reads
+            });
+            let mut writers = Vec::new();
+            for i in 0..4 {
+                let writer_app = app.clone();
+                let writer_barrier = barrier.clone();
+                let state = match i % 3 {
+                    0 => later_date.clone(),
+                    1 => current.clone(),
+                    _ => same_date_newer.clone(),
+                };
+                writers.push(scope.spawn(move || {
+                    writer_barrier.wait();
+                    for _ in 0..10 {
+                        save_state(&writer_app, &state).unwrap();
+                    }
+                }));
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+            assert!(reader.join().unwrap() > 0, "the reader raced the writers");
+        });
+        assert_eq!(load_state(&app), Some(later_date), "the newest accepted state wins whichever thread saved last");
+        let path = state_path(&app);
+        let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["version"], "0.3.0");
+        assert_eq!(stored["pub_date"], "2026-05-21T12:00:00Z");
+        assert!(temp_leftovers(path.parent().unwrap()).is_empty(), "concurrent atomic writers leave no temp file behind");
+    }
 
     #[tokio::test]
     async fn an_unbounded_streamed_manifest_is_refused_before_it_finishes() {

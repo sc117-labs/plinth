@@ -42,7 +42,9 @@ The Linux **packages** are not signed, but the **manifest** is (0.1.8+). The int
 3. The download must match the **sha256 and the byte size the signed manifest names**. A short body, a longer body, or a
    different digest is refused, the downloaded file is removed and the running install is untouched.
 4. A manifest older than the installed version (a downgrade), older than the accepted maximum age, in the future, or
-   older than the last accepted manifest (a replay) is refused; the next source is tried, and the card names the reason.
+   not newer than the last accepted manifest (an older `pub_date`, a lower version at the same `pub_date`, or a same
+   version/date re-sign with different bytes once a digest is recorded) is refused; the next source is tried, and the
+   card names the reason.
 
 So a mirror can carry the bytes but not change them: it cannot forge the manifest (the signature) and it cannot match a
 different package (the signed sha256). What remains trusted is the release key in the app build. If you do not want to

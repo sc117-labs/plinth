@@ -39,6 +39,7 @@
 //! See `docs/engine-manifest.md` for the document, how to build and sign one, and what is left to publish.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -394,28 +395,45 @@ impl Trust {
     }
 
     fn load(&mut self) {
-        let Some(path) = &self.cache else { return };
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let Ok(state) = serde_json::from_slice::<State>(&bytes) else { return };
-        self.state.sequence = state.sequence;
-        self.state.accepted_at = state.accepted_at;
-        for k in state.keys {
-            self.adopt(&k);
+        let Some(path) = self.cache.clone() else { return };
+        self.merge_state(read_state(&path));
+    }
+
+    /// Merges a state read from disk into memory without ever going backwards: the higher sequence wins and every
+    /// already-adopted key from either side is kept. Called at load and under the cache lock before every accept.
+    fn merge_state(&mut self, state: State) {
+        if state.sequence > self.state.sequence {
+            self.state.sequence = state.sequence;
+            if state.accepted_at.is_some() {
+                self.state.accepted_at = state.accepted_at;
+            }
+        } else if state.sequence == self.state.sequence && state.accepted_at.is_some() && self.state.accepted_at.is_none() {
+            self.state.accepted_at = state.accepted_at;
+        }
+        for k in &state.keys {
+            self.adopt(k);
         }
     }
 
+    /// Writes the state atomically: pretty JSON into a unique temporary file in the same folder (pid plus a random
+    /// `tempfile` name), fsynced, then renamed over the state file. The caller holds the cross-process lock across the
+    /// read-merge-verify-write, so two processes can neither share a fixed temp name nor interleave writes; a failure
+    /// or crash leaves the previous state file intact and removes the unpublished temp file.
     fn save(&self) {
         let Some(path) = &self.cache else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let _ = std::fs::create_dir_all(dir);
         let state = State { sequence: self.state.sequence, keys: self.state.keys.clone(), accepted_at: self.state.accepted_at.clone() };
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+        let Ok(bytes) = serde_json::to_vec_pretty(&state) else { return };
+        let prefix = format!(".manifest-trust-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let Ok(mut tmp) = tempfile::Builder::new().prefix(&prefix).suffix(".tmp").tempfile_in(dir) else { return };
+        if tmp.write_all(&bytes).is_err() {
+            return;
         }
+        if tmp.as_file().sync_all().is_err() {
+            return;
+        }
+        let _ = tmp.persist(path);
     }
 
     /// Adds a key to the trusted set, once. The id is read from the key's own bytes, never from the document: a
@@ -445,8 +463,20 @@ impl Trust {
     /// cannot be constructed from a public document DTO and can therefore be consumed by
     /// installation-side APIs that must not accept a test double as trusted.
     pub fn accept_trusted(&mut self, bytes: &[u8], signature: &str) -> Result<TrustedManifest, Problem> {
+        // Hold the cross-process lock across the re-read, signature check, replay check and write: another process
+        // may have accepted a higher sequence or adopted a rotated key since this Trust instance was built. The lock
+        // guard unlocks on every return path (including errors); no cache means an in-memory Trust with nothing to lock.
+        let cache = self.cache.clone();
+        let _lock = match &cache {
+            Some(path) => Some(open_trust_lock(path)?),
+            None => None,
+        };
+        if let Some(path) = &cache {
+            self.merge_state(read_state(path));
+        }
         // The same verifier the app's own signed update channel uses (`plinth_core::appupdate::trust`): the bytes are
-        // proven before a single field of the document is read, by any key Plinth trusts.
+        // proven before a single field of the document is read, by any key Plinth trusts (including keys merged from
+        // the cache just now).
         let comment = match verify_detached(bytes, signature, &self.keys) {
             Ok(comment) => comment,
             // A signature that is present and does not verify is the one failure a source must never get wrong: it
@@ -481,6 +511,38 @@ impl Trust {
         self.save();
         Ok(TrustedManifest { doc, via: None, notes: Vec::new() })
     }
+}
+
+fn read_state(path: &Path) -> State {
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok()).unwrap_or_default()
+}
+
+/// The cross-process lock held across one trust-state read-modify-write. The lock file stays in place (never deleted)
+/// so two processes always lock the same file; dropping the guard explicitly unlocks it on every path.
+struct TrustLock {
+    file: std::fs::File,
+}
+
+impl Drop for TrustLock {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self.file);
+    }
+}
+
+fn open_trust_lock(cache_file: &Path) -> Result<TrustLock, Problem> {
+    let lock_path = cache_file.with_extension("lock");
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| Problem::Malformed(format!("the engine manifest trust lock folder cannot be created: {e}")))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| Problem::Malformed(format!("the engine manifest trust lock cannot be opened: {e}")))?;
+    fs4::FileExt::lock(&file).map_err(|e| Problem::Malformed(format!("the engine manifest trust lock cannot be taken: {e}")))?;
+    Ok(TrustLock { file })
 }
 
 fn now_secs() -> i64 {
@@ -848,5 +910,129 @@ mod tests {
         .unwrap_err();
         assert!(matches!(e, Problem::Signature(_)), "{e:?}");
         assert_eq!(asked, 2);
+    }
+
+    fn cached_trust(cache_dir: &Path) -> Trust {
+        let mut t = Trust::with_keys(&[FIXTURE_TEST_KEY]);
+        t.cache = Some(cache_dir.join(TRUST_FILE));
+        t
+    }
+
+    fn disk_state(cache_dir: &Path) -> State {
+        let bytes = std::fs::read(cache_dir.join(TRUST_FILE)).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn two_trust_instances_share_one_cache_without_regressing_or_losing_adopted_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        // Both instances are built before any acceptance, so both start with sequence 0 and only key A.
+        let mut a = cached_trust(dir.path());
+        let mut b = cached_trust(dir.path());
+
+        // A accepts sequence 7 and writes it; B still remembers nothing.
+        a.accept(&fixture("engine-manifest.json"), &fixture_text("engine-manifest.json.minisig")).unwrap();
+        assert_eq!(a.sequence(), 7);
+        assert_eq!(disk_state(dir.path()).sequence, 7);
+
+        // B is stale, but accepting rotation sequence 8 must re-read sequence 7 first and adopt key B.
+        b.accept(&fixture("rotation.json"), &fixture_text("rotation.json.minisig")).unwrap();
+        assert_eq!(b.sequence(), 8);
+        assert_eq!(disk_state(dir.path()).sequence, 8);
+        assert_eq!(disk_state(dir.path()).keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), vec!["3D9E5F6A7B8C9D0E"]);
+
+        // A is stale at 7: it must see disk sequence 8 inside the lock and refuse both its old sequence 7 document and
+        // the older replay document, without changing sequence 8 or the adopted key on disk.
+        let e = a.accept(&fixture("engine-manifest.json"), &fixture_text("engine-manifest.json.minisig")).unwrap_err();
+        assert_eq!(e, Problem::Replay { offered: 7, accepted: 8 });
+        let e = a.accept(&fixture("replay.json"), &fixture_text("replay.json.minisig")).unwrap_err();
+        assert_eq!(e, Problem::Replay { offered: 3, accepted: 8 });
+        let disk = disk_state(dir.path());
+        assert_eq!(disk.sequence, 8, "a rejected stale instance must not regress the watermark");
+        assert_eq!(disk.keys.len(), 1, "a rejected stale instance must not drop the adopted key");
+        assert_eq!(disk.keys[0].id, "3D9E5F6A7B8C9D0E");
+
+        // The re-read/merge also taught A the rotated key: the document signed by key B (sequence 9) is now accepted.
+        let doc = a.accept(&fixture("signed-by-other-key.json"), &fixture_text("signed-by-other-key.json.minisig")).unwrap();
+        assert_eq!(doc.sequence, 9);
+        assert_eq!(disk_state(dir.path()).sequence, 9);
+
+        // B is stale at 8 and offers sequence 7 again: it must reload sequence 9 and reject, keeping 9 and key B.
+        let e = b.accept(&fixture("engine-manifest.json"), &fixture_text("engine-manifest.json.minisig")).unwrap_err();
+        assert_eq!(e, Problem::Replay { offered: 7, accepted: 9 });
+        let disk = disk_state(dir.path());
+        assert_eq!(disk.sequence, 9);
+        assert_eq!(disk.keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), vec!["3D9E5F6A7B8C9D0E"]);
+        assert!(b.key_ids().contains(&"3D9E5F6A7B8C9D0E".to_string()), "B merged the key from disk while rejecting");
+    }
+
+    #[test]
+    fn saves_use_a_unique_temp_file_and_survive_the_old_fixed_temp_obstacle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = cached_trust(dir.path());
+        // The previous implementation wrote manifest-trust.json.tmp first; a directory with that name made every save
+        // fail silently. A unique temp name must not collide with it.
+        std::fs::create_dir(dir.path().join("manifest-trust.json.tmp")).unwrap();
+        t.accept(&fixture("rotation.json"), &fixture_text("rotation.json.minisig")).unwrap();
+        let disk = disk_state(dir.path());
+        assert_eq!(disk.sequence, 8);
+        assert_eq!(disk.keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), vec!["3D9E5F6A7B8C9D0E"]);
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") && n != "manifest-trust.json.tmp")
+            .collect();
+        names.sort();
+        assert!(names.is_empty(), "no unpublished temp file may be left behind: {names:?}");
+        assert!(dir.path().join("manifest-trust.lock").is_file(), "the stable cross-process lock file stays beside the state");
+    }
+
+    #[test]
+    fn concurrent_instances_keep_one_valid_monotonic_state_without_temp_collisions() {
+        use std::sync::{Arc, Barrier};
+        let old_doc = fixture("engine-manifest.json");
+        let old_sig = fixture_text("engine-manifest.json.minisig");
+        let rot_doc = fixture("rotation.json");
+        let rot_sig = fixture_text("rotation.json.minisig");
+        for _ in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let barrier = Arc::new(Barrier::new(2));
+            let (old_res, rot_res) = std::thread::scope(|scope| {
+                let b1 = barrier.clone();
+                let root1 = root.clone();
+                let d1 = old_doc.clone();
+                let s1 = old_sig.clone();
+                let h1 = scope.spawn(move || {
+                    let mut t = cached_trust(&root1);
+                    b1.wait();
+                    t.accept(&d1, &s1).map(|d| d.sequence)
+                });
+                let b2 = barrier.clone();
+                let root2 = root.clone();
+                let d2 = rot_doc.clone();
+                let s2 = rot_sig.clone();
+                let h2 = scope.spawn(move || {
+                    let mut t = cached_trust(&root2);
+                    b2.wait();
+                    t.accept(&d2, &s2).map(|d| d.sequence)
+                });
+                (h1.join().unwrap(), h2.join().unwrap())
+            });
+            assert!(
+                matches!(old_res, Ok(7) | Err(Problem::Replay { offered: 7, accepted: 8 })),
+                "the sequence 7 accept/dedup result: {old_res:?}"
+            );
+            assert_eq!(rot_res, Ok(8));
+            let disk = disk_state(&root);
+            assert_eq!(disk.sequence, 8, "the newer sequence must win whichever thread ran first");
+            assert_eq!(disk.keys.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(), vec!["3D9E5F6A7B8C9D0E"]);
+            let mut names: Vec<String> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, vec!["manifest-trust.json", "manifest-trust.lock"], "no temp file collision or leftover: {names:?}");
+        }
     }
 }
