@@ -172,6 +172,7 @@ async function syncMainWindowHidden(mine) {
   if (hidden) {
     clearShownReport();
     if (view.raf) { globalThis.cancelAnimationFrame?.(view.raf); view.raf = 0; }
+    syncPaused(el());
   } else if (was) {
     refresh(el());
   }
@@ -253,7 +254,7 @@ function syncPaused(root = el()) {
   const section = el();
   const onLive = !!view && !!section && !section.hidden
     && String(globalThis.location?.hash || '').startsWith('#/live');
-  const paused = !!globalThis.document?.hidden || !onLive;
+  const paused = !!globalThis.document?.hidden || !!view?.deckHidden || !onLive;
   stage.classList.toggle('is-paused', paused);
   return paused;
 }

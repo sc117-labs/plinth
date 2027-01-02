@@ -31,7 +31,9 @@ test('hidden windows and pages other than Live pause every orb animation', () =>
   const css = read('css/live.css');
   const screen = read('js/screens/live.js');
   assert.match(css, /\.live-room\.is-paused :is\(\.live-orb-core, \.live-orb-ring, \.live-orb-ripple, \.live-orb-progress, \.live-dot\) \{ animation-play-state: paused !important; \}/);
-  assert.match(screen, /function syncPaused\(root = el\(\)\) \{[\s\S]*?const onLive = !!view && !!section && !section\.hidden[\s\S]*?startsWith\('#\/live'\)[\s\S]*?const paused = !!globalThis\.document\?\.hidden \|\| !onLive;[\s\S]*?stage\.classList\.toggle\('is-paused', paused\);/);
+  assert.match(screen, /function syncPaused\(root = el\(\)\) \{[\s\S]*?const onLive = !!view && !!section && !section\.hidden[\s\S]*?startsWith\('#\/live'\)[\s\S]*?const paused = !!globalThis\.document\?\.hidden \|\| !!view\?\.deckHidden \|\| !onLive;[\s\S]*?stage\.classList\.toggle\('is-paused', paused\);/);
+  // Tauri minimize/hide events (#837) and every refresh also sync the pause class.
+  assert.match(screen, /async function syncMainWindowHidden\(mine\) \{[\s\S]*?view\.deckHidden = hidden;[\s\S]*?syncPaused\(el\(\)\);[\s\S]*?else if \(was\) \{\s*refresh\(el\(\)\);/);
   // Every refresh syncs the pause class; visibilitychange and pagehide pause immediately; visible refreshes.
   assert.match(screen, /paintOrb\(root\);\s*syncPaused\(root\);\s*ensureLoop\(\);/);
   assert.match(screen, /const onVisibility = \(\) => \{\s*if \(!view\) return;\s*syncPaused\(el\(\)\);\s*if \(globalThis\.document\?\.hidden\) \{/);
