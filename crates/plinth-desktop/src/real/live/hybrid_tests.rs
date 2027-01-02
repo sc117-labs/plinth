@@ -1922,6 +1922,26 @@ fn abliterated_local_copy_is_recognised_and_switching_keeps_both_models() {
     assert_eq!(loc_missing.variant, ModelVariant::Abliterated);
     assert!(loc_missing.file.is_none());
     assert_eq!(model_layout_problems_for(&loc_missing), vec![ABLITERATED_FIT_MODEL_FILE.to_string()]);
+    // After downloading Abliterated to the library, an old configured folder holding only Original
+    // must not hide it: the selected variant resolves from the library.
+    let lib_abl = lib.join("models").join("SC117").join("MiniCPM-o-5_5-abliterated-FIT-GGUF").join("main");
+    std::fs::create_dir_all(&lib_abl).unwrap();
+    std::fs::write(lib_abl.join(ABLITERATED_FIT_MODEL_FILE), b"downloaded-abliterated").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = lib_abl.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"companion").unwrap();
+    }
+    let loc_library = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc_library.source, "library");
+    assert_eq!(loc_library.variant, ModelVariant::Abliterated);
+    assert_eq!(loc_library.file.as_deref(), Some(lib_abl.join(ABLITERATED_FIT_MODEL_FILE).as_path()));
+    assert!(model_layout_problems_for(&loc_library).is_empty());
+    // An explicit file path is still authoritative even though it names the other variant.
+    app.ui.lock().unwrap()["live_model_dir"] = json!(only_original.join(FIT_MODEL_FILE).display().to_string());
+    let explicit = locate_model(&app, &lib, None).unwrap();
+    assert!(explicit.explicit_file);
+    assert_eq!(explicit.file.as_deref(), Some(only_original.join(FIT_MODEL_FILE).as_path()));
 }
 
 #[tokio::test]

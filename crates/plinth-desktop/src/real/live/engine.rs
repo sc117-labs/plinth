@@ -763,16 +763,38 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
     locate_model_for_variant(app, library_root, engine_root, selected_model_variant(app))
 }
 
-/// The model location for one explicit variant, independent of the currently selected preference
-/// (used by setup to finish a planned variant while the person switches the choice meanwhile).
-pub fn locate_model_for_variant(app: &App, library_root: &Path, engine_root: Option<&Path>, variant: ModelVariant) -> Option<ModelLocation> {
-    let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
-    if let Some(dir) = from_ui {
-        return Some(model_location(app, Path::new(&dir), "settings", variant));
+/// True when the folder holds a model of the other variant (used to let a per-folder preference
+/// for Original not hide a freshly downloaded Abliterated copy in the library, and vice versa).
+fn dir_has_other_variant_model(dir: &Path, variant: ModelVariant) -> bool {
+    match variant {
+        ModelVariant::Original => find_fit_file_for(dir, ModelVariant::Abliterated).is_some(),
+        ModelVariant::Abliterated => {
+            find_fit_file_for(dir, ModelVariant::Original).is_some() || dir.join(MODEL_FILE).is_file()
+        }
     }
-    if let Some(dir) = std::env::var_os("PLINTH_LIVE_MODEL_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
-        return Some(model_location(app, &dir, "env", variant));
+}
+
+/// A configured directory wins when it has a file for the chosen variant, is an explicit .gguf
+/// file, or holds no other-variant model (a broken/empty preference stays visible as missing).
+/// When it holds only the other variant's model, the search continues so a downloaded model of the
+/// selected variant in the library/env/engine root is found; if none is found the configured
+/// location is returned so the page still says which file is missing.
+fn configured_location_or_fallback(
+    app: &App,
+    raw: &Path,
+    source: &'static str,
+    library_root: &Path,
+    engine_root: Option<&Path>,
+    variant: ModelVariant,
+) -> Option<ModelLocation> {
+    let loc = model_location(app, raw, source, variant);
+    if loc.file.is_some() || loc.explicit_file || !dir_has_other_variant_model(&loc.dir, variant) {
+        return Some(loc);
     }
+    locate_model_fallback(app, library_root, engine_root, variant).or(Some(loc))
+}
+
+fn locate_model_fallback(app: &App, library_root: &Path, engine_root: Option<&Path>, variant: ModelVariant) -> Option<ModelLocation> {
     if let Some(root) = engine_root {
         for folder in ["models", "models_fit"] {
             let dir = root.join(folder);
@@ -817,6 +839,19 @@ pub fn locate_model_for_variant(app: &App, library_root: &Path, engine_root: Opt
         }
     }
     None
+}
+
+/// The model location for one explicit variant, independent of the currently selected preference
+/// (used by setup to finish a planned variant while the person switches the choice meanwhile).
+pub fn locate_model_for_variant(app: &App, library_root: &Path, engine_root: Option<&Path>, variant: ModelVariant) -> Option<ModelLocation> {
+    let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
+    if let Some(dir) = from_ui {
+        return configured_location_or_fallback(app, Path::new(&dir), "settings", library_root, engine_root, variant);
+    }
+    if let Some(dir) = std::env::var_os("PLINTH_LIVE_MODEL_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
+        return configured_location_or_fallback(app, &dir, "env", library_root, engine_root, variant);
+    }
+    locate_model_fallback(app, library_root, engine_root, variant)
 }
 
 /// Configured local model folder (legacy signature without the engine root hint).
