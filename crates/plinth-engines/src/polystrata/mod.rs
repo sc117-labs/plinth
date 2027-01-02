@@ -1047,21 +1047,28 @@ impl EngineAdapter for PolyStrataAdapter {
             // automatic tokenizer path is still bounded by `TOKENIZER_MAX_OUTPUT_BYTES`.
             let cap = tokenizer_limits::tokenizer_output_cap(plan.write_cap);
             let hard_ceiling = plan.write_cap.is_none_or(|approved| approved >= hard);
-            if let Err(e) = convert::run_capped(&self.library, &job, sink, Some(cap)) {
+            if let Err(e) = convert::run_capped_hard_ceiling(&self.library, &job, sink, Some(cap)) {
                 if hard_ceiling && matches!(&e, Error::Refused { code: plinth_core::msg::Code::ConvertWriteCapReached, .. }) {
-                    // The converter crossed the hard automatic ceiling. No approval can ever be larger for this path, so
-                    // remove the unfinished work folder (only when it is Plinth's own marked folder) instead of leaving a
-                    // half-written tokenizer or the retry note; old finished tokenizer folders are never touched.
-                    let _ = convert::discard_owned_partial(&self.library, &job);
-                    let written = match &e {
-                        Error::Refused { params, .. } => params.get("written").and_then(|v| v.as_u64()),
-                        _ => None,
+                    // The converter crossed the hard automatic ceiling. The executor removed Plinth's marked unfinished
+                    // work folder while holding the conversion lock (never another run's folder and never an existing
+                    // finished tokenizer folder); report a cleanup failure honestly instead of claiming removal.
+                    let params = match &e {
+                        Error::Refused { params, .. } => params,
+                        _ => unreachable!("checked above"),
+                    };
+                    let written = params.get("written").and_then(|v| v.as_u64()).unwrap_or(cap);
+                    let written_mib = written as f64 / (1024.0 * 1024.0);
+                    if let Some(why) = params.get("cleanup_failed").and_then(|v| v.as_str()) {
+                        let folder = params.get("unfinished_folder").and_then(|v| v.as_str()).unwrap_or("the work folder");
+                        return Err(Error::Unsupported(format!(
+                            "The PolyStrata tokenizer for {} wrote {written_mib:.1} MiB, above the {} MiB hard limit for automatic tokenizer preparation. The converter was stopped, but the unfinished work folder {folder} could not be removed ({why}); it was left in place. Existing tokenizer files and the model were left unchanged.",
+                            plan.model.name,
+                            hard >> 20
+                        )));
                     }
-                    .unwrap_or(cap);
                     return Err(Error::Unsupported(format!(
-                        "The PolyStrata tokenizer for {} wrote {:.1} MiB, above the {} MiB hard limit for automatic tokenizer preparation. The converter was stopped, its unfinished folder was removed, and existing tokenizer files and the model were left unchanged.",
+                        "The PolyStrata tokenizer for {} wrote {written_mib:.1} MiB, above the {} MiB hard limit for automatic tokenizer preparation. The converter was stopped, its unfinished folder was removed, and existing tokenizer files and the model were left unchanged.",
                         plan.model.name,
-                        written as f64 / (1024.0 * 1024.0),
                         hard >> 20
                     )));
                 }

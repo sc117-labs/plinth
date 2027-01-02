@@ -115,7 +115,8 @@ bounded (#863): before starting the converter Plinth checks the first GGUF heade
 total, 16 MiB for one string, 1,000,000 `tokenizer.ggml.tokens` entries, 2,000,000 `tokenizer.ggml.merges` entries and
 2,000,000 entries for any other array) and refuses an oversized/abnormal input without writing; the work/output folder is
 held to a hard 128 MiB ceiling (a user-approved cap may only be smaller), and crossing it stops the converter and removes
-only Plinth's marked unfinished folder, leaving existing tokenizer folders and the GGUF file unchanged. Unknown tokenizer
+only Plinth's marked unfinished folder while holding its conversion lock (a pre-check before the lock deletes nothing,
+and a failed removal names the remaining folder and error), leaving existing tokenizer folders and the GGUF file unchanged. Unknown tokenizer
 rules are still refused by the pinned converter itself, and Plinth never edits GGUF tokenizer tags.
 
 The tokenizer of a Strata **native pack** (`.strata`) is not part of that exception. It is a conversion like the others (job

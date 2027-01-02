@@ -896,10 +896,13 @@ limits leave generous room over real tokenizers (the verified Qwen4 tokenizer ou
 bounding memory and disk. A refused input writes nothing and leaves the model and existing library
 state unchanged. The converter's work/output folder is held to a hard **128 MiB** ceiling (the
 same value as the generic converted-tokenizer estimate, about nine times the verified output); a
-user-approved cap can only lower it. A run that crosses the ceiling is stopped, only Plinth's own
-marked unfinished `.partial` folder is removed (never an unmarked folder, an existing finished
-`derived/polystrata/...` folder or the model), and the user sees a sentence naming the 128 MiB
-hard limit. This does not edit GGUF tokenizer tags or decide tokenizer rules: unknown pre-tokenizer
+user-approved cap can only lower it. A run that crosses the ceiling is stopped, and while its
+conversion lock is still held the executor removes only Plinth's own marked unfinished `.partial`
+folder (a pre-check that fails before the lock removes nothing, so another running converter's
+work is never touched; an unmarked folder, an existing finished `derived/polystrata/...` folder or
+the model is never deleted or overwritten), and the user sees a sentence naming the 128 MiB hard
+limit. If removal fails, the error names the remaining folder and the cleanup error instead of
+claiming it was removed. This does not edit GGUF tokenizer tags or decide tokenizer rules: unknown pre-tokenizer
 rules are still refused by the pinned converter itself (for example `UnknownPreTokenizer` for a
 rule it does not implement), and the GGUF file is never rewritten. Pushing the scanner into
 `gguf.rs` was avoided on purpose because that file's source is part of Basalt pack identities.
