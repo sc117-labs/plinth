@@ -1940,3 +1940,23 @@ async fn status_reports_the_selected_variant_tiers_and_keeps_the_other_model() {
     assert_eq!(st_a["model"]["missing"], json!([ABLITERATED_FIT_MODEL_FILE]));
     assert_eq!(st_a["setup"]["model"]["variant"], "abliterated");
 }
+
+#[tokio::test]
+#[ignore = "network: reads the live Hugging Face listing for the abliterated release"]
+async fn live_hf_abliterated_plan_pins_sha_and_shares_original_companions() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![])));
+    let tier = fit_tier("Q5_K_M").unwrap();
+    let plan = super::super::model::plan_fit_model_for_variant(&app, Some("Q5_K_M"), false, ModelVariant::Abliterated)
+        .await
+        .expect("Q5_K_M is published on Hugging Face");
+    assert_eq!(plan.variant, ModelVariant::Abliterated);
+    assert_eq!(plan.repo, ABLITERATED_FIT_MODEL_REPO);
+    assert_eq!(plan.revision, ABLITERATED_FIT_MODEL_REVISION);
+    assert_eq!(plan.main_file, tier.abliterated_file);
+    assert_eq!(plan.files[0], (tier.abliterated_file.to_string(), tier.abliterated_bytes, Some(tier.abliterated_sha256.to_string())));
+    assert_eq!(plan.companion_source.as_ref().map(|(r, v)| (r.as_str(), v.as_str())), Some((FIT_MODEL_REPO, FIT_MODEL_REVISION)));
+    assert!(plan.files.len() > 1 && plan.files.iter().skip(1).all(|(p, _, s)| s.as_deref().is_some_and(|x| x.len() == 64) && p != tier.abliterated_file));
+    assert_eq!(plan.total_bytes, plan.files.iter().map(|(_, n, _)| *n).sum::<u64>());
+}

@@ -2235,7 +2235,6 @@ async fn live_e2e_real_engine_voice_tool_and_screen_reads_selected_variant() {
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
     }
     let mut first_events = Vec::new();
-    let mut tool_answer = String::new();
     let mut last_len = 0usize;
     let mut quiet = 0;
     for _ in 0..30 {
@@ -2244,7 +2243,7 @@ async fn live_e2e_real_engine_voice_tool_and_screen_reads_selected_variant() {
         first_events = events.lock().unwrap().clone();
         let tool_result = first_events.iter().position(|e| e["type"] == "live.tool.result" && e["name"] == "get_hardware" && e["ok"] == true);
         let Some(at) = tool_result else { continue };
-        tool_answer = spoken_text(&first_events[at + 1..]);
+        let tool_answer = spoken_text(&first_events[at + 1..]);
         let len = tool_answer.trim().chars().count();
         if len == 0 {
             continue;
