@@ -3264,6 +3264,7 @@ dependencies = [
  "fs4",
  "getrandom 0.4.4",
  "hex",
+ "libc",
  "minisign-verify",
  "ring",
  "same-file",
@@ -3273,6 +3274,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.27",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

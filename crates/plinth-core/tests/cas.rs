@@ -804,7 +804,7 @@ fn materialize_copy_failure_keeps_preexisting_partial_file_and_directory_and_cle
         }
         let cas = Cas::open_with_linker(s.store(), Box::new(CreateDestOnLinkFailure { dest: dest.clone() })).unwrap();
         let err = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap_err();
-        assert!(matches!(err, Error::Io { .. }), "the final rename fails: {err:?}");
+        assert!(matches!(err, Error::DestinationExists { .. }), "the racing destination is never replaced: {err:?}");
         assert_eq!(fs::read(dest.join("marker.txt")).unwrap(), b"racing user folder", "the racing destination is untouched");
         if as_dir {
             assert_eq!(fs::read(user_partial.join("note.txt")).unwrap(), b"user folder note", "the pre-existing partial directory is untouched");
@@ -818,6 +818,290 @@ fn materialize_copy_failure_keeps_preexisting_partial_file_and_directory_and_cle
         assert!(!names.iter().any(|n| n.starts_with(".plinth-partial-")), "this invocation's partial is cleaned up: {names:?}");
         assert_eq!(names.len(), 2, "only the racing destination and the user's partial entry remain: {names:?}");
     }
+}
+
+/// A linker that creates a regular destination file during the hardlink attempt and returns the
+/// cross-volume failure, modelling a concurrent writer creating `dest` between materialize's
+/// initial existence check and its final copy publication.
+struct CreateDestFileOnLinkFailure {
+    dest: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Linker for CreateDestFileOnLinkFailure {
+    fn hard_link(&self, _: &Path, _: &Path) -> io::Result<()> {
+        fs::write(&self.dest, &self.bytes).unwrap();
+        #[cfg(windows)]
+        let code = 17; // ERROR_NOT_SAME_DEVICE
+        #[cfg(not(windows))]
+        let code = 18; // EXDEV
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+#[test]
+fn materialize_copy_publish_refuses_a_destination_created_during_copy() {
+    let s = Scratch::new();
+    let data = bytes(70_000, 12);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let dest = s.engine("copy/a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let concurrent = b"concurrent user destination".to_vec();
+    let cas = Cas::open_with_linker(
+        s.store(),
+        Box::new(CreateDestFileOnLinkFailure { dest: dest.clone(), bytes: concurrent.clone() }),
+    )
+    .unwrap();
+
+    let err = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap_err();
+    assert!(matches!(err, Error::DestinationExists { .. }), "the final publish must not replace the concurrent file: {err:?}");
+    assert_eq!(fs::read(&dest).unwrap(), concurrent, "the concurrent user file is preserved byte for byte");
+    let names: Vec<String> = fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.bin".to_string()], "only the concurrent destination remains; no partial is left: {names:?}");
+}
+
+#[cfg(unix)]
+struct CreateDanglingSymlinkOnLinkFailure {
+    dest: PathBuf,
+    target: PathBuf,
+}
+
+#[cfg(unix)]
+impl Linker for CreateDanglingSymlinkOnLinkFailure {
+    fn hard_link(&self, _: &Path, _: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(&self.target, &self.dest).unwrap();
+        Err(io::Error::from_raw_os_error(18)) // EXDEV
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn materialize_copy_publish_refuses_a_dangling_symlink_created_during_copy() {
+    let s = Scratch::new();
+    let data = bytes(40_000, 16);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let dest = s.engine("copy/a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let missing_target = s.src("missing-racing-symlink-target");
+    let cas = Cas::open_with_linker(
+        s.store(),
+        Box::new(CreateDanglingSymlinkOnLinkFailure { dest: dest.clone(), target: missing_target.clone() }),
+    )
+    .unwrap();
+
+    let err = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap_err();
+    assert!(matches!(err, Error::DestinationExists { .. }), "the dangling symlink created during copy is never replaced: {err:?}");
+    assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the racing symlink is preserved");
+    assert_eq!(fs::read_link(&dest).unwrap(), missing_target);
+    assert!(!missing_target.exists());
+    let names: Vec<String> = fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.bin".to_string()], "no partial is left: {names:?}");
+    fs::remove_file(&dest).unwrap();
+}
+
+#[cfg(windows)]
+struct CreateDanglingJunctionOnLinkFailure {
+    dest: PathBuf,
+    target: PathBuf,
+}
+
+#[cfg(windows)]
+impl Linker for CreateDanglingJunctionOnLinkFailure {
+    fn hard_link(&self, _: &Path, _: &Path) -> io::Result<()> {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&self.dest)
+            .arg(&self.target)
+            .output()
+            .expect("run cmd mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J failed: status={:?} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Err(io::Error::from_raw_os_error(17)) // ERROR_NOT_SAME_DEVICE
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn materialize_copy_publish_refuses_a_dangling_junction_created_during_copy() {
+    let s = Scratch::new();
+    let data = bytes(40_000, 17);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let dest = s.engine("copy").join("a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let missing_target = s.src("missing-racing-junction-target");
+    let cas = Cas::open_with_linker(
+        s.store(),
+        Box::new(CreateDanglingJunctionOnLinkFailure { dest: dest.clone(), target: missing_target.clone() }),
+    )
+    .unwrap();
+
+    let err = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap_err();
+    assert!(matches!(err, Error::DestinationExists { .. }), "the dangling junction created during copy is never replaced: {err:?}");
+    assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the racing junction is preserved");
+    assert!(!missing_target.exists(), "the junction target is not created");
+    assert!(!dest.exists(), "the junction is still dangling");
+    let names: Vec<String> = fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.bin".to_string()], "no partial is left: {names:?}");
+    fs::remove_dir(&dest).unwrap();
+}
+
+#[test]
+fn materialize_refuses_an_existing_destination_directory_and_keeps_copy_for_a_missing_destination() {
+    let s = Scratch::new();
+    let data = bytes(40_000, 13);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+
+    let existing_dir = s.engine("copy/existing.bin");
+    fs::create_dir_all(&existing_dir).unwrap();
+    fs::write(existing_dir.join("user.txt"), b"user directory data").unwrap();
+    let err = cas.materialize(&hash, &existing_dir, CopyPolicy::allow()).unwrap_err();
+    assert!(matches!(err, Error::DestinationExists { .. }), "an existing destination directory is refused: {err:?}");
+    assert_eq!(fs::read(existing_dir.join("user.txt")).unwrap(), b"user directory data");
+
+    let missing = s.engine("copy/missing.bin");
+    let out = cas.materialize(&hash, &missing, CopyPolicy::allow()).unwrap();
+    assert_eq!(out.placement, Placement::Copied);
+    assert_eq!(fs::read(&missing).unwrap(), data);
+    let names: Vec<String> = fs::read_dir(missing.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|n| n == "existing.bin"), "{names:?}");
+    assert!(names.iter().any(|n| n == "missing.bin"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with(".plinth-partial-") || n.ends_with(".plinth-partial")), "no partial is left after copy success: {names:?}");
+    assert_eq!(names.len(), 2, "{names:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn materialize_copy_publish_supports_a_long_windows_destination_path() {
+    let s = Scratch::new();
+    let data = bytes(20_000, 18);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+    let dest = s.engine("copy").join(format!("{}.bin", "a".repeat(240)));
+    assert!(dest.as_os_str().len() > 260, "the destination path exceeds MAX_PATH: {}", dest.display());
+    let out = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap();
+    assert_eq!(out.placement, Placement::Copied);
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    let names: Vec<String> = fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "no partial is left: {names:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn materialize_refuses_a_dangling_symlink_destination_and_preserves_it() {
+    let s = Scratch::new();
+    let data = bytes(30_000, 14);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+    let dest = s.engine("copy/a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let missing_target = s.src("missing-symlink-target");
+    assert!(!missing_target.exists());
+    std::os::unix::fs::symlink(&missing_target, &dest).unwrap();
+    assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink());
+    assert!(!dest.exists(), "a dangling symlink does not exist by Path::exists");
+
+    let err = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap_err();
+    assert!(matches!(err, Error::DestinationExists { .. }), "a dangling symlink destination is refused: {err:?}");
+    assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the user's symlink is preserved");
+    assert_eq!(fs::read_link(&dest).unwrap(), missing_target, "the symlink target is unchanged");
+    assert!(!missing_target.exists(), "the dangling target is not created");
+    let names: Vec<String> = fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.bin".to_string()], "no partial is left: {names:?}");
+    fs::remove_file(&dest).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn materialize_refuses_a_dangling_junction_destination_and_preserves_it() {
+    let s = Scratch::new();
+    let data = bytes(30_000, 15);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+    // A Windows path with a forward-slash component would be parsed as a cmd switch by mklink.
+    let dest = s.engine("copy").join("a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let missing_target = s.src("missing-junction-target");
+    assert!(!missing_target.exists());
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&dest)
+        .arg(&missing_target)
+        .output()
+        .expect("run cmd mklink /J");
+    assert!(
+        output.status.success(),
+        "this test needs a real Windows junction (mklink /J): status={:?} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the junction is a reparse point");
+    assert!(!dest.exists(), "a dangling junction does not exist by Path::exists");
+
+    let err = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap_err();
+    assert!(matches!(err, Error::DestinationExists { .. }), "a dangling junction destination is refused: {err:?}");
+    assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(), "the user's junction is preserved");
+    assert!(!missing_target.exists(), "the dangling junction target is not created");
+    assert!(!dest.exists(), "the junction is still dangling");
+    let names: Vec<String> = fs::read_dir(dest.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["a.bin".to_string()], "no partial is left: {names:?}");
+    fs::remove_dir(&dest).unwrap();
+    assert!(fs::symlink_metadata(&dest).is_err(), "the test junction was removed itself, not its target");
 }
 
 #[cfg(unix)]

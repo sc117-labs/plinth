@@ -435,15 +435,22 @@ impl Cas {
         self.assert_canonical_beneath_root(parent_of_blob)?;
         let meta = fs::symlink_metadata(&blob).at(&blob)?;
 
-        if dest.exists() {
-            if same_file::is_same_file(&blob, dest).unwrap_or(false) {
-                return Ok(MaterializeOutcome {
-                    dest: dest.into(),
-                    placement: Placement::AlreadyPresent,
-                    warnings: vec![],
-                });
+        // Check the directory entry itself (without following symlinks or junctions): a dangling
+        // link still exists and must never be replaced. Metadata errors other than NotFound are
+        // reported instead of being treated as "missing".
+        match fs::symlink_metadata(dest) {
+            Ok(_) => {
+                if same_file::is_same_file(&blob, dest).unwrap_or(false) {
+                    return Ok(MaterializeOutcome {
+                        dest: dest.into(),
+                        placement: Placement::AlreadyPresent,
+                        warnings: vec![],
+                    });
+                }
+                return Err(Error::DestinationExists { path: dest.into() });
             }
-            return Err(Error::DestinationExists { path: dest.into() });
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io { path: dest.into(), source: e }),
         }
         let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent).at(parent)?;
@@ -477,8 +484,7 @@ impl Cas {
                         problem: format!("content hashes to {actual}; the copy was discarded"),
                     });
                 }
-                fs::rename(partial.path(), dest).at(dest)?;
-                partial.disarm();
+                publish_partial_no_replace(&mut partial, dest)?;
                 Ok(MaterializeOutcome {
                     dest: dest.into(),
                     placement: Placement::Copied,
@@ -929,6 +935,19 @@ impl PartialFile {
     fn disarm(&mut self) {
         self.armed = false;
     }
+    fn cleanup_if_owned(&mut self) {
+        let Some(owner) = &self.owner else { return };
+        let still_ours = same_file::Handle::from_path(&self.path).is_ok_and(|current| &current == owner);
+        if still_ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+    /// After a publish, remove the old partial name only if it still names this owned file (a
+    /// hard-link publish leaves it behind; a moved publish already removed it), then disarm.
+    fn finish_published(&mut self) {
+        self.cleanup_if_owned();
+        self.disarm();
+    }
 }
 
 impl Drop for PartialFile {
@@ -936,12 +955,117 @@ impl Drop for PartialFile {
         if !self.armed {
             return;
         }
-        let Some(owner) = &self.owner else { return };
-        let still_ours = same_file::Handle::from_path(&self.path).is_ok_and(|current| &current == owner);
-        if still_ours {
-            let _ = fs::remove_file(&self.path);
+        self.cleanup_if_owned();
+    }
+}
+
+/// Publish the completed partial at `dest` without replacing any existing directory entry.
+/// `no_replace_publish` uses an atomic no-replace move or hard link; when the destination exists
+/// (including dangling symlinks/junctions created during the copy), the destination is preserved
+/// and the owned partial is cleaned by its guard.
+fn publish_partial_no_replace(partial: &mut PartialFile, dest: &Path) -> Result<()> {
+    match no_replace_publish(partial.path(), dest) {
+        Ok(()) => {
+            partial.finish_published();
+            Ok(())
+        }
+        Err(e) => {
+            let destination_now_exists = fs::symlink_metadata(dest).is_ok();
+            if destination_now_exists || e.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(Error::DestinationExists { path: dest.into() })
+            } else {
+                Err(Error::Io { path: dest.into(), source: e })
+            }
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn no_replace_publish(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "source path contains a NUL byte"))?;
+    let dst_c = CString::new(dest.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "destination path contains a NUL byte"))?;
+    let rc = unsafe { libc::renameat2(libc::AT_FDCWD, src_c.as_ptr(), libc::AT_FDCWD, dst_c.as_ptr(), libc::RENAME_NOREPLACE) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => publish_by_hardlink(src, dest),
+        _ => Err(err),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn no_replace_publish(src: &Path, dest: &Path) -> std::io::Result<()> {
+    publish_by_hardlink(src, dest)
+}
+
+/// A hard link is an atomic no-replace publication on the Unix fallback when a filesystem does not
+/// support `RENAME_NOREPLACE` (or on Unix platforms without `renameat2`). The partial name is
+/// cleaned by `finish_published`; if hard links are unsupported too, publication fails safely
+/// instead of falling back to a replacing rename.
+#[cfg(unix)]
+fn publish_by_hardlink(src: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::hard_link(src, dest)
+}
+
+#[cfg(windows)]
+fn no_replace_publish(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let src = win_wide_path(src);
+    let dest = win_wide_path(dest);
+    // No MOVEFILE_REPLACE_EXISTING: an existing destination (file, directory, symlink or
+    // junction, even when dangling) makes the move fail instead of replacing it.
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dest.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Convert a path to a NUL-terminated wide Windows path in verbatim form, so long destination
+/// names and forward-slash spellings work with MoveFileExW without resolving links or `..`.
+#[cfg(windows)]
+fn win_wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    for unit in &mut units {
+        if *unit == b'/' as u16 {
+            *unit = b'\\' as u16;
+        }
+    }
+    let is_unc = units.starts_with(&[b'\\' as u16, b'\\' as u16]);
+    let already_verbatim = units.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    let mut out = Vec::with_capacity(units.len() + 8);
+    if already_verbatim {
+        out.extend(units);
+    } else if is_unc {
+        out.extend("\\\\?\\UNC\\".encode_utf16());
+        out.extend(&units[2..]);
+    } else if units.len() >= 2 && units[1] == b':' as u16 {
+        let first = units[0];
+        if (b'A' as u16..=b'Z' as u16).contains(&first) || (b'a' as u16..=b'z' as u16).contains(&first) {
+            out.extend("\\\\?\\".encode_utf16());
+            out.extend(units);
+        } else {
+            out.extend(units);
+        }
+    } else {
+        out.extend(units);
+    }
+    out.push(0);
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+fn no_replace_publish(_src: &Path, _dest: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic no-replace publish is not supported on this platform"))
 }
 
 /// Choose a fresh hidden partial name in `dest`'s own folder (so the final rename is atomic). The
