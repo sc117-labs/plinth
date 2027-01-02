@@ -849,13 +849,17 @@ still match; otherwise it publishes a private `-g...` generation for this update
 overwrites or deletes the old folder. The new build records that Control tree. The Windows HIP
 poly.19 `BUILD.json` has no `polystrata` field (the CUDA poly.20 one does): a pinned engine is
 validated by its exact archive size/SHA-256 and per-family `strata-poly.exe` pin plus
-`source`/`backend`/`family`/`platform`/`version`/`src` (`release-hip`, `hip`, card family,
-`windows-x64`, `0.1.66`, `3232ad0b3c8f8aaf`); CUDA also requires `polystrata == release` and
-`cc56147e82546a39`. If the engine is already on the target release but its recorded Control is old
+`platform`/`version`/`src` (`windows-x64`, `0.1.66`, `3232ad0b3c8f8aaf`), and its `source` (and
+HIP `backend`/`family`) when present (`release-hip`, `hip`, card family in the real package);
+CUDA also requires `polystrata == release` and CUDA 13, and validates `commit` when present
+(`cc56147e82546a39`). If the engine is already on the target release but its recorded Control is old
 (`461eeedf`), missing or damaged, the check reports a Control repair and the update installs the
 paired Control into a private generation, smoke-tests it and rewrites only the build's Control
 reference and manifest under the destination lock (no engine replacement; old Control folders and
-the previous build stay). Old builds and their old Control folders (including `461eeedf` and the
+the previous build stay). A staged desktop repair of a running PolyStrata workbench model keeps the
+old process through preflight, prepares the new tokenizer after the records commit, and restores the
+saved engine.json/manifest (then restarts the old model) if preflight or restart fails, preserving
+the unchanged active pointer without requiring a normal switch token. Old builds and their old Control folders (including `461eeedf` and the
 legacy `df2c3ff3` name) are never moved, rewritten or deleted, so rollback keeps working, and a
 failed update or repair removes only its own private Control generation. A release without
 a pinned Control pair is never offered, and the update keeps #842's fallback: the newest release

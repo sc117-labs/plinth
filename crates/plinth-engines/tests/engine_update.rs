@@ -1151,6 +1151,9 @@ fn a_same_release_cuda_build_with_old_461eeedf_control_is_repaired_instead_of_al
     assert!(check.control_repair, "the check marks it as a Control repair: {check:?}");
     let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert!(rep.in_place_repair, "the report names the in-place Control repair contract");
+    assert_eq!(rep.from.as_deref(), Some("0.1.66+2b4f42c5"));
+    assert_eq!(rep.to.as_deref(), Some("0.1.66+2b4f42c5"), "`to` is the same build version, not the release tag");
     assert_eq!(rep.active_version.as_deref(), Some("0.1.66+2b4f42c5"));
     assert!(rep.smoke.as_ref().is_some_and(|s| s.passed));
     assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
@@ -1213,6 +1216,36 @@ fn a_failed_same_release_control_repair_cleans_only_its_own_generation_and_keeps
     assert_control_bound_to_fixture_pair(&lib, new_ctl);
 }
 
+/// A Crash/interruption between the two journaled build-record writes of a PolyStrata Control repair leaves a
+/// recoverable journal: the next reader finishes the prepared records and the next check sees the pair current.
+#[test]
+fn a_poly_control_repair_interrupted_between_records_recovers_and_is_idempotent() {
+    for interrupt_before in ["engine.json", "plinth-build-manifest.json"] {
+        let (_t, lib, fake) = setup();
+        let SameReleaseCudaState { u, build_dir, old, old_terminal, old_before, .. } = prepare_same_release_cuda(&lib, &fake);
+        let opts = if interrupt_before == "engine.json" {
+            UpdateOptions { test_interrupt_repair_before_engine_json: true, ..Default::default() }
+        } else {
+            UpdateOptions { test_interrupt_repair_before_manifest: true, ..Default::default() }
+        };
+        let rep = u.update(EngineId::Polystrata, &opts, &NoProgress).unwrap();
+        assert_eq!(rep.outcome, UpdateOutcome::Failed, "{interrupt_before}: {}: {:?}", rep.message, rep.failed_step);
+        assert_eq!(rep.failed_step.as_deref(), Some("switch"), "{interrupt_before}: {}: {:?}", rep.message, rep.failed_step);
+        assert!(std::fs::read_dir(lib.engines_dir(EngineId::Polystrata)).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".plinth-build-record-journal-")), "{interrupt_before}: the interrupted repair left its journal");
+        let recovered = engine_build::installed_from(&build_dir).unwrap_or_else(|| panic!("{interrupt_before}: the next read recovers the build"));
+        let new_ctl = recovered.components.get("control_dir").expect("the recovered build uses the repaired Control");
+        assert_ne!(new_ctl, &old_terminal);
+        assert_control_bound_to_fixture_pair(&lib, new_ctl);
+        let manifest = plinth_engines::build_manifest::verify(&build_dir).expect("the recovered manifest verifies");
+        assert!(manifest.upstream.assets.iter().any(|a| a.name.starts_with("polystrata-control-")));
+        assert_eq!(tree_files(&old), old_before, "{interrupt_before}: old Control untouched");
+        let check = u.check(EngineId::Polystrata, true);
+        assert!(!check.update_available && !check.control_repair, "{interrupt_before}: recovered pair is current: {check:?}");
+        let again = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{interrupt_before}: {}", again.message);
+    }
+}
+
 /// Same repair path for a Windows HIP build already on the poly.19 target release with old 461eeedf Control.
 #[test]
 fn a_same_release_hip_build_with_old_461eeedf_control_is_repaired_instead_of_already_latest() {
@@ -1264,6 +1297,9 @@ fn a_same_release_hip_build_with_old_461eeedf_control_is_repaired_instead_of_alr
     assert!(check.update_available && check.control_repair, "a same-release HIP old-Control build is offered repair: {check:?}");
     let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert!(rep.in_place_repair);
+    assert_eq!(rep.from.as_deref(), Some("0.1.66+2b4f42c5"));
+    assert_eq!(rep.to.as_deref(), Some("0.1.66+2b4f42c5"));
     assert!(rep.smoke.as_ref().is_some_and(|s| s.passed));
     assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
     let repaired = engine_build::installed_from(&build_dir).unwrap();

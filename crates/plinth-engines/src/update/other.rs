@@ -43,6 +43,7 @@ pub const IDENTITY_FILE: &str = "derived-identity.json";
 
 /// The small build-record files an in-place Control repair may change, saved before an update so a failed host restart
 /// can put the previous activation's records back (the old Control folder itself is never changed).
+#[derive(Clone)]
 pub(crate) struct BuildRecordSnapshot {
     engine_json: Vec<u8>,
     manifest: Vec<u8>,
@@ -1837,6 +1838,7 @@ impl Updater {
             return Ok(UpdateReport {
                 engine,
                 outcome: UpdateOutcome::AlreadyLatest,
+                in_place_repair: false,
                 from: Some(from.clone()),
                 to: Some(target.version.clone()),
                 backend: Some(current.build.backend),
@@ -2137,6 +2139,7 @@ impl Updater {
         Ok(UpdateReport {
             engine: EngineId::Strata,
             outcome: UpdateOutcome::Updated,
+            in_place_repair: true,
             from: Some(current.build.version.clone()),
             to: Some(t.version.clone()),
             backend: Some(current.build.backend),
@@ -2212,6 +2215,7 @@ impl Updater {
         UpdateReport {
             engine,
             outcome: UpdateOutcome::SwitchedToExisting,
+            in_place_repair: false,
             from: Some(from.clone()),
             to: Some(to.clone()),
             backend: Some(existing.build.backend),
@@ -2238,6 +2242,7 @@ impl Updater {
         UpdateReport {
             engine,
             outcome: UpdateOutcome::Failed,
+            in_place_repair: false,
             from: Some(old.clone()),
             to: target.map(|t| t.version.clone()),
             backend: Some(current.build.backend),
@@ -2456,6 +2461,7 @@ impl Updater {
         Ok(UpdateReport {
             engine,
             outcome: UpdateOutcome::Updated,
+            in_place_repair: false,
             from: Some(from.clone()),
             to: Some(meta.build.version.clone()),
             backend: Some(target.backend),
@@ -3394,6 +3400,12 @@ impl Updater {
         };
         if let Err(e) = crate::build_manifest::commit_record_changes_until(&current.root, &changes, interrupt_before) {
             let _ = std::fs::remove_file(&path);
+            // If the journal remains, the next reader will finish these records; keep the verified Control
+            // tree they reference instead of deleting it from under the recovery. When the failed write
+            // restored the old records and removed the journal, cleanup removes only this repair's generation.
+            if crate::build_manifest::pending_record_changes(&current.root) {
+                control_guard.0 = None;
+            }
             return Ok(fail(
                 OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build records could not be rewritten after the Control repair: {e}.")),
                 Some(log_dir),
@@ -3408,8 +3420,12 @@ impl Updater {
         Ok(UpdateReport {
             engine: EngineId::Polystrata,
             outcome: UpdateOutcome::Updated,
+            in_place_repair: true,
             from: Some(current.build.version.clone()),
-            to: Some(t.version.clone()),
+            // An in-place Control repair keeps the same build folder/version and active pointer. `to` therefore
+            // names that same build version (not the release tag) so desktop preflight and workbench compare the
+            // repaired active build correctly; the release tag stays in the message and result assets.
+            to: Some(current.build.version.clone()),
             backend: Some(current.build.backend),
             active_version: Some(current.build.version.clone()),
             previous_build: active::read(&self.lib, EngineId::Polystrata).and_then(|p| p.previous),
@@ -3420,7 +3436,7 @@ impl Updater {
             result: Coded::new(Code::UpdateUpdated)
                 .with("engine", "PolyStrata")
                 .with("from", current.build.version.clone())
-                .with("to", t.version.clone())
+                .with("to", current.build.version.clone())
                 .with("with_model", false)
                 .with("removed", 0)
                 .with("reclaimed", 0u64)

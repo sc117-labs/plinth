@@ -128,7 +128,7 @@ export function smokeHtml(s, prefix = '') {
 }
 
 /** Report process continuity independently from restoring the active build. */
-function modelHtml(m, outcome, prefix) {
+function modelHtml(m, outcome, prefix, inPlace = false) {
   if (!m) return '';
   const lines = [];
   if (m.stop_failed) {
@@ -148,7 +148,7 @@ function modelHtml(m, outcome, prefix) {
     lines.push(m.old_build_restarted ? t('engupd.model.old_build_restarted') : t('engupd.model.old_build_not_restarted'));
   } else if (m.rollback_failed) { lines.push(t('engupd.model.restart_failed')); lines.push(t('engupd.model.rollback_failed')); }
   else if (m.restart_error || !m.restarted) lines.push(t('engupd.model.restart_failed'));
-  else lines.push(['updated', 'switched'].includes(outcome) ? t('engupd.model.restarted') : t('engupd.model.restarted_same'));
+  else lines.push(inPlace ? t('engupd.model.restarted_same') : ['updated', 'switched'].includes(outcome) ? t('engupd.model.restarted') : t('engupd.model.restarted_same'));
   return `<ul class="plain-list" id="${prefix}engupd-model" data-kept-running="${!!m.kept_running}" data-restarted="${!!m.restarted}" data-rolled-back="${!!m.rolled_back}" data-old-build-restarted="${!!m.old_build_restarted}" data-rollback-failed="${!!m.rollback_failed}">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`;
 }
 
@@ -162,7 +162,7 @@ function resultHtml(prefix) {
     if (last.state === 'failed') { head = t('engupd.result.error'); ok = false; }
     else head = t('engupd.result.rolled_back', { engine: name, from: r.from || '', to: r.to || '' });
   } else if (last.state === 'cancelled') { head = t('engupd.result.cancelled'); ok = false; }
-  else if (r.outcome === 'updated') head = r.engine === 'strata' && r.from === r.to
+  else if (r.outcome === 'updated') head = (r.in_place_repair || (r.engine === 'strata' && r.from === r.to))
     ? t('engupd.result.control_repaired', { engine: name, version: r.to || r.active_version || '' })
     : t('engupd.result.updated', { engine: name, from: r.from || '', to: r.to || '' });
   else if (r.outcome === 'switched') head = t('engupd.result.switched', { engine: name, to: r.to || '' });
@@ -175,7 +175,7 @@ function resultHtml(prefix) {
   const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="${prefix}engupd-derived" data-derived="${esc(r.derived.status)}"${r.derived.reason ? ` data-derived-reason="${esc(r.derived.reason)}"` : ''}>${esc(sentences(t(derivedKey(r.derived), { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }), ['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? t('engupd.derived.kept_old', { version: r.from || '' }) : ''))}</p>` : '';
   const stopped = last.kind === 'rollback' && r.model_stopped ? `<p class="t-meta">${t('engupd.model.stopped')}</p>` : '';
   return `<div class="notice ${ok ? 'ok-note' : 'caution'}" id="${prefix}engupd-result" data-ts="${esc(String(last.ts_ms || ''))}" data-kind="${esc(last.kind || '')}" data-state="${esc(last.state || '')}" data-outcome="${esc(r.outcome || '')}" role="status">${ico(ok ? 'success' : 'warning')}
-    <div class="grow"><p class="t-item">${esc(head)}</p>${detail}${smokeHtml(r.smoke, prefix)}${derived}${modelHtml(r.model, r.outcome, prefix)}${stopped}${facts}</div></div>`;
+    <div class="grow"><p class="t-item">${esc(head)}</p>${detail}${smokeHtml(r.smoke, prefix)}${derived}${modelHtml(r.model, r.outcome, prefix, !!r.in_place_repair)}${stopped}${facts}</div></div>`;
 }
 
 export function engUpdCard(surface = 'settings') {

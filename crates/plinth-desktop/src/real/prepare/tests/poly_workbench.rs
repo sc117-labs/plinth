@@ -1,6 +1,10 @@
 //! The PEC fake accepts the control server's --port. No Python or GPU is needed.
 use super::*;
-use plinth_engines::{polystrata::PolyStrataAdapter, EngineId};
+use plinth_engines::{
+    polystrata::PolyStrataAdapter,
+    update::{UpdateOptions, UpdateOutcome},
+    EngineId,
+};
 use std::fs;
 
 const ID: &str = "local/poly/imported/Model.gguf";
@@ -292,8 +296,16 @@ fn prepare_tokenizer_with_adapter(lib: &plinth_engines::Library, build: &Install
     prepared.artifacts.get("tokenizer").cloned().ok_or_else(|| "missing tokenizer artifact".to_string())
 }
 
+const TEST_POLY_TAG: &str = "v0.2.20-poly.13";
+const TEST_POLY_CONTROL_COMMIT: &str = "2b4f42c548a8bd87aaaaaaaaaaaaaaaaaaaaaaaa";
+
 fn poly_release_archive(version: &str, src: &str, fake: &Path) -> (String, Vec<u8>) {
-    let build_json = json!({"version": version, "cuda": "13.0", "src": src}).to_string();
+    let platform = if cfg!(windows) { "windows-x64" } else { "linux-x64" };
+    let build_json = json!({
+        "source": "release", "version": version, "platform": platform, "cuda": "13.0",
+        "src": src, "polystrata": TEST_POLY_TAG
+    })
+    .to_string();
     let version_txt = version.as_bytes().to_vec();
     let exe = fs::read(fake).unwrap();
     if cfg!(windows) {
@@ -330,15 +342,39 @@ fn poly_release_archive(version: &str, src: &str, fake: &Path) -> (String, Vec<u
     }
 }
 
+fn poly_control_archive(label: &str) -> (String, Vec<u8>) {
+    use std::io::Write as _;
+    let root = format!("PolyStrata-{TEST_POLY_CONTROL_COMMIT}/terminal");
+    let name = format!("polystrata-control-{TEST_POLY_CONTROL_COMMIT}.zip");
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (n, b) in [
+            (format!("{root}/serve/server.py"), format!("# serves strata-poly {label}\n").into_bytes()),
+            (format!("{root}/tools/strata_tokenizer.py"), format!("# tokenizer llama4 {label}\n").into_bytes()),
+        ] {
+            zip.start_file(n, options).unwrap();
+            zip.write_all(&b).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    (name, out.into_inner())
+}
+
 struct PolyUpdateFeed {
     base: String,
-    state: Arc<std::sync::Mutex<(String, String, Vec<u8>)>>,
+    state: Arc<std::sync::Mutex<(String, Vec<(String, Vec<u8>)>)>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PolyUpdateFeed {
     fn start(tag: &str, asset: String, bytes: Vec<u8>) -> Self {
+        Self::start_with_assets(tag, vec![(asset, bytes), poly_control_archive("new-control")])
+    }
+
+    fn start_with_assets(tag: &str, assets: Vec<(String, Vec<u8>)>) -> Self {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -346,7 +382,7 @@ impl PolyUpdateFeed {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         let base2 = base.clone();
-        let state = Arc::new(std::sync::Mutex::new((tag.to_string(), asset, bytes)));
+        let state = Arc::new(std::sync::Mutex::new((tag.to_string(), assets)));
         let state2 = state.clone();
         let join = std::thread::spawn(move || {
             while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
@@ -366,22 +402,32 @@ impl PolyUpdateFeed {
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("/");
                 let is_head = first.starts_with("HEAD ");
-                let (tag, asset, bytes) = state2.lock().unwrap().clone();
-                if path.starts_with("/dl/") {
+                let (tag, assets) = state2.lock().unwrap().clone();
+                if let Some(name) = path.strip_prefix("/dl/") {
+                    let Some((_, bytes)) = assets.iter().find(|(n, _)| n == name) else {
+                        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    };
                     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
                     if !is_head {
-                        let _ = stream.write_all(&bytes);
+                        let _ = stream.write_all(bytes);
                     }
                     continue;
                 }
-                let digest = plinth_core::hash::sha256_bytes(&bytes);
+                let assets_json: Vec<Value> = assets
+                    .iter()
+                    .map(|(name, bytes)| {
+                        let digest = plinth_core::hash::sha256_bytes(bytes);
+                        json!({
+                            "name": name, "size": bytes.len(), "digest": format!("sha256:{digest}"),
+                            "browser_download_url": format!("{base2}/dl/{name}")
+                        })
+                    })
+                    .collect();
                 let body = json!({
                     "tag_name": tag, "name": tag, "html_url": format!("https://github.com/simplexai-labs/PolyStrata/releases/tag/{tag}"),
                     "published_at": "2026-12-05T00:00:00Z", "prerelease": false, "body": "fixture",
-                    "assets": [{
-                        "name": asset, "size": bytes.len(), "digest": format!("sha256:{digest}"),
-                        "browser_download_url": format!("{base2}/dl/{asset}")
-                    }]
+                    "assets": assets_json
                 });
                 let body = serde_json::to_vec(&body).unwrap();
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -390,6 +436,61 @@ impl PolyUpdateFeed {
         });
         Self { base, state, stop, join: Some(join) }
     }
+
+    fn control_pin_json(&self) -> String {
+        let (tag, assets) = self.state.lock().unwrap().clone();
+        let (name, bytes) = assets
+            .iter()
+            .find(|(name, _)| name.starts_with("polystrata-control-"))
+            .expect("the fixture release has a Control asset");
+        serde_json::to_string(&json!({
+            "tag": tag,
+            "name": name,
+            "url": format!("{}/dl/{name}", self.base),
+            "size": bytes.len(),
+            "sha256": plinth_core::hash::sha256_bytes(bytes),
+        }))
+        .unwrap()
+    }
+}
+
+static POLY_TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct PolyGithubEnv {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    old_github: Option<std::ffi::OsString>,
+    old_mirror: Option<std::ffi::OsString>,
+    old_pin: Option<std::ffi::OsString>,
+}
+
+impl PolyGithubEnv {
+    fn activate(feed: &PolyUpdateFeed) -> Self {
+        let lock = POLY_TEST_ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let old_github = std::env::var_os("PLINTH_TEST_GITHUB");
+        let old_mirror = std::env::var_os("PLINTH_NO_MIRROR");
+        let old_pin = std::env::var_os("PLINTH_TEST_POLY_CONTROL_PIN");
+        std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
+        std::env::set_var("PLINTH_NO_MIRROR", "1");
+        std::env::set_var("PLINTH_TEST_POLY_CONTROL_PIN", feed.control_pin_json());
+        Self { _lock: lock, old_github, old_mirror, old_pin }
+    }
+}
+
+impl Drop for PolyGithubEnv {
+    fn drop(&mut self) {
+        match self.old_github.take() {
+            Some(old) => std::env::set_var("PLINTH_TEST_GITHUB", old),
+            None => std::env::remove_var("PLINTH_TEST_GITHUB"),
+        }
+        match self.old_mirror.take() {
+            Some(old) => std::env::set_var("PLINTH_NO_MIRROR", old),
+            None => std::env::remove_var("PLINTH_NO_MIRROR"),
+        }
+        match self.old_pin.take() {
+            Some(old) => std::env::set_var("PLINTH_TEST_POLY_CONTROL_PIN", old),
+            None => std::env::remove_var("PLINTH_TEST_POLY_CONTROL_PIN"),
+        }
+    }
 }
 
 impl Drop for PolyUpdateFeed {
@@ -397,20 +498,6 @@ impl Drop for PolyUpdateFeed {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(join) = self.join.take() {
             let _ = join.join();
-        }
-    }
-}
-
-struct PolyGithubEnv(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
-impl Drop for PolyGithubEnv {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(old) => std::env::set_var("PLINTH_TEST_GITHUB", old),
-            None => std::env::remove_var("PLINTH_TEST_GITHUB"),
-        }
-        match self.1.take() {
-            Some(old) => std::env::set_var("PLINTH_NO_MIRROR", old),
-            None => std::env::remove_var("PLINTH_NO_MIRROR"),
         }
     }
 }
@@ -480,15 +567,11 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert_eq!(chat("before").await, "ok");
 
     let src = "deadbeef12345678";
-    let expected_to = "0.1.67+deadbeef";
+    let expected_to = "0.1.66+deadbeef";
     let fake = plinth_engines::contract::fake::helper_executable();
-    let (asset, archive) = poly_release_archive("0.1.67", src, &fake);
-    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
-    let old_github = std::env::var_os("PLINTH_TEST_GITHUB");
-    let old_mirror = std::env::var_os("PLINTH_NO_MIRROR");
-    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
-    std::env::set_var("PLINTH_NO_MIRROR", "1");
-    let _env = PolyGithubEnv(old_github, old_mirror);
+    let (asset, archive) = poly_release_archive("0.1.66", src, &fake);
+    let feed = PolyUpdateFeed::start(TEST_POLY_TAG, asset, archive);
+    let _env = PolyGithubEnv::activate(&feed);
 
     // 1. Update to a freshly installed build with no tokenizer: the update stages the build but
     // must not stop or replace the running instance; the active pointer returns to the old build.
@@ -532,7 +615,7 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
         [live, stale, replaced, misrouted, other]
     });
     assert!(app.eng_update.lock().unwrap().staging_instance.is_none());
-    let new_dir_name = "0.1.67+deadbeef-cuda13";
+    let new_dir_name = "0.1.66+deadbeef-cuda13";
     let new_build = plinth_engines::engine_build::installed_from(&lib.build_dir(EngineId::Polystrata, new_dir_name));
     let new_build = new_build.expect("the new build is staged in the library");
     assert_eq!(new_build.build.version, expected_to);
@@ -556,7 +639,7 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert!(matches!(adapter.tokenizer_status_for(&new_build, &model).unwrap().1, plinth_core::fingerprint::Status::Missing));
 
     // 2. Explicit preparation failure (the recorded tool is missing) keeps the old instance too.
-    let tool = old_control.join("tools").join("strata_tokenizer.py");
+    let tool = new_build.components["control_dir"].join("tools").join("strata_tokenizer.py");
     let tool_bytes = fs::read(&tool).unwrap();
     fs::remove_file(&tool).unwrap();
     assert!(prepare_tokenizer_with_adapter(&lib, &new_build, &path).is_err());
@@ -781,11 +864,9 @@ async fn poly_user_stop_wins_over_update_and_recovery() {
     let rig = SplitRig::new().await;
     let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
     app.gateway_is_live(host.gateway.addr());
-    let (asset, archive) = poly_release_archive("0.1.67", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
-    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
-    let _env = PolyGithubEnv(std::env::var_os("PLINTH_TEST_GITHUB"), std::env::var_os("PLINTH_NO_MIRROR"));
-    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
-    std::env::set_var("PLINTH_NO_MIRROR", "1");
+    let (asset, archive) = poly_release_archive("0.1.66", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
+    let feed = PolyUpdateFeed::start(TEST_POLY_TAG, asset, archive);
+    let _env = PolyGithubEnv::activate(&feed);
     let update = || {
         let (app, handle) = (app.clone(), handle.clone());
         let generation = host.adopted_run().unwrap().generation;
@@ -826,7 +907,7 @@ async fn poly_user_stop_wins_over_update_and_recovery() {
     assert_eq!(refused["model"]["stopped_by_user"], true);
     assert_eq!(refused["model"]["kept_running"], false);
     rig.start(None).await.unwrap();
-    let dir = "0.1.67+deadbeef-cuda13";
+    let dir = "0.1.66+deadbeef-cuda13";
     let build = plinth_engines::engine_build::installed_from(&lib.build_dir(EngineId::Polystrata, dir)).unwrap();
     let tokenizer = prepare_tokenizer_with_adapter(lib, &build, &rig.shard1).unwrap().join("tokenizer.json");
 
@@ -923,14 +1004,12 @@ impl SplitRig {
 }
 
 async fn ready_update(rig: &SplitRig) -> (PolyUpdateFeed, PolyGithubEnv, InstalledBuild, PathBuf) {
-    const NEW: &str = "0.1.67+deadbeef-cuda13";
+    const NEW: &str = "0.1.66+deadbeef-cuda13";
     let (app, lib, host) = (&rig.app, &rig.lib, &rig.host);
     app.gateway_is_live(host.gateway.addr());
-    let (asset, archive) = poly_release_archive("0.1.67", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
-    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
-    let _env = PolyGithubEnv(std::env::var_os("PLINTH_TEST_GITHUB"), std::env::var_os("PLINTH_NO_MIRROR"));
-    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
-    std::env::set_var("PLINTH_NO_MIRROR", "1");
+    let (asset, archive) = poly_release_archive("0.1.66", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
+    let feed = PolyUpdateFeed::start(TEST_POLY_TAG, asset, archive);
+    let _env = PolyGithubEnv::activate(&feed);
     let engine = EngineId::Polystrata;
     let starts = lib.root().join("control/python/plinth-test-starts");
     fs::write(&starts, b"").unwrap();
@@ -1048,7 +1127,7 @@ async fn ready_stop_failure(during_recovery: bool) {
     use tokio::io::AsyncWriteExt;
     use tokio::time::{timeout, Duration};
     const WAIT: Duration = Duration::from_secs(30);
-    const NEW: &str = "0.1.67+deadbeef-cuda13";
+    const NEW: &str = "0.1.66+deadbeef-cuda13";
     let rig = SplitRig::new().await;
     let (_feed, _env, build, starts) = ready_update(&rig).await;
     let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
@@ -1170,7 +1249,7 @@ async fn poly_restart_failure_and_stop() {
     use tokio::time::{timeout, Duration};
     const WAIT: Duration = Duration::from_secs(30);
     const OLD: &str = "0.1.66-cuda13";
-    const NEW: &str = "0.1.67+deadbeef-cuda13";
+    const NEW: &str = "0.1.66+deadbeef-cuda13";
     let rig = SplitRig::new().await;
     let (_feed, _env, build, starts) = ready_update(&rig).await;
     let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
@@ -1511,4 +1590,359 @@ async fn routed_split_start_reports_unreadable_shard_without_starting() {
     assert_eq!(err.coded.code, Code::InstanceInvalid, "{}", err.english());
     assert!(rig.host.adopted_run().is_none() && rig.host.running().is_none());
     assert_eq!(rig.layer.registry.list().await.len(), before_count);
+}
+
+
+// ---- PolyStrata same-release Control repair with a running workbench model (issue #854 B1) ----
+
+struct RepairRig {
+    _tmp: tempfile::TempDir,
+    app: Arc<App>,
+    lib: plinth_engines::Library,
+    layer: Arc<crate::real::instances::Instances>,
+    host: Arc<plinth_engines::host::EngineHost>,
+    handle: tauri::AppHandle,
+    _feed: PolyUpdateFeed,
+    _env: PolyGithubEnv,
+    id: &'static str,
+    approved: plinth_engines::types::InputIdentity,
+    old_generation: u64,
+    old_pid: u32,
+    old_instance_id: String,
+    target_dir_name: String,
+    target_root: PathBuf,
+    old_control: PathBuf,
+    old_control_files: Vec<(PathBuf, Vec<u8>)>,
+    old_engine_json: Vec<u8>,
+    old_manifest: Vec<u8>,
+}
+
+async fn repair_rig(start_model: bool) -> RepairRig {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, lib, layer, host, _, _) = desktop_routing_rig(&tmp).await;
+    *app.ui.lock().unwrap() = json!({"notifications": false});
+    *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+        cpu: None,
+        memory: None,
+        gpus: vec![],
+        cuda_driver_version: None,
+        volumes: vec![],
+        os: None,
+        summary: Default::default(),
+        notes: vec![],
+        probe_ms: 0,
+    }));
+    let handle = exact_llama_handle(&app);
+    let repo = "local/repair";
+    let file = "Model.gguf";
+    let id = "local/repair/main/Model.gguf";
+    let model_path = lib.root().join("models").join(id);
+    fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+    fs::write(&model_path, arch_gguf_bytes("unlisted", "Poly")).unwrap();
+    let model = ModelFiles::from_gguf(&model_path).unwrap();
+    plinth_engines::qwen4::resolve_content(&lib, &model, &NoProgress).unwrap();
+    let approved = plinth_engines::qwen4::input_identity(&lib, &model);
+
+    // Install the target release as a Plinth-managed download, then emulate the pre-fix state:
+    // the same release's engine/manifest with its Control reference pointing at the old 461eeedf source.
+    let (_old_fixture, _, _, _) = update_poly_build(&lib, "0.1.65");
+    plinth_engines::active::write(&lib, EngineId::Polystrata, "0.1.65-cuda13", None, "fixture").unwrap();
+    let fake = plinth_engines::contract::fake::helper_executable();
+    let (asset, archive) = poly_release_archive("0.1.66", "deadbeef12345678", &fake);
+    let feed = PolyUpdateFeed::start(TEST_POLY_TAG, asset, archive);
+    let env = PolyGithubEnv::activate(&feed);
+    let updater = tokio::task::block_in_place(|| crate::real::engupd::make_updater(&app, lib.root())).unwrap();
+    let installed = tokio::task::block_in_place(|| {
+        updater.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress)
+    })
+    .unwrap();
+    assert_eq!(installed.outcome, UpdateOutcome::Updated, "{}: {:?}", installed.message, installed.failed_step);
+    let target_dir_name = "0.1.66+deadbeef-cuda13".to_string();
+    let target_root = lib.build_dir(EngineId::Polystrata, &target_dir_name);
+
+    let old_component = lib.root().join("components").join("polystrata-control-461eeedf");
+    let old_control = old_component.join("PolyStrata-461eeedf").join("terminal");
+    fs::create_dir_all(old_control.join("serve")).unwrap();
+    fs::create_dir_all(old_control.join("tools")).unwrap();
+    fs::write(old_control.join("serve/server.py"), b"# serves strata-poly old-461\n").unwrap();
+    fs::write(old_control.join("tools/strata_tokenizer.py"), b"# tokenizer old-461\n").unwrap();
+    let old_receipt = json!({
+        "component": "polystrata-control-461eeedf",
+        "assets": [{"name": "polystrata-control-461eeedf3863208539302fe731624cfc2dbfd16e.zip", "size": 1, "sha256": "00"}],
+        "installed_at": "2026-01-01T00:00:00Z"
+    });
+    fs::write(old_component.join("component.json"), serde_json::to_vec_pretty(&old_receipt).unwrap()).unwrap();
+    let old_control_files = ["serve/server.py", "tools/strata_tokenizer.py"]
+        .into_iter()
+        .map(|rel| (old_control.join(rel), fs::read(old_control.join(rel)).unwrap()))
+        .collect::<Vec<_>>();
+
+    let manifest_before = plinth_engines::build_manifest::verify(&target_root).unwrap();
+    let engine_asset = manifest_before
+        .upstream
+        .assets
+        .iter()
+        .find(|a| !a.name.starts_with("polystrata-control-"))
+        .cloned()
+        .expect("the installed manifest records the engine archive");
+    let trust = manifest_before.upstream.trust;
+    let old_build_version = plinth_engines::engine_build::installed_from(&target_root).unwrap().build.version;
+    let engine_json_path = target_root.join("engine.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&engine_json_path).unwrap()).unwrap();
+    let rel = old_control.strip_prefix(lib.root()).unwrap().to_string_lossy().replace('\\', "/");
+    record["components"]["control_dir"] = json!(format!("lib:{rel}"));
+    fs::write(&engine_json_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    plinth_engines::build_manifest::write(
+        &target_root,
+        EngineId::Polystrata,
+        &old_build_version,
+        plinth_engines::build_manifest::Upstream::new("simplexai-labs/PolyStrata", TEST_POLY_TAG, vec![engine_asset], trust),
+    )
+    .unwrap();
+    let old_build = plinth_engines::engine_build::installed_from(&target_root).unwrap();
+    assert_eq!(old_build.components.get("control_dir"), Some(&old_control));
+    prepare_tokenizer_with_adapter(&lib, &old_build, &model_path).expect("the old Control's tokenizer is prepared");
+    let old_engine_json = fs::read(&engine_json_path).unwrap();
+    let old_manifest = fs::read(target_root.join("plinth-build-manifest.json")).unwrap();
+
+    let (old_generation, old_pid, old_instance_id) = if start_model {
+        app.gateway_is_live(host.gateway.addr());
+        engine::start_instance_approved_checked(
+            &app, &handle, repo, file, "polystrata",
+            json!({"preset": "low_vram", "extra_args": ["--threads", "3"]}),
+            None, Some(approved.clone()), None, Some(id), None,
+        )
+        .await
+        .unwrap_or_else(|u| panic!("the workbench model starts on the old Control: {}", u.english()));
+        let old_ad = host.adopted_run().expect("routed workbench model");
+        let old_page = app.instance.lock().unwrap().clone();
+        assert_eq!(old_page.state, "running");
+        assert_eq!(desktop_turn(&app, "old-control").await, "ok");
+        (old_ad.generation, old_page.pid, old_page.instance_id)
+    } else {
+        (0, 0, String::new())
+    };
+
+    RepairRig {
+        _tmp: tmp,
+        app,
+        lib,
+        layer,
+        host,
+        handle,
+        _feed: feed,
+        _env: env,
+        id,
+        approved,
+        old_generation,
+        old_pid,
+        old_instance_id,
+        target_dir_name,
+        target_root,
+        old_control,
+        old_control_files,
+        old_engine_json,
+        old_manifest,
+    }
+}
+
+async fn run_repair_update(app: &Arc<App>, handle: &tauri::AppHandle, old_generation: u64, task: &'static str) -> Value {
+    let cancel = crate::real::engupd::begin(app).unwrap();
+    let result = crate::real::engupd::rv_accept_run_update(
+        app, handle, task, EngineId::Polystrata, cancel, true,
+        plinth_engines::host::IfRunning::StopIfGeneration(old_generation), None,
+    )
+    .await
+    .unwrap();
+    let mut status = app.eng_update.lock().unwrap();
+    status.busy = false;
+    status.cancel = None;
+    result
+}
+
+fn spawn_repair_update(rig: &RepairRig, task: &'static str) -> tokio::task::JoinHandle<Value> {
+    let app = rig.app.clone();
+    let handle = rig.handle.clone();
+    let generation = rig.old_generation;
+    tokio::spawn(async move { run_repair_update(&app, &handle, generation, task).await })
+}
+
+fn assert_old_records_and_control(rig: &RepairRig) {
+    assert_eq!(fs::read(rig.target_root.join("engine.json")).unwrap(), rig.old_engine_json);
+    assert_eq!(fs::read(rig.target_root.join("plinth-build-manifest.json")).unwrap(), rig.old_manifest);
+    let restored = plinth_engines::engine_build::installed_from(&rig.target_root).unwrap();
+    assert_eq!(restored.components.get("control_dir"), Some(&rig.old_control));
+    for (path, bytes) in &rig.old_control_files {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "the old Control folder is untouched");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_control_repair_with_running_workbench_swaps_control_and_restarts_model() {
+    let rig = repair_rig(true).await;
+    let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
+    let result = spawn_repair_update(&rig, "poly-repair-success").await.unwrap();
+    eprintln!("REPAIR_SUCCESS {result}");
+    assert_eq!(result["outcome"], "updated", "{result}");
+    assert_eq!(result["in_place_repair"], true, "{result}");
+    assert_eq!(result["from"], "0.1.66+deadbeef", "{result}");
+    assert_eq!(result["to"], "0.1.66+deadbeef", "{result}");
+    assert_eq!(result["active_version"], "0.1.66+deadbeef", "{result}");
+    assert_eq!(result["model"]["restarted"], true, "{result}");
+    assert_ne!(result["model"]["kept_running"], true, "{result}");
+    assert!(result["model"]["rollback_error"].is_null(), "{result}");
+    assert_eq!(plinth_engines::active::read(lib, EngineId::Polystrata).unwrap().active, rig.target_dir_name);
+    let repaired = plinth_engines::engine_build::installed_from(&rig.target_root).unwrap();
+    let new_control = repaired.components.get("control_dir").expect("the repaired Control reference");
+    assert_ne!(new_control, &rig.old_control);
+    assert!(new_control.join("serve/server.py").is_file());
+    assert!(new_control.join("tools/strata_tokenizer.py").is_file());
+    let manifest = plinth_engines::build_manifest::verify(&rig.target_root).unwrap();
+    assert!(manifest.upstream.assets.iter().any(|a| a.name.starts_with("polystrata-control-")));
+    for (path, bytes) in &rig.old_control_files {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "the old Control folder is kept");
+    }
+    let running = host.running().expect("the workbench model restarted");
+    assert_eq!(running.build.version, "0.1.66+deadbeef");
+    let new_ad = host.adopted_run().expect("the repaired workbench route is published");
+    assert_ne!(new_ad.generation, rig.old_generation, "the old process was replaced");
+    let page = app.instance.lock().unwrap().clone();
+    assert_eq!(page.state, "running");
+    assert_ne!(page.pid, rig.old_pid);
+    assert_eq!(desktop_turn(app, "repaired-control").await, "ok");
+
+    // A second check sees the repaired pair as current and a repeated update is AlreadyLatest.
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+    let updater = tokio::task::block_in_place(|| crate::real::engupd::make_updater(app, lib.root())).unwrap();
+    let check = tokio::task::block_in_place(|| updater.check(EngineId::Polystrata, true));
+    assert!(!check.update_available && !check.control_repair, "the repaired pair is current: {check:?}");
+    let again = tokio::task::block_in_place(|| {
+        updater.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress)
+    })
+    .unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+    let _ = handle;
+    let _ = &rig.id;
+    let _ = &rig.approved;
+    let _ = &rig.layer;
+    let _ = &rig.old_instance_id;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_control_repair_preflight_failure_restores_old_records_and_keeps_running_model() {
+    let rig = repair_rig(true).await;
+    let (app, host) = (&rig.app, &rig.host);
+    let gate = app.sync_test_gate("engupd.before_preflight");
+    let waiting = gate.clone();
+    let reached = tokio::task::spawn_blocking(move || waiting.wait_reached());
+    let task = spawn_repair_update(&rig, "poly-repair-preflight-fail");
+    tokio::time::timeout(std::time::Duration::from_secs(60), reached).await.unwrap().unwrap();
+    let repaired_control = plinth_engines::engine_build::installed_from(&rig.target_root)
+        .unwrap()
+        .components
+        .get("control_dir")
+        .cloned()
+        .expect("the repaired Control is committed before preflight");
+    assert_ne!(repaired_control, rig.old_control);
+    fs::remove_file(repaired_control.join("serve/server.py")).unwrap();
+    gate.open();
+    let result = task.await.unwrap();
+    eprintln!("REPAIR_PREFLIGHT_FAIL {result}");
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(result["failed_step"], "restart", "{result}");
+    assert_eq!(result["in_place_repair"], true, "{result}");
+    assert_eq!(result["model"]["kept_running"], true, "{result}");
+    assert_eq!(result["model"]["rolled_back"], true, "{result}");
+    assert!(result["model"]["rollback_error"].is_null(), "{result}");
+    let detail = result["result"]["params"]["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("in-place Control repair was not ready"), "{result}");
+    assert!(!detail.contains("no PolyStrata switch"), "{result}");
+    assert!(!detail.contains("installed but not activated"), "{result}");
+    assert_eq!(plinth_engines::active::read(&rig.lib, EngineId::Polystrata).unwrap().active, rig.target_dir_name);
+    assert_old_records_and_control(&rig);
+    let ad = host.adopted_run().expect("the original workbench publication is still running");
+    assert_eq!(ad.generation, rig.old_generation);
+    let page = app.instance.lock().unwrap().clone();
+    assert_eq!(page.state, "running");
+    assert_eq!(page.pid, rig.old_pid);
+    assert_eq!(page.instance_id, rig.old_instance_id);
+    assert_eq!(desktop_turn(app, "still-old-control").await, "ok");
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_control_repair_restart_failure_restores_old_records_and_restarts_old_model() {
+    let rig = repair_rig(true).await;
+    let (app, host) = (&rig.app, &rig.host);
+    let gate = app.test_gate("engupd.stopped");
+    let task = spawn_repair_update(&rig, "poly-repair-restart-fail");
+    tokio::time::timeout(std::time::Duration::from_secs(60), gate.reached()).await.unwrap();
+    let repaired_control = plinth_engines::engine_build::installed_from(&rig.target_root)
+        .unwrap()
+        .components
+        .get("control_dir")
+        .cloned()
+        .expect("the repaired Control is committed before restart");
+    assert_ne!(repaired_control, rig.old_control);
+    fs::remove_file(repaired_control.join("serve/server.py")).unwrap();
+    gate.open();
+    let result = task.await.unwrap();
+    eprintln!("REPAIR_RESTART_FAIL {result}");
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(result["failed_step"], "restart", "{result}");
+    assert_eq!(result["in_place_repair"], true, "{result}");
+    assert_eq!(result["model"]["rolled_back"], true, "{result}");
+    assert_eq!(result["model"]["old_build_restarted"], true, "{result}");
+    assert_eq!(result["model"]["restart_error"], true, "{result}");
+    assert!(result["model"]["rollback_error"].is_null(), "{result}");
+    let detail = result["result"]["params"]["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("could not hash"), "{result}");
+    assert!(!detail.contains("no PolyStrata switch"), "{result}");
+    assert_eq!(plinth_engines::active::read(&rig.lib, EngineId::Polystrata).unwrap().active, rig.target_dir_name);
+    assert_old_records_and_control(&rig);
+    let running = host.running().expect("the old model was restarted on the restored records");
+    assert_eq!(running.build.version, "0.1.66+deadbeef");
+    assert_eq!(app.instance.lock().unwrap().state, "running");
+    assert_eq!(desktop_turn(app, "restored-old-control").await, "ok");
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_control_repair_without_running_model_repairs_and_next_update_is_already_latest() {
+    let rig = repair_rig(false).await;
+    let cancel = crate::real::engupd::begin(&rig.app).unwrap();
+    let result = crate::real::engupd::rv_accept_run_update(
+        &rig.app, &rig.handle, "poly-repair-idle", EngineId::Polystrata, cancel, false,
+        plinth_engines::host::IfRunning::Refuse, None,
+    )
+    .await
+    .unwrap();
+    {
+        let mut status = rig.app.eng_update.lock().unwrap();
+        status.busy = false;
+        status.cancel = None;
+    }
+    eprintln!("REPAIR_NON_RUNNING {result}");
+    assert_eq!(result["outcome"], "updated", "{result}");
+    assert_eq!(result["in_place_repair"], true, "{result}");
+    assert_eq!(result["from"], "0.1.66+deadbeef", "{result}");
+    assert_eq!(result["to"], "0.1.66+deadbeef", "{result}");
+    assert_eq!(plinth_engines::active::read(&rig.lib, EngineId::Polystrata).unwrap().active, rig.target_dir_name);
+    let repaired = plinth_engines::engine_build::installed_from(&rig.target_root).unwrap();
+    let new_control = repaired.components.get("control_dir").expect("the repaired Control reference");
+    assert_ne!(new_control, &rig.old_control);
+    assert!(new_control.join("serve/server.py").is_file());
+    for (path, bytes) in &rig.old_control_files {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "the old Control folder is kept");
+    }
+    assert!(rig.host.running().is_none(), "no model was started");
+    let updater = tokio::task::block_in_place(|| crate::real::engupd::make_updater(&rig.app, rig.lib.root())).unwrap();
+    let check = tokio::task::block_in_place(|| updater.check(EngineId::Polystrata, true));
+    assert!(!check.update_available && !check.control_repair, "the repaired pair is current: {check:?}");
+    let again = tokio::task::block_in_place(|| {
+        updater.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress)
+    })
+    .unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
 }

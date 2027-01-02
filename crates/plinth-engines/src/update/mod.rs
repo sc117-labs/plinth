@@ -193,6 +193,12 @@ pub enum UpdateOutcome {
 pub struct UpdateReport {
     pub engine: EngineId,
     pub outcome: UpdateOutcome,
+    /// True when an installed build's Control companion was repaired in place: the build folder, version and
+    /// active pointer stay the same, while the build records now point at the repaired Control. `to` is that
+    /// same build version (equal to `from`), not the release tag. Desktop preflight/restart treats this as a
+    /// same-build record swap (and may prepare the new tokenizer after commit), never as a new-build switch.
+    #[serde(default)]
+    pub in_place_repair: bool,
     pub from: Option<String>,
     pub to: Option<String>,
     pub backend: Option<Backend>,
