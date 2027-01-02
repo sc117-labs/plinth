@@ -69,6 +69,13 @@ function chip(kind, text) {
   return `<span class="chip sm live-chip" data-kind="${esc(kind)}">${esc(text)}</span>`;
 }
 
+/** The small framed model choice: original (default) or abliterated. Labels only, no paragraph. */
+function modelVariantHtml(status) {
+  const current = (status?.model_variant || status?.model?.variant) === 'abliterated' ? 'abliterated' : 'original';
+  const option = (id, key) => `<button type="button" class="live-model-option" data-action="live-model-variant" data-variant="${id}" aria-pressed="${current === id ? 'true' : 'false'}">${esc(t(key))}</button>`;
+  return `<div class="live-model-choice" role="group" aria-label="${ta('live.model_variant')}">${option('original', 'live.model_variant_original')}${option('abliterated', 'live.model_variant_abliterated')}</div>`;
+}
+
 /** What went wrong with a component/model download, in the user's words; the raw text stays behind the info button. */
 function failureHtml(dl, fallbackKey = 'live.model_dl_failed', rawKey = 'live.model_dl_raw') {
   const err = dl.error;
@@ -149,7 +156,7 @@ export function statusHtml(status, dl, compDl) {
   // smaller one after starting with the default) can still be fetched without removing the current file.
   const installed = model.installed && modelFile ? `<p class="live-row-line mono">${esc(modelFile)}</p>` : '';
   const other = model.installed && !running ? `<p class="live-row-line">${ico('download', true)}<span>${esc(t('live.model_other_version'))}</span></p>` : '';
-  const modelDownloads = `${modelDownloadHtml(dl)}${running ? '' : `${other}${tierPicker.picker}<div class="live-row-actions">
+  const modelDownloads = `${modelDownloadHtml(dl)}${running ? '' : `${modelVariantHtml(status)}${other}${tierPicker.picker}<div class="live-row-actions">
         <button type="button" class="btn ${model.installed ? 'btn-outline' : 'btn-primary'} sm" data-action="live-model-download">${ico('download', true)}<span>${esc(tierPicker.chosen ? t('live.model_download_size', { size: sizeLabel(tierPicker.chosen) }) : t('live.model_download'))}</span></button>
         <button type="button" class="btn btn-outline sm" data-action="live-pick-model">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
       </div>`}`;

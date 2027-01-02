@@ -164,7 +164,9 @@ fn mock_live_status() -> Value {
             "component": { "installed": false, "supported": true, "state": "not_installed", "pinned_version": "o5.5-93d02467", "version": null, "exe": null, "dir": null, "source": "none", "platform": "windows-x64", "download_bytes": 0, "asset": null },
             "running": false, "port": 0, "pid": 0, "params": null, "model": ""
         },
-        "model": { "installed": false, "source": "none", "dir": null, "missing": ["MiniCPM-o-5_5-Q4_K_M.gguf"] },
+        "model": { "installed": false, "source": "none", "dir": null, "variant": "original", "missing": ["MiniCPM-o-5_5-Q4_K_M.gguf"] },
+        "model_variant": "original",
+        "model_variants": [{ "id": "original", "repo": "SC117/MiniCPM-o-5_5-FIT-GGUF", "default_file": "MiniCPM-o-5_5-FIT-Q4_K_S.gguf" }, { "id": "abliterated", "repo": "SC117/MiniCPM-o-5_5-abliterated-FIT-GGUF", "default_file": "MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf" }],
         "voices": {
             "selected": "default", "default": "default", "repo": "SC117/Plinth-Live-Voices",
             "items": [
@@ -268,6 +270,11 @@ pub async fn live_setup_start() -> R<Value> {
 #[tauri::command]
 pub async fn live_setup_status() -> R<Value> {
     Ok(Value::Null)
+}
+
+#[tauri::command]
+pub async fn live_set_model_variant(_req: Value) -> R<Value> {
+    Ok(mock_live_status())
 }
 
 #[tauri::command]

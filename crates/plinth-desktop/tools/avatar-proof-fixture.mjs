@@ -5,12 +5,12 @@ export function avatarProofSeed(cfg) {
   const baseInvoke = window.__TAURI__.core.invoke.bind(window.__TAURI__.core);
   const listen = window.__TAURI__.event.listen.bind(window.__TAURI__.event);
   const now = Date.now();
-  const tiers = [
-    { id: 'Q4_K_S', file: 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf', bytes: 18391250208, exact: true, default: true, low_memory: false, fits: true, min_vram_gb: 8, recommended_vram_gb: 16, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
-    { id: 'Q3_K_M', file: 'MiniCPM-o-5_5-FIT-Q3_K_M.gguf', bytes: 15503491360, exact: true, default: false, low_memory: true, fits: true, min_vram_gb: 8, recommended_vram_gb: 12, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
-    { id: 'Q4_K_M', file: 'MiniCPM-o-5_5-FIT-Q4_K_M.gguf', bytes: 21134325024, exact: true, default: false, low_memory: false, fits: true, min_vram_gb: 10, recommended_vram_gb: 16, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
-    { id: 'Q5_K_M', file: 'MiniCPM-o-5_5-FIT-Q5_K_M.gguf', bytes: 24567000000, exact: false, default: false, low_memory: false, fits: true, min_vram_gb: 10, recommended_vram_gb: 24, vram_hint: 'minimum', small_card_ram_gb: null, ram_hint_ok: null },
-    { id: 'Q6_K', file: 'MiniCPM-o-5_5-FIT-Q6_K.gguf', bytes: 28355000000, exact: false, default: false, low_memory: false, fits: true, min_vram_gb: 12, recommended_vram_gb: 24, vram_hint: 'below_minimum', small_card_ram_gb: null, ram_hint_ok: null },
+  const makeTiers = (variant) => [
+    { id: 'Q4_K_S', file: `${variant === 'abliterated' ? 'MiniCPM-o-5_5-abliterated-FIT' : 'MiniCPM-o-5_5-FIT'}-Q4_K_S.gguf`, bytes: 18391250208, exact: true, default: true, low_memory: false, fits: true, min_vram_gb: 8, recommended_vram_gb: 16, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
+    { id: 'Q3_K_M', file: `${variant === 'abliterated' ? 'MiniCPM-o-5_5-abliterated-FIT' : 'MiniCPM-o-5_5-FIT'}-Q3_K_M.gguf`, bytes: 15503491360, exact: true, default: false, low_memory: true, fits: true, min_vram_gb: 8, recommended_vram_gb: 12, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
+    { id: 'Q4_K_M', file: `${variant === 'abliterated' ? 'MiniCPM-o-5_5-abliterated-FIT' : 'MiniCPM-o-5_5-FIT'}-Q4_K_M.gguf`, bytes: 21134325024, exact: true, default: false, low_memory: false, fits: true, min_vram_gb: 10, recommended_vram_gb: 16, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
+    { id: 'Q5_K_M', file: `${variant === 'abliterated' ? 'MiniCPM-o-5_5-abliterated-FIT' : 'MiniCPM-o-5_5-FIT'}-Q5_K_M.gguf`, bytes: variant === 'abliterated' ? 24563168544 : 24563168576, exact: true, default: false, low_memory: false, fits: true, min_vram_gb: 10, recommended_vram_gb: 24, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
+    { id: 'Q6_K', file: `${variant === 'abliterated' ? 'MiniCPM-o-5_5-abliterated-FIT' : 'MiniCPM-o-5_5-FIT'}-Q6_K.gguf`, bytes: variant === 'abliterated' ? 28358161056 : 28358161088, exact: true, default: false, low_memory: false, fits: true, min_vram_gb: 12, recommended_vram_gb: 24, vram_hint: 'recommended', small_card_ram_gb: null, ram_hint_ok: null },
   ];
   function makeStatus(mode) {
     const engineMissing = mode === 'no-engine' || mode.startsWith('setup-');
@@ -22,9 +22,13 @@ export function avatarProofSeed(cfg) {
     const component = installed
       ? { installed: true, supported: true, state: 'installed', kind: engineKind, hybrid, poly_exe: hybrid ? 'F:\\Plinth\\live-engine\\bin\\strata-poly.exe' : null, bin_dir: 'F:\\Plinth\\live-engine\\bin', pinned_version: 'o5.5-93d02467', version: 'o5.5-93d02467', exe: 'F:\\Plinth\\live-engine\\bin\\llama-omni-server.exe', dir: 'F:\\Plinth\\live-engine', source: 'settings', platform: 'windows-x64', license: null, download_bytes: 0, asset: null, dev_dir_env: 'PLINTH_LIVE_ENGINE_DIR' }
       : { installed: false, supported: true, state: 'not_installed', kind: 'llama_cpp', hybrid: false, poly_exe: null, bin_dir: null, pinned_version: 'o5.5-93d02467', version: null, exe: null, dir: null, source: 'none', platform: 'windows-x64', license: null, download_bytes: 0, asset: null, dev_dir_env: 'PLINTH_LIVE_ENGINE_DIR' };
+    const variant = window.__mockLive.variant === 'abliterated' ? 'abliterated' : 'original';
+    const tiers = makeTiers(variant);
+    const mainFile = variant === 'abliterated' ? 'MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf' : 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf';
+    const modelDir = variant === 'abliterated' ? 'F:\\Plinth\\models\\SC117\\MiniCPM-o-5_5-abliterated-FIT-GGUF\\main' : 'F:\\Plinth\\models\\SC117\\MiniCPM-o-5_5-FIT-GGUF\\main';
     const model = modelInstalled
-      ? { installed: true, source: 'library', dir: 'F:\\Plinth\\models\\SC117\\MiniCPM-o-5_5-FIT-GGUF\\main', file: 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf', model_file: 'F:\\Plinth\\models\\SC117\\MiniCPM-o-5_5-FIT-GGUF\\main\\MiniCPM-o-5_5-FIT-Q4_K_S.gguf', kind: 'fit', missing: [] }
-      : { installed: false, source: 'none', dir: null, file: null, model_file: null, kind: null, missing: ['MiniCPM-o-5_5-FIT-Q4_K_S.gguf', 'FIT-Q4-Min.gguf', 'MiniCPM-o-5_5-Q4_K_M.gguf'] };
+      ? { installed: true, source: 'library', dir: modelDir, file: mainFile, model_file: `${modelDir}\\${mainFile}`, kind: 'fit', variant, missing: [] }
+      : { installed: false, source: 'none', dir: null, file: null, model_file: null, kind: null, variant, missing: variant === 'abliterated' ? [mainFile] : ['MiniCPM-o-5_5-FIT-Q4_K_S.gguf', 'FIT-Q4-Min.gguf', 'MiniCPM-o-5_5-Q4_K_M.gguf'] };
     const setupTier = window.__mockLive.tier || 'Q4_K_S';
     const setupTask = mode === 'setup-running'
       ? { task_id: 'live-setup-mock', state: 'running', tier: setupTier, step: 'engine', step_index: 2, step_total: 5, steps: ['prepare', 'engine', 'model', 'pi', 'configure'], pct: 0.42, step_pct: 0.6, bytes_done: 330000000, bytes_total: 784531297, rate_bps: 48200000, error: null, pi_failed: false, pi_error: null, updated_ms: now }
@@ -45,7 +49,7 @@ export function avatarProofSeed(cfg) {
       needed: engineNeeded || modelNeeded || piNeeded,
       ready: installed && modelInstalled,
       engine: { needed: engineNeeded, installed, supported: true, reason: null, bytes: engineNeeded ? 784531297 : 0 },
-      model: { needed: modelNeeded, installed: modelInstalled, bytes: modelNeeded ? 18391250208 : 0, exact: true, approx: false, tier: 'Q4_K_S', main_present: false },
+      model: { needed: modelNeeded, installed: modelInstalled, bytes: modelNeeded ? 18391250208 : 0, exact: true, approx: false, tier: 'Q4_K_S', variant, main_present: false },
       pi: { needed: piNeeded, installed: piInstalled, supported: true, reused: piInstalled ? 'component' : null, bytes: piNeeded ? 62104500 : 0, error: piError },
       voice: { needed: false, id: 'default', bytes: 0 },
       total_bytes: (engineNeeded ? 784531297 : 0) + (modelNeeded ? 18391250208 : 0) + (piNeeded ? 62104500 : 0),
@@ -59,6 +63,8 @@ export function avatarProofSeed(cfg) {
     return {
       engine: { component, kind: installed ? engineKind : 'llama_cpp', running: !!window.__mockLive.engineRunning, port: 0, pid: 0, poly_pid: null, poly_port: null, params: null, model: '' },
       model,
+      model_variant: variant,
+      model_variants: [{ id: 'original', repo: 'SC117/MiniCPM-o-5_5-FIT-GGUF', default_file: 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf' }, { id: 'abliterated', repo: 'SC117/MiniCPM-o-5_5-abliterated-FIT-GGUF', default_file: 'MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf' }],
       model_tiers: tiers,
       voices: {
         selected: window.__mockLive.voice || 'default', default: 'default', repo: 'SC117/Plinth-Live-Voices',
@@ -126,6 +132,7 @@ export function avatarProofSeed(cfg) {
     nextFolder: 'F:\\Plinth\\hybrid-engine',
     lastStartReq: null,
     tier: '',
+    variant: 'original',
     lastSetupReq: null,
     lastCancel: null,
     folders: [],
@@ -253,6 +260,10 @@ export function avatarProofSeed(cfg) {
     live_agent_folder: (req) => ({ folder: req.path, access: 'ask', agents, pending: [] }),
     live_agent_access: (req) => ({ folder: 'F:\\Projects\\site', access: req.mode, agents, pending: [] }),
     live_agent_stop: () => ({ ok: true, stopped: true }),
+    live_set_model_variant: (req) => {
+      window.__mockLive.variant = req?.variant === 'abliterated' ? 'abliterated' : 'original';
+      return makeStatus(window.__mockLive.mode);
+    },
     live_model_download: (req) => {
       const id = 'live-model-fit';
       setTimeout(() => {

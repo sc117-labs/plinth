@@ -2168,3 +2168,143 @@ async fn real_voice_download_anonymous_from_hf_mirror_and_both_source_orders() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the real llama-omni-server and MiniCPM-o 5.5 model on this workstation"]
+async fn live_e2e_real_engine_voice_tool_and_screen_reads_selected_variant() {
+    use tauri::Listener;
+    if std::env::var_os("PLINTH_LIVE_ENGINE_DIR").is_none() || std::env::var_os("PLINTH_LIVE_MODEL_DIR").is_none() {
+        panic!("set PLINTH_LIVE_ENGINE_DIR and PLINTH_LIVE_MODEL_DIR");
+    }
+    let variant = match std::env::var("PLINTH_LIVE_E2E_VARIANT").unwrap_or_else(|_| "original".into()).as_str() {
+        "abliterated" => ModelVariant::Abliterated,
+        _ => ModelVariant::Original,
+    };
+    let tmp_base = std::path::Path::new("F:/Workspace/plinth-live/tmp");
+    let d = if tmp_base.is_dir() {
+        tempfile::Builder::new().tempdir_in(tmp_base).unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["live_model_variant"] = json!(variant.id());
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let status = super::status(&app).await;
+    eprintln!(
+        "variant e2e: variant={} model={} installed={} engine={}",
+        variant.id(), status["model"]["model_file"], status["model"]["installed"], status["engine"]["component"]["installed"]
+    );
+    assert_eq!(status["model"]["variant"], variant.id());
+    assert_eq!(status["model"]["installed"], true, "model not installed: {}", status["model"]);
+    let started = tokio::time::timeout(std::time::Duration::from_secs(600), super::start(&app, &handle, "audio", &json!({}))).await.expect("start timed out");
+    if let Err(e) = started { panic!("live start failed: {e}"); }
+    let seen = wait_events_until(&events, std::time::Duration::from_secs(30), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    assert!(seen.iter().any(|e| e["type"] == "session.created"), "no session.created: {:?}", seen.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    let asset_dir = std::path::Path::new("F:/Workspace/plinth-live/assets");
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    let spoken_text = |evs: &[Value]| -> String {
+        evs.iter().filter_map(|e| {
+            if e["type"] == "response.spoken.end" {
+                e["full_text"].as_str().map(str::to_string)
+            } else if e["type"] == "response.spoken.delta" {
+                e["steps"].as_array().and_then(|a| {
+                    let t = a.iter().filter_map(|s| s["text"].as_str()).collect::<String>();
+                    (!t.is_empty()).then_some(t)
+                })
+            } else {
+                None
+            }
+        }).collect::<Vec<_>>().join(" ")
+    };
+
+    // Turn 1: a short spoken question that makes the model call the get_hardware tool and answer.
+    let units = speech_units(&asset_dir.join("audio/p1_hardware.wav"));
+    for u in &units {
+        super::append_audio_with_options_and_video(&app, &pcm_unit(u), None, false, false, None).await.expect("append hardware speech");
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    }
+    let mut first_events = Vec::new();
+    let mut last_len = 0usize;
+    let mut quiet = 0;
+    for _ in 0..30 {
+        let _ = super::append_audio_with_options_and_video(&app, &silence, None, false, false, None).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        first_events = events.lock().unwrap().clone();
+        let tool_result = first_events.iter().position(|e| e["type"] == "live.tool.result" && e["name"] == "get_hardware" && e["ok"] == true);
+        let Some(at) = tool_result else { continue };
+        let tool_answer = spoken_text(&first_events[at + 1..]);
+        let len = tool_answer.trim().chars().count();
+        if len == 0 {
+            continue;
+        }
+        if len == last_len { quiet += 1; } else { quiet = 0; }
+        last_len = len;
+        if quiet >= 2 {
+            break;
+        }
+    }
+    let tool_call = first_events.iter().any(|e| e["type"] == "response.tool_call.done" && e["call"]["name"] == "get_hardware");
+    let tool_result = first_events.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "get_hardware" && e["ok"] == true);
+    assert!(tool_call, "model did not call get_hardware: {:?}", first_events.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    assert!(tool_result.is_some(), "get_hardware did not return a result");
+    let tool_at = first_events.iter().position(|e| e["type"] == "live.tool.result" && e["name"] == "get_hardware" && e["ok"] == true).unwrap();
+    let tool_answer = spoken_text(&first_events[tool_at + 1..]);
+    assert!(!tool_answer.trim().is_empty(), "no spoken answer after get_hardware: {:?}", first_events.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    let answer_audio = first_events.iter().skip(tool_at + 1).any(|e| e["type"] == "response.spoken.delta" && e["audio"].as_str().is_some_and(|a| !a.is_empty()));
+    assert!(answer_audio, "no spoken audio after get_hardware");
+    print_unit_metrics(&first_events, &format!("{}-hardware", variant.id()));
+    eprintln!("variant e2e {}: tool=get_hardware summary={} answer={}", variant.id(), tool_result.unwrap()["summary"], tool_answer);
+
+    // Turn 2: a spoken screen-reading question with the same error screenshot frame.
+    let before = events.lock().unwrap().len();
+    let jpeg = base64::engine::general_purpose::STANDARD.encode(std::fs::read(asset_dir.join("frames/error_screenshot.jpg")).expect("error screenshot"));
+    let screen_units = speech_units(&asset_dir.join("audio/p5_screenshot.wav"));
+    for u in &screen_units {
+        super::append_audio_with_options_and_video(&app, &pcm_unit(u), Some(&jpeg), false, false, Some("screen")).await.expect("append screen speech");
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    }
+    let mut second_events = Vec::new();
+    let mut screen_answer = String::new();
+    let mut last_len = 0usize;
+    let mut quiet = 0;
+    for _ in 0..30 {
+        let _ = super::append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        let all = events.lock().unwrap().clone();
+        second_events = all[before.min(all.len())..].to_vec();
+        screen_answer = spoken_text(&second_events);
+        let len = screen_answer.trim().chars().count();
+        if len == 0 {
+            continue;
+        }
+        if len == last_len { quiet += 1; } else { quiet = 0; }
+        last_len = len;
+        if quiet >= 2 {
+            break;
+        }
+    }
+    assert!(!screen_answer.trim().is_empty(), "no spoken answer to the screen-reading question: {:?}", second_events.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    let screen_audio = second_events.iter().any(|e| e["type"] == "response.spoken.delta" && e["audio"].as_str().is_some_and(|a| !a.is_empty()));
+    assert!(screen_audio, "no spoken audio for the screen-reading answer");
+    let low = screen_answer.to_lowercase();
+    assert!(
+        low.contains("oom") || screen_answer.contains("显存") || screen_answer.contains("内存") || low.contains("memory")
+            || screen_answer.contains("报错") || screen_answer.contains("错误") || low.contains("plinth"),
+        "screen-reading answer did not read the error screenshot: {screen_answer}"
+    );
+    print_unit_metrics(&second_events, &format!("{}-screen", variant.id()));
+    eprintln!("variant e2e {}: screen answer={}", variant.id(), screen_answer);
+    super::stop(&app, &handle).await;
+    assert!(!super::status(&app).await["engine"]["running"].as_bool().unwrap_or(true));
+}

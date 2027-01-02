@@ -2036,6 +2036,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     main_file: live_engine::MODEL_FILE.to_string(),
                     record_key: None,
                     stage_prefix: None,
+                    variant: super::engine::ModelVariant::Original,
+                    companion_source: None,
                 };
                 let (task, ctl) = app.register_task("live")?;
                 app.live.downloads.lock().unwrap().insert(

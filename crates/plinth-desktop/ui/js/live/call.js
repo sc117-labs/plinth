@@ -1122,6 +1122,14 @@ function playReply(audio) {
   }
 }
 
+/** Remembers the model choice for the next call; the current call keeps its model and downloads stay on disk. */
+export async function setModelVariant(variant) {
+  const status = await api.liveSetModelVariant(variant);
+  if (status) setStatusInfo(status);
+  else changed('model-variant');
+  return status;
+}
+
 /** The one-click model download shown in the settings; `live_status.downloads` brings it back after a reload. */
 export async function downloadModel(tier) {
   const started = await api.liveModelDownload(tier);
@@ -1214,6 +1222,7 @@ export async function cancelVoiceDownload(taskId) {
 }
 
 const FIT_REPO = 'SC117/MiniCPM-o-5_5-FIT-GGUF';
+const ABLITERATED_FIT_REPO = 'SC117/MiniCPM-o-5_5-abliterated-FIT-GGUF';
 const LIVE_ENGINE_REPO = 'sc117-labs/plinth-live-engine';
 const VOICE_REPO = 'SC117/Plinth-Live-Voices';
 
@@ -1229,7 +1238,7 @@ export function restoreFromStatus(status) {
       if (!call.componentDl || call.componentDl.task_id === d.task_id || call.componentDl.state !== 'running') {
         call.componentDl = { task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error, step: 'download' };
       }
-    } else if (d.repo === FIT_REPO) {
+    } else if (d.repo === FIT_REPO || d.repo === ABLITERATED_FIT_REPO) {
       const state = d.status === 'running' ? 'running' : d.status === 'done' ? 'done' : d.status === 'failed' ? 'error' : 'cancelled';
       if (!call.modelDl || call.modelDl.task_id === d.task_id || call.modelDl.state !== 'running') {
         call.modelDl = { task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error };

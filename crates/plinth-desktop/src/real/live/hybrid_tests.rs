@@ -1666,6 +1666,8 @@ fn model_plan_disk_check_counts_resume_bytes_and_refuses_short_space() {
         main_file: "MiniCPM-o-5_5-FIT-Q4_K_S.gguf".into(),
         record_key: None,
         stage_prefix: None,
+        variant: ModelVariant::Original,
+        companion_source: None,
     };
     let model_dir = d.path().join("models");
     assert_eq!(remaining_bytes_for_plan(&plan, &model_dir, &downloads), 1100);
@@ -1798,4 +1800,187 @@ async fn in_app_voice_switch_restarts_the_engine_with_the_new_cache_and_referenc
     assert_ne!(ws_x, ws_q, "the session reference audio follows the selected voice");
     stop(&app, &handle).await;
     assert!(!overlay_x.exists(), "xiyin overlay is removed with its engine");
+}
+
+#[test]
+fn abliterated_tiers_are_pinned_and_keep_the_same_choice_hints() {
+    assert_eq!(ABLITERATED_FIT_MODEL_REPO, "SC117/MiniCPM-o-5_5-abliterated-FIT-GGUF");
+    assert_eq!(ABLITERATED_FIT_MODEL_REVISION, "main");
+    assert_eq!(ModelVariant::Original.id(), "original");
+    assert_eq!(ModelVariant::Abliterated.id(), "abliterated");
+    assert_eq!(ModelVariant::parse("original"), Some(ModelVariant::Original));
+    assert_eq!(ModelVariant::parse("Abliterated"), Some(ModelVariant::Abliterated));
+    assert_eq!(ModelVariant::parse("other"), None);
+    assert_eq!(ModelVariant::Abliterated.repo(), ABLITERATED_FIT_MODEL_REPO);
+    let expected = [
+        ("Q4_K_S", 18_391_250_208u64, "ffcd0a800720de8f106b673e086f33c74417e793d15b7d3346a61480f18f330c"),
+        ("Q3_K_M", 15_503_491_360, "ffc1d9800f71c35b67fcc677d794763b1f788cc69ca1ae5d1c105af493af4e98"),
+        ("Q4_K_M", 21_134_325_024, "f89359af3f61a5321e1c07d7f95ad6caf0ac92e3c6aa0400db8d2e89351f2994"),
+        ("Q5_K_M", 24_563_168_544, "20947c46aa0e1e8eecfb8c54865279fb7d625efea48c7f6cdb42251ab6adc6a4"),
+        ("Q6_K", 28_358_161_056, "fe288d43fa559f06c2408fc6521cefcc99556348644b560f4f01a1071aa453d4"),
+    ];
+    assert_eq!(FIT_TIERS.len(), expected.len());
+    for (tier, (id, bytes, sha)) in FIT_TIERS.iter().zip(expected) {
+        assert_eq!(tier.id, id);
+        assert_eq!(tier.abliterated_file, format!("MiniCPM-o-5_5-abliterated-FIT-{id}.gguf"));
+        assert_eq!(tier.abliterated_bytes, bytes);
+        assert_eq!(tier.abliterated_sha256, sha);
+        assert_eq!(tier.abliterated_sha256.len(), 64);
+        assert!(tier.abliterated_sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(is_abliterated_fit_file_name(tier.abliterated_file));
+        assert!(!is_original_fit_file_name(tier.abliterated_file));
+        assert!(is_fit_file_name(tier.abliterated_file));
+        assert_eq!(ModelVariant::Abliterated.tier_file(tier), tier.abliterated_file);
+        assert_eq!(ModelVariant::Abliterated.tier_bytes(tier), bytes);
+        assert_eq!(ModelVariant::Abliterated.tier_sha256(tier), Some(sha));
+        assert_eq!(ModelVariant::Original.tier_file(tier), tier.file);
+        assert_eq!(ModelVariant::Original.tier_bytes(tier), tier.bytes);
+        assert_eq!(ModelVariant::Original.tier_sha256(tier), None);
+    }
+    assert_eq!(ABLITERATED_FIT_MODEL_FILE, "MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf");
+    let card = |total_gb: u64| {
+        let mut g = super::gpu("GPU", total_gb * 1024, "GPU-0");
+        g.vram_total_mib = Some(total_gb * 1024);
+        g
+    };
+    let profile = super::hw(vec![card(16)]);
+    let original = tiers_json_for(&profile, ModelVariant::Original);
+    let abliterated = tiers_json_for(&profile, ModelVariant::Abliterated);
+    assert_eq!(original.as_array().unwrap().len(), abliterated.as_array().unwrap().len());
+    for (o, a) in original.as_array().unwrap().iter().zip(abliterated.as_array().unwrap()) {
+        assert_eq!(o["id"], a["id"]);
+        assert_eq!(o["default"], a["default"]);
+        let tier0 = FIT_TIERS.iter().find(|t| t.id == o["id"].as_str().unwrap()).unwrap();
+        assert_eq!(o["bytes"], tier0.bytes);
+        assert_eq!(a["bytes"], tier0.abliterated_bytes);
+        assert_eq!(o["vram_hint"], a["vram_hint"]);
+        assert_eq!(o["low_memory"], a["low_memory"]);
+        assert_eq!(o["file"], FIT_TIERS.iter().find(|t| t.id == o["id"].as_str().unwrap()).unwrap().file);
+        assert_eq!(a["file"], ModelVariant::Abliterated.tier_file(FIT_TIERS.iter().find(|t| t.id == a["id"].as_str().unwrap()).unwrap()));
+    }
+    let q5 = abliterated.as_array().unwrap().iter().find(|x| x["id"] == "Q5_K_M").unwrap();
+    let q6 = abliterated.as_array().unwrap().iter().find(|x| x["id"] == "Q6_K").unwrap();
+    assert_eq!(q5["bytes"], 24_563_168_544u64);
+    assert_eq!(q6["bytes"], 28_358_161_056u64);
+}
+
+#[test]
+fn abliterated_local_copy_is_recognised_and_switching_keeps_both_models() {
+    let d = tempfile::tempdir().unwrap();
+    let folder = d.path().join("local-model");
+    std::fs::create_dir_all(&folder).unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = folder.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"companion").unwrap();
+    }
+    std::fs::write(folder.join(FIT_MODEL_FILE), b"original").unwrap();
+    std::fs::write(folder.join(ABLITERATED_FIT_MODEL_FILE), b"abliterated").unwrap();
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    app.ui.lock().unwrap()["live_model_dir"] = json!(folder.display().to_string());
+    let lib = d.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    assert_eq!(selected_model_variant(&app), ModelVariant::Original);
+    let loc = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc.file.as_deref(), Some(folder.join(FIT_MODEL_FILE).as_path()));
+    assert!(model_layout_problems_for(&loc).is_empty());
+    remember_selected_model_variant(&app, ModelVariant::Abliterated);
+    assert_eq!(selected_model_variant(&app), ModelVariant::Abliterated);
+    let loc_a = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc_a.file.as_deref(), Some(folder.join(ABLITERATED_FIT_MODEL_FILE).as_path()));
+    assert!(model_layout_problems_for(&loc_a).is_empty());
+    assert_eq!(model_kind_of(loc_a.file.as_ref().unwrap()), "fit");
+    assert_eq!(model_file_variant(loc_a.file.as_ref().unwrap()), "abliterated");
+    remember_selected_model_variant(&app, ModelVariant::Original);
+    assert!(folder.join(FIT_MODEL_FILE).is_file() && folder.join(ABLITERATED_FIT_MODEL_FILE).is_file());
+    assert_eq!(locate_model(&app, &lib, None).unwrap().file.as_deref(), Some(folder.join(FIT_MODEL_FILE).as_path()));
+    let tier = fit_tier("Q4_K_M").unwrap();
+    std::fs::write(folder.join(tier.file), b"original-q4km").unwrap();
+    std::fs::write(folder.join(tier.abliterated_file), b"abliterated-q4km").unwrap();
+    remember_selected_model(&app, tier.file);
+    remember_selected_model(&app, tier.abliterated_file);
+    // A newer original tier must not override the remembered original choice when abliterated was
+    // selected/downloaded afterwards.
+    std::fs::write(folder.join(fit_tier("Q6_K").unwrap().file), b"newer-original").unwrap();
+    std::fs::write(folder.join(fit_tier("Q6_K").unwrap().abliterated_file), b"newer-abliterated").unwrap();
+    remember_selected_model_variant(&app, ModelVariant::Original);
+    let loc_orig_tier = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc_orig_tier.file.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(tier.file));
+    remember_selected_model_variant(&app, ModelVariant::Abliterated);
+    let loc_abl_tier = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc_abl_tier.file.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(tier.abliterated_file));
+    let only_original = d.path().join("only-original");
+    std::fs::create_dir_all(&only_original).unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = only_original.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"companion").unwrap();
+    }
+    std::fs::write(only_original.join(FIT_MODEL_FILE), b"original").unwrap();
+    app.ui.lock().unwrap()["live_model_dir"] = json!(only_original.display().to_string());
+    let loc_missing = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc_missing.variant, ModelVariant::Abliterated);
+    assert!(loc_missing.file.is_none());
+    assert_eq!(model_layout_problems_for(&loc_missing), vec![ABLITERATED_FIT_MODEL_FILE.to_string()]);
+    // After downloading Abliterated to the library, an old configured folder holding only Original
+    // must not hide it: the selected variant resolves from the library.
+    let lib_abl = lib.join("models").join("SC117").join("MiniCPM-o-5_5-abliterated-FIT-GGUF").join("main");
+    std::fs::create_dir_all(&lib_abl).unwrap();
+    std::fs::write(lib_abl.join(ABLITERATED_FIT_MODEL_FILE), b"downloaded-abliterated").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = lib_abl.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"companion").unwrap();
+    }
+    let loc_library = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc_library.source, "library");
+    assert_eq!(loc_library.variant, ModelVariant::Abliterated);
+    assert_eq!(loc_library.file.as_deref(), Some(lib_abl.join(ABLITERATED_FIT_MODEL_FILE).as_path()));
+    assert!(model_layout_problems_for(&loc_library).is_empty());
+    // An explicit file path is still authoritative even though it names the other variant.
+    app.ui.lock().unwrap()["live_model_dir"] = json!(only_original.join(FIT_MODEL_FILE).display().to_string());
+    let explicit = locate_model(&app, &lib, None).unwrap();
+    assert!(explicit.explicit_file);
+    assert_eq!(explicit.file.as_deref(), Some(only_original.join(FIT_MODEL_FILE).as_path()));
+}
+
+#[tokio::test]
+async fn status_reports_the_selected_variant_tiers_and_keeps_the_other_model() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    app.settings.lock().unwrap().active_library = Some(d.path().join("library"));
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![])));
+    let st = status(&app).await;
+    assert_eq!(st["model_variant"], "original");
+    assert_eq!(st["model"]["variant"], "original");
+    assert_eq!(st["model_tiers"][0]["file"], FIT_MODEL_FILE);
+    assert_eq!(st["model_variants"].as_array().unwrap().len(), 2);
+    remember_selected_model_variant(&app, ModelVariant::Abliterated);
+    let st_a = status(&app).await;
+    assert_eq!(st_a["model_variant"], "abliterated");
+    assert_eq!(st_a["model"]["variant"], "abliterated");
+    assert_eq!(st_a["model_tiers"][0]["file"], ABLITERATED_FIT_MODEL_FILE);
+    assert_eq!(st_a["model_tiers"][0]["bytes"], 18_391_250_208u64);
+    assert_eq!(st_a["model"]["missing"], json!([ABLITERATED_FIT_MODEL_FILE]));
+    assert_eq!(st_a["setup"]["model"]["variant"], "abliterated");
+}
+
+#[tokio::test]
+#[ignore = "network: reads the live Hugging Face listing for the abliterated release"]
+async fn live_hf_abliterated_plan_pins_sha_and_shares_original_companions() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![])));
+    let tier = fit_tier("Q5_K_M").unwrap();
+    let plan = super::super::model::plan_fit_model_for_variant(&app, Some("Q5_K_M"), false, ModelVariant::Abliterated)
+        .await
+        .expect("Q5_K_M is published on Hugging Face");
+    assert_eq!(plan.variant, ModelVariant::Abliterated);
+    assert_eq!(plan.repo, ABLITERATED_FIT_MODEL_REPO);
+    assert_eq!(plan.revision, ABLITERATED_FIT_MODEL_REVISION);
+    assert_eq!(plan.main_file, tier.abliterated_file);
+    assert_eq!(plan.files[0], (tier.abliterated_file.to_string(), tier.abliterated_bytes, Some(tier.abliterated_sha256.to_string())));
+    assert_eq!(plan.companion_source.as_ref().map(|(r, v)| (r.as_str(), v.as_str())), Some((FIT_MODEL_REPO, FIT_MODEL_REVISION)));
+    assert!(plan.files.len() > 1 && plan.files.iter().skip(1).all(|(p, _, s)| s.as_deref().is_some_and(|x| x.len() == 64) && p != tier.abliterated_file));
+    assert_eq!(plan.total_bytes, plan.files.iter().map(|(_, n, _)| *n).sum::<u64>());
 }

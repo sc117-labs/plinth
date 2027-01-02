@@ -5031,6 +5031,9 @@
   "live.entry_text.agent_stopped": "{agent}'s task was stopped",
   "live.engine_in_use": "Engine in use: ",
   "live.model_file_in_use": "Model file in use: ",
+  "live.model_variant": "Model",
+  "live.model_variant_original": "Original",
+  "live.model_variant_abliterated": "Abliterated",
   "live.model_tier": "Model version",
   "live.tier_default": "default",
   "live.tier_low_memory": "low memory",
@@ -5283,5 +5286,7 @@
   "msg.live_task_line_too_many": "Too many lines are already waiting; wait for the task to process some and try again",
   "msg.live_task_line_too_long": "That line is too long; a web-search addition can be at most 300 characters",
   "msg.live_agent_stop_invalid": "That stop request is invalid; refresh the page and try again",
-  "pet.attention": "Needs attention"
+  "pet.attention": "Needs attention",
+  "msg.live_model_tier_unavailable": "This tier is not on Hugging Face yet.",
+  "msg.live_model_variant_unknown": "Unknown model choice."
 }

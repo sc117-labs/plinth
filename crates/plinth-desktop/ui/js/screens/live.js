@@ -1992,6 +1992,7 @@ const ACTIONS = {
   'live-setup-pi-retry': () => { void session.startSetup(setupTier()); },
   'live-setup-cancel': (b) => { void session.cancelSetup(b.dataset.id || ''); },
   'live-setup-choose-folder': () => { void chooseSetupFolder(); },
+  'live-model-variant': (b) => { void agentAction(() => session.setModelVariant(b?.dataset?.variant || 'original')); },
   'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
   'live-component-download': () => { void agentAction(() => session.downloadComponent()); },

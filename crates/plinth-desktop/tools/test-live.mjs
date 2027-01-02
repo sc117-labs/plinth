@@ -2007,3 +2007,51 @@ test('task deck: priority order, approval auto-show guards, shown reports and dr
   assert.match(view, /value="\$\{esc\(String\(draft\)\)\}"/);
   assert.match(screen, /syncAgentCards\(agentCardsBox, call\.agentCards, call\.agentDrafts\)/);
 });
+
+test('model choice: small framed Original/Abliterated setting in zh and en, remembered next call, short error', async () => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  globalThis.window = globalThis.window || {};
+  globalThis.document = globalThis.document || { documentElement: {}, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    const i18n = await import(pathToFileURL(path.join(ui, 'js/i18n.js')).href);
+    i18n.setCatalogs({ en, 'zh-CN': zh });
+    const { statusHtml } = await import(pathToFileURL(path.join(ui, 'js/live/settings.js')).href);
+    const { setupErrorText } = await import(pathToFileURL(path.join(ui, 'js/live/setup.js')).href);
+    const { restoreFromStatus } = await import(pathToFileURL(path.join(ui, 'js/live/call.js')).href);
+    const base = (variant) => ({
+      model_variant: variant,
+      model: { installed: true, file: variant === 'abliterated' ? 'MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf' : 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf', kind: 'fit' },
+      model_tiers: [{ id: 'Q4_K_S', file: `MiniCPM-o-5_5${variant === 'abliterated' ? '-abliterated' : ''}-FIT-Q4_K_S.gguf`, bytes: 18391250208, exact: true, default: true, low_memory: false, fits: true, min_vram_gb: 8, recommended_vram_gb: 16 }],
+      engine: { component: { installed: true, supported: true } },
+    });
+    for (const [lang, expected] of [['en', ['Original', 'Abliterated']], ['zh-CN', ['原版', 'Abliterated']]]) {
+      i18n.setLanguage(lang);
+      const originalHtml = statusHtml(base('original'), null, null);
+      const abliteratedHtml = statusHtml(base('abliterated'), null, null);
+      const options = (html) => [...html.matchAll(/<button[^>]*data-action="live-model-variant"[^>]*>([^<]*)<\/button>/g)].map((m) => ({ text: m[1], pressed: /aria-pressed="true"/.test(m[0]) }));
+      assert.deepEqual(options(originalHtml).map((o) => o.text), expected);
+      assert.deepEqual(options(originalHtml).map((o) => o.pressed), [true, false]);
+      assert.deepEqual(options(abliteratedHtml).map((o) => o.pressed), [false, true]);
+      assert.doesNotMatch(originalHtml, /data-action="live-model-variant"[^>]*>[^<]*<p/);
+      const error = setupErrorText({ code: 'live_model_tier_unavailable', params: { tier: 'Q4_K_S' } });
+      assert.equal(error, lang === 'en' ? 'This tier is not on Hugging Face yet.' : '这个档位还没有上传到 Hugging Face');
+      assert.ok(error.length < 60);
+    }
+    const apiSrc = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
+    const callSrc = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+    const settingsSrc = readFileSync(path.join(ui, 'js/live/settings.js'), 'utf8');
+    assert.match(apiSrc, /liveSetModelVariant: \(variant\) => call\('live_set_model_variant'/);
+    assert.match(callSrc, /export async function setModelVariant\(variant\)/);
+    assert.match(callSrc, /ABLITERATED_FIT_REPO/);
+    assert.match(settingsSrc, /data-action="live-model-variant"/);
+    assert.match(settingsSrc, /role="group" aria-label="\$\{ta\('live\.model_variant'\)\}"/);
+    assert.match(readFileSync(path.join(ui, 'css/live.css'), 'utf8'), /\.live-model-option\[aria-pressed="true"\]/);
+  } finally {
+    if (!hadWindow) delete globalThis.window;
+    else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document;
+    else globalThis.document = oldDocument;
+  }
+});

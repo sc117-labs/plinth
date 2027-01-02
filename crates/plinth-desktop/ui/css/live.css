@@ -499,6 +499,12 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-avatar-setting { display: block; }
 .live-pet-switch { width: fit-content; justify-content: flex-start; }
 .live-avatar-choice { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-10); }
+/* The small framed model choice (Original / Abliterated) in the model settings row. */
+.live-model-choice { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-8); margin: var(--space-8) 0; }
+.live-model-option { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: calc(var(--layout-control-h) - var(--space-8)); padding: var(--space-4) var(--space-8); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); text-align: center; white-space: nowrap; cursor: pointer; }
+.live-model-option:hover { border-color: var(--color-ink); }
+.live-model-option[aria-pressed="true"] { border-color: var(--color-ink); background: var(--color-chip); color: var(--color-ink); box-shadow: inset 0 0 0 var(--layout-hairline) var(--color-ink); }
+.live-model-option:focus-visible { outline: var(--layout-focus-w) solid var(--color-ink); outline-offset: var(--layout-focus-offset); }
 .live-avatar-option { display: grid; justify-items: center; align-content: center; gap: var(--space-8); min-width: 0; min-height: var(--layout-control-h); padding: var(--space-10); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); cursor: pointer; }
 .live-avatar-option:hover { border-color: var(--color-ink); }
 .live-avatar-option[aria-pressed="true"] { border-color: var(--color-ink); background: var(--color-chip); color: var(--color-ink); box-shadow: inset 0 0 0 var(--layout-hairline) var(--color-ink); }
