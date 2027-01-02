@@ -131,6 +131,7 @@ export const api = {
   liveAgentStop: (id = null) => call('live_agent_stop', id ? { id } : undefined),
   liveAgentAccess: (mode) => call('live_agent_access', { mode }),
   liveAgentDraft: (id, text) => call('live_agent_draft', { id, text }),
+  liveSetModelVariant: (variant) => call('live_set_model_variant', { variant }),
   liveModelDownload: (tier) => call('live_model_download', tier ? { tier } : undefined),
   liveSetVoice: (id) => call('live_set_voice', { id }),
   liveVoiceDownload: (id) => call('live_voice_download', { id }),

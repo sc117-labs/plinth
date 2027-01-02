@@ -26,9 +26,79 @@ pub const MODEL_FILE: &str = "MiniCPM-o-5_5-Q4_K_M.gguf";
 pub const FIT_MODEL_FILE: &str = "MiniCPM-o-5_5-FIT-Q4_K_S.gguf";
 pub const LEGACY_FIT_MODEL_FILE: &str = "FIT-Q4-Min.gguf";
 pub const FIT_MODEL_FILES: &[&str] = &[FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE];
+pub const ABLITERATED_FIT_MODEL_FILE: &str = "MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf";
 
-/// One published quantization of the FIT model. `bytes` is exact when `exact` is set and the published size otherwise
-/// (the tiers still uploading); the download reads the true size from the repository listing.
+/// The two Live model choices: the original FIT release (the default) and the optional abliterated FIT release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelVariant {
+    Original,
+    Abliterated,
+}
+
+impl ModelVariant {
+    pub const ALL: &'static [ModelVariant] = &[ModelVariant::Original, ModelVariant::Abliterated];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ModelVariant::Original => "original",
+            ModelVariant::Abliterated => "abliterated",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "original" | "standard" => Some(ModelVariant::Original),
+            "abliterated" => Some(ModelVariant::Abliterated),
+            _ => None,
+        }
+    }
+
+    pub fn repo(self) -> &'static str {
+        match self {
+            ModelVariant::Original => FIT_MODEL_REPO,
+            ModelVariant::Abliterated => ABLITERATED_FIT_MODEL_REPO,
+        }
+    }
+
+    pub fn revision(self) -> &'static str {
+        match self {
+            ModelVariant::Original => FIT_MODEL_REVISION,
+            ModelVariant::Abliterated => ABLITERATED_FIT_MODEL_REVISION,
+        }
+    }
+
+    pub fn default_file(self) -> &'static str {
+        match self {
+            ModelVariant::Original => FIT_MODEL_FILE,
+            ModelVariant::Abliterated => ABLITERATED_FIT_MODEL_FILE,
+        }
+    }
+
+    pub fn tier_file(self, tier: &FitTier) -> &'static str {
+        match self {
+            ModelVariant::Original => tier.file,
+            ModelVariant::Abliterated => tier.abliterated_file,
+        }
+    }
+
+    pub fn tier_bytes(self, tier: &FitTier) -> u64 {
+        match self {
+            ModelVariant::Original => tier.bytes,
+            ModelVariant::Abliterated => tier.abliterated_bytes,
+        }
+    }
+
+    pub fn tier_sha256(self, tier: &FitTier) -> Option<&'static str> {
+        match self {
+            ModelVariant::Original => None,
+            ModelVariant::Abliterated => Some(tier.abliterated_sha256),
+        }
+    }
+}
+
+/// One published quantization of the FIT models. `bytes` is exact when `exact` is set and the published size otherwise
+/// (the tiers still uploading); the download reads the true size from the repository listing. The abliterated
+/// fields pin the same tier of `SC117/MiniCPM-o-5_5-abliterated-FIT-GGUF` by exact size and SHA-256.
 pub struct FitTier {
     pub id: &'static str,
     pub file: &'static str,
@@ -43,16 +113,19 @@ pub struct FitTier {
     /// Below the recommended card size the experts spill to system RAM; these low tiers also need about this much
     /// free system RAM on a small card.
     pub small_card_ram_gb: Option<u32>,
+    pub abliterated_file: &'static str,
+    pub abliterated_bytes: u64,
+    pub abliterated_sha256: &'static str,
 }
 
 /// The tiers the one-click download offers, in the order of the picker. The default is `FIT_MODEL_FILE` (Q4_K_S). Adding a tier is
-/// one line here; the recognition below does not depend on this list.
+/// one line here; the recognition below does not depend on this list. The abliterated release publishes the same five tiers.
 pub const FIT_TIERS: &[FitTier] = &[
-    FitTier { id: "Q4_K_S", file: FIT_MODEL_FILE, bytes: 18_391_250_208, exact: true, low_memory: false, min_vram_gb: 8, recommended_vram_gb: 16, small_card_ram_gb: Some(16) },
-    FitTier { id: "Q3_K_M", file: "MiniCPM-o-5_5-FIT-Q3_K_M.gguf", bytes: 15_503_491_360, exact: true, low_memory: true, min_vram_gb: 8, recommended_vram_gb: 12, small_card_ram_gb: Some(16) },
-    FitTier { id: "Q4_K_M", file: "MiniCPM-o-5_5-FIT-Q4_K_M.gguf", bytes: 21_134_325_024, exact: true, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 16, small_card_ram_gb: Some(16) },
-    FitTier { id: "Q5_K_M", file: "MiniCPM-o-5_5-FIT-Q5_K_M.gguf", bytes: 24_563_168_576, exact: true, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 24, small_card_ram_gb: None },
-    FitTier { id: "Q6_K", file: "MiniCPM-o-5_5-FIT-Q6_K.gguf", bytes: 28_358_161_088, exact: true, low_memory: false, min_vram_gb: 12, recommended_vram_gb: 24, small_card_ram_gb: None },
+    FitTier { id: "Q4_K_S", file: FIT_MODEL_FILE, bytes: 18_391_250_208, exact: true, low_memory: false, min_vram_gb: 8, recommended_vram_gb: 16, small_card_ram_gb: Some(16), abliterated_file: "MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf", abliterated_bytes: 18_391_250_208, abliterated_sha256: "ffcd0a800720de8f106b673e086f33c74417e793d15b7d3346a61480f18f330c" },
+    FitTier { id: "Q3_K_M", file: "MiniCPM-o-5_5-FIT-Q3_K_M.gguf", bytes: 15_503_491_360, exact: true, low_memory: true, min_vram_gb: 8, recommended_vram_gb: 12, small_card_ram_gb: Some(16), abliterated_file: "MiniCPM-o-5_5-abliterated-FIT-Q3_K_M.gguf", abliterated_bytes: 15_503_491_360, abliterated_sha256: "ffc1d9800f71c35b67fcc677d794763b1f788cc69ca1ae5d1c105af493af4e98" },
+    FitTier { id: "Q4_K_M", file: "MiniCPM-o-5_5-FIT-Q4_K_M.gguf", bytes: 21_134_325_024, exact: true, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 16, small_card_ram_gb: Some(16), abliterated_file: "MiniCPM-o-5_5-abliterated-FIT-Q4_K_M.gguf", abliterated_bytes: 21_134_325_024, abliterated_sha256: "f89359af3f61a5321e1c07d7f95ad6caf0ac92e3c6aa0400db8d2e89351f2994" },
+    FitTier { id: "Q5_K_M", file: "MiniCPM-o-5_5-FIT-Q5_K_M.gguf", bytes: 24_563_168_576, exact: true, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 24, small_card_ram_gb: None, abliterated_file: "MiniCPM-o-5_5-abliterated-FIT-Q5_K_M.gguf", abliterated_bytes: 24_563_168_544, abliterated_sha256: "20947c46aa0e1e8eecfb8c54865279fb7d625efea48c7f6cdb42251ab6adc6a4" },
+    FitTier { id: "Q6_K", file: "MiniCPM-o-5_5-FIT-Q6_K.gguf", bytes: 28_358_161_088, exact: true, low_memory: false, min_vram_gb: 12, recommended_vram_gb: 24, small_card_ram_gb: None, abliterated_file: "MiniCPM-o-5_5-abliterated-FIT-Q6_K.gguf", abliterated_bytes: 28_358_161_056, abliterated_sha256: "fe288d43fa559f06c2408fc6521cefcc99556348644b560f4f01a1071aa453d4" },
 ];
 
 /// The tier chosen from the card's total VRAM: a 16 GB card gets Q4_K_S, a 12 GB (or smaller) card
@@ -71,9 +144,9 @@ pub fn recommended_tier(hw: &HardwareProfile) -> &'static FitTier {
     fit_tier(id).unwrap_or(&FIT_TIERS[0])
 }
 
-/// The picker of the one-click download: every tier with its size and, when the hardware is known, measured
-/// minimum/recommended VRAM hints plus the small-card RAM hint for low tiers. Hints only: nothing is refused.
-pub fn tiers_json(hw: &HardwareProfile) -> Value {
+/// The picker of the one-click download for one model variant: every tier with its size and, when the hardware is known,
+/// measured minimum/recommended VRAM hints plus the small-card RAM hint for low tiers. Hints only: nothing is refused.
+pub fn tiers_json_for(hw: &HardwareProfile, variant: ModelVariant) -> Value {
     let card_mib = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_total_mib);
     let ram_free = hw.memory.as_ref().map(|m| m.free_bytes);
     let recommended = recommended_tier(hw).id;
@@ -91,7 +164,7 @@ pub fn tiers_json(hw: &HardwareProfile) -> Value {
             _ => None,
         };
         json!({
-            "id": t.id, "file": t.file, "bytes": t.bytes, "exact": t.exact, "default": t.id == recommended,
+            "id": t.id, "file": variant.tier_file(t), "bytes": variant.tier_bytes(t), "exact": t.exact, "default": t.id == recommended,
             "low_memory": t.low_memory, "fits": fits,
             "min_vram_gb": t.min_vram_gb, "recommended_vram_gb": t.recommended_vram_gb, "vram_hint": vram_hint,
             "small_card_ram_gb": small_card_ram_gb, "ram_hint_ok": ram_hint_ok,
@@ -99,17 +172,63 @@ pub fn tiers_json(hw: &HardwareProfile) -> Value {
     }).collect::<Vec<_>>())
 }
 
+/// The picker for the default (original) model.
+pub fn tiers_json(hw: &HardwareProfile) -> Value {
+    tiers_json_for(hw, ModelVariant::Original)
+}
+
 pub fn fit_tier(id: &str) -> Option<&'static FitTier> {
     FIT_TIERS.iter().find(|t| t.id.eq_ignore_ascii_case(id))
 }
 
-/// Any FIT file, whatever its tier: `MiniCPM-o-5_5-FIT-<tier>.gguf`, or the legacy name.
-pub fn is_fit_file_name(name: &str) -> bool {
+/// An original FIT file, whatever its tier: `MiniCPM-o-5_5-FIT-<tier>.gguf`, or the legacy name.
+pub fn is_original_fit_file_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n == LEGACY_FIT_MODEL_FILE.to_ascii_lowercase() || (n.starts_with("minicpm-o-5_5-fit-") && n.ends_with(".gguf"))
 }
 
-/// The FIT file of a folder: the newest one (a tier just downloaded is the one meant), ties by the default tier first.
+/// An abliterated FIT file: `MiniCPM-o-5_5-abliterated-FIT-<tier>.gguf`.
+pub fn is_abliterated_fit_file_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("minicpm-o-5_5-abliterated-fit-") && n.ends_with(".gguf")
+}
+
+/// Any FIT file, whatever the variant or tier.
+pub fn is_fit_file_name(name: &str) -> bool {
+    is_original_fit_file_name(name) || is_abliterated_fit_file_name(name)
+}
+
+pub fn fit_variant_of_file_name(name: &str) -> Option<ModelVariant> {
+    if is_original_fit_file_name(name) {
+        Some(ModelVariant::Original)
+    } else if is_abliterated_fit_file_name(name) {
+        Some(ModelVariant::Abliterated)
+    } else {
+        None
+    }
+}
+
+/// The newest FIT file of one variant in a folder (a tier just downloaded is the one meant), ties by the default tier first.
+pub fn find_fit_file_for(dir: &Path, variant: ModelVariant) -> Option<PathBuf> {
+    let matches = |name: &str| match variant {
+        ModelVariant::Original => is_original_fit_file_name(name),
+        ModelVariant::Abliterated => is_abliterated_fit_file_name(name),
+    };
+    let mut found: Vec<(std::time::SystemTime, bool, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_file() && e.file_name().to_str().is_some_and(matches))
+        .map(|e| {
+            let at = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let is_default = e.file_name().to_str() == Some(variant.default_file());
+            (at, is_default, e.path())
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    found.into_iter().next().map(|f| f.2)
+}
+
+/// The FIT file of a folder of either variant: the newest one, ties by the default tiers first.
 pub fn find_fit_file(dir: &Path) -> Option<PathBuf> {
     let mut found: Vec<(std::time::SystemTime, bool, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
@@ -117,7 +236,8 @@ pub fn find_fit_file(dir: &Path) -> Option<PathBuf> {
         .filter(|e| e.path().is_file() && e.file_name().to_str().is_some_and(is_fit_file_name))
         .map(|e| {
             let at = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-            let is_default = e.file_name().to_str() == Some(FIT_MODEL_FILE);
+            let name = e.file_name();
+            let is_default = name.to_str() == Some(FIT_MODEL_FILE) || name.to_str() == Some(ABLITERATED_FIT_MODEL_FILE);
             (at, is_default, e.path())
         })
         .collect();
@@ -131,6 +251,11 @@ pub const FIT_MODEL_REPO: &str = "SC117/MiniCPM-o-5_5-FIT-GGUF";
 /// and checked against the SHA-256 the repository listing publishes for it; a moving branch can
 /// never change what a fresh profile downloads.
 pub const FIT_MODEL_REVISION: &str = "f0e75ebe7854ab8b4bb1455212127e2c04110512";
+/// The optional abliterated FIT release. It is still uploading, so the branch stays `main` while every
+/// model file is pinned by exact size and SHA-256 in `FIT_TIERS` and the byte-identical companions are
+/// shared from `FIT_MODEL_REPO` at its pinned commit.
+pub const ABLITERATED_FIT_MODEL_REPO: &str = "SC117/MiniCPM-o-5_5-abliterated-FIT-GGUF";
+pub const ABLITERATED_FIT_MODEL_REVISION: &str = "main";
 pub const PINNED_VERSION: &str = "o5.5-93d02467";
 pub const VRAM_FULL_GPU_GIB: f64 = 27.5;
 pub const CONTEXT_SIZE: u32 = 32768;
@@ -484,32 +609,60 @@ pub fn component_status(app: &App) -> Value {
     })
 }
 
-/// The model file chosen in a folder: a FIT file of any tier (or the legacy name), else the official Q4_K_M, else the one other
-/// .gguf lying there (the person put it there; it is not turned away because of its name).
-pub fn select_model_file(dir: &Path) -> Option<PathBuf> {
+/// The model file chosen in a folder for one variant: a FIT file of that variant (any tier), else the official Q4_K_M for
+/// the original choice, else the one other .gguf lying there (the person put it there; it is not turned away because of
+/// its name). A folder holding only abliterated files does not resolve for the original choice, and vice versa.
+pub fn select_model_file_for(dir: &Path, variant: ModelVariant) -> Option<PathBuf> {
     if dir.is_file() {
         return Some(dir.to_path_buf());
     }
-    if let Some(p) = find_fit_file(dir) {
+    if let Some(p) = find_fit_file_for(dir, variant) {
         return Some(p);
     }
-    let official = dir.join(MODEL_FILE);
-    if official.is_file() {
-        return Some(official);
+    if variant == ModelVariant::Original {
+        let official = dir.join(MODEL_FILE);
+        if official.is_file() {
+            return Some(official);
+        }
     }
     let mut others: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
-        .filter(|e| e.path().is_file() && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .filter(|e| {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            let is_gguf = path.is_file() && path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("gguf"));
+            is_gguf && match variant {
+                ModelVariant::Original => !is_abliterated_fit_file_name(&name),
+                ModelVariant::Abliterated => !is_original_fit_file_name(&name) && !name.eq_ignore_ascii_case(MODEL_FILE),
+            }
+        })
         .map(|e| (e.metadata().map(|m| m.len()).unwrap_or(0), e.path()))
         .collect();
     others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     others.into_iter().next().map(|f| f.1)
 }
 
+/// The model file chosen in a folder for the default (original) choice.
+pub fn select_model_file(dir: &Path) -> Option<PathBuf> {
+    select_model_file_for(dir, ModelVariant::Original)
+}
+
 /// The FIT file the user last chose in the Live settings picker; selection must survive the
 /// newest-file heuristic when several tiers are installed.
 pub const SELECTED_MODEL_KEY: &str = "live_model_selected";
+/// The abliterated choice remembers its own tier so switching back and forth keeps each model's
+/// last selected tier (the original keeps using `live_model_selected` as before).
+pub const SELECTED_MODEL_KEY_ABLITERATED: &str = "live_model_selected_abliterated";
+/// The model choice the user last made in the Live settings: absent means the original model.
+pub const SELECTED_MODEL_VARIANT_KEY: &str = "live_model_variant";
+
+fn selected_key_for(variant: ModelVariant) -> &'static str {
+    match variant {
+        ModelVariant::Original => SELECTED_MODEL_KEY,
+        ModelVariant::Abliterated => SELECTED_MODEL_KEY_ABLITERATED,
+    }
+}
 
 pub fn remember_selected_model(app: &App, file_name: &str) {
     let name = Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or("").trim();
@@ -518,23 +671,67 @@ pub fn remember_selected_model(app: &App, file_name: &str) {
     }
     if let Ok(mut ui) = app.ui.lock() {
         ui[SELECTED_MODEL_KEY] = json!(name);
+        if let Some(variant) = fit_variant_of_file_name(name) {
+            ui[selected_key_for(variant)] = json!(name);
+        }
     }
     app.save_ui();
 }
 
-fn selected_model_file(app: &App, dir: &Path) -> Option<PathBuf> {
-    let name = app.ui.lock().ok()?.get(SELECTED_MODEL_KEY)?.as_str()?.trim().to_string();
-    if name.is_empty() || name.contains(['/', '\\']) {
-        return None;
+pub fn selected_model_variant(app: &App) -> ModelVariant {
+    app.ui.lock().ok()
+        .and_then(|ui| ui.get(SELECTED_MODEL_VARIANT_KEY).and_then(Value::as_str).and_then(ModelVariant::parse))
+        .unwrap_or(ModelVariant::Original)
+}
+
+pub fn remember_selected_model_variant(app: &App, variant: ModelVariant) {
+    if let Ok(mut ui) = app.ui.lock() {
+        ui[SELECTED_MODEL_VARIANT_KEY] = json!(variant.id());
     }
-    let p = dir.join(&name);
-    (p.is_file() && is_fit_file_name(&name)).then_some(p)
+    app.save_ui();
+}
+
+fn selected_model_file_for(app: &App, dir: &Path, variant: ModelVariant) -> Option<PathBuf> {
+    let ui = app.ui.lock().ok()?;
+    let mut names: Vec<String> = Vec::new();
+    if let Some(n) = ui.get(selected_key_for(variant)).and_then(Value::as_str) {
+        names.push(n.trim().to_string());
+    }
+    if let Some(n) = ui.get(SELECTED_MODEL_KEY).and_then(Value::as_str) {
+        let n = n.trim().to_string();
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    for name in names {
+        if name.is_empty() || name.contains(['/', '\\']) {
+            continue;
+        }
+        let belongs = match variant {
+            ModelVariant::Original => is_original_fit_file_name(&name),
+            ModelVariant::Abliterated => is_abliterated_fit_file_name(&name),
+        };
+        let p = dir.join(&name);
+        if belongs && p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 pub fn model_kind_of(path: &Path) -> &'static str {
     match path.file_name().and_then(|n| n.to_str()) {
         Some(n) if is_fit_file_name(n) => "fit",
         Some(n) if n.eq_ignore_ascii_case(MODEL_FILE) => "official",
+        _ => "custom",
+    }
+}
+
+/// The variant of a model file: the fit variant for FIT names, the original choice for the official file, `custom` otherwise.
+pub fn model_file_variant(path: &Path) -> &'static str {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) if is_abliterated_fit_file_name(n) => "abliterated",
+        Some(n) if is_original_fit_file_name(n) || n.eq_ignore_ascii_case(MODEL_FILE) => "original",
         _ => "custom",
     }
 }
@@ -547,59 +744,71 @@ pub struct ModelLocation {
     /// True when the user pointed the model path directly at a .gguf file; its filename is then
     /// authoritative and is not checked against the FIT / official Q4_K_M names.
     pub explicit_file: bool,
+    /// The model choice this location was resolved for.
+    pub variant: ModelVariant,
 }
 
-fn model_location(app: &App, raw: &Path, source: &'static str) -> ModelLocation {
+fn model_location(app: &App, raw: &Path, source: &'static str, variant: ModelVariant) -> ModelLocation {
     if raw.is_file() {
-        return ModelLocation { dir: raw.parent().unwrap_or(raw).to_path_buf(), file: Some(raw.to_path_buf()), source, explicit_file: true };
+        return ModelLocation { dir: raw.parent().unwrap_or(raw).to_path_buf(), file: Some(raw.to_path_buf()), source, explicit_file: true, variant };
     }
-    let file = selected_model_file(app, raw).or_else(|| select_model_file(raw));
-    ModelLocation { dir: raw.to_path_buf(), file, source, explicit_file: false }
+    let file = selected_model_file_for(app, raw, variant).or_else(|| select_model_file_for(raw, variant));
+    ModelLocation { dir: raw.to_path_buf(), file, source, explicit_file: false, variant }
 }
 
 /// Configured local model folder/file, then engine-root FIT, then the active library, then the
 /// engine-root official fallback. An explicit settings file always wins; a library official file
 /// never overrides a FIT file found in a model folder or under the engine root.
 pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) -> Option<ModelLocation> {
+    let variant = selected_model_variant(app);
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
-        return Some(model_location(app, Path::new(&dir), "settings"));
+        return Some(model_location(app, Path::new(&dir), "settings", variant));
     }
     if let Some(dir) = std::env::var_os("PLINTH_LIVE_MODEL_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
-        return Some(model_location(app, &dir, "env"));
+        return Some(model_location(app, &dir, "env", variant));
     }
     if let Some(root) = engine_root {
         for folder in ["models", "models_fit"] {
             let dir = root.join(folder);
-            if let Some(cand) = selected_model_file(app, &dir).or_else(|| find_fit_file(&dir)) {
-                return Some(ModelLocation { dir, file: Some(cand), source: "engine", explicit_file: false });
+            if let Some(cand) = selected_model_file_for(app, &dir, variant).or_else(|| find_fit_file_for(&dir, variant)) {
+                return Some(ModelLocation { dir, file: Some(cand), source: "engine", explicit_file: false, variant });
             }
         }
     }
-    // the one-click download first (FIT), then the official repository
-    for repo_id in [FIT_MODEL_REPO, MODEL_REPO] {
+    // the one-click downloads first (original FIT, then the abliterated FIT), then the official repository
+    let repo_ids = match variant {
+        ModelVariant::Original => vec![FIT_MODEL_REPO, MODEL_REPO],
+        // A local abliterated file placed in the original FIT library folder is still recognised.
+        ModelVariant::Abliterated => vec![ABLITERATED_FIT_MODEL_REPO, FIT_MODEL_REPO],
+    };
+    for repo_id in repo_ids {
         let repo = repo_id.split('/').fold(library_root.join("models"), |p, part| p.join(part));
         if let Ok(rd) = std::fs::read_dir(&repo) {
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
             // The tier the user last downloaded/chose wins when it is complete, then a FIT file of any tier,
             // then the official file (a folder with all companions comes before a model-only sibling).
-            if let Some(d) = dirs.iter().find(|d| selected_model_file(app, d).is_some() && missing_components(d).is_empty()) {
-                return Some(ModelLocation { dir: d.clone(), file: selected_model_file(app, d), source: "library", explicit_file: false });
+            if let Some(d) = dirs.iter().find(|d| selected_model_file_for(app, d, variant).is_some() && missing_components(d).is_empty()) {
+                return Some(ModelLocation { dir: d.clone(), file: selected_model_file_for(app, d, variant), source: "library", explicit_file: false, variant });
             }
-            let fit: Vec<(&PathBuf, PathBuf)> = dirs.iter().filter_map(|d| find_fit_file(d).map(|f| (d, f))).collect();
+            let fit: Vec<(&PathBuf, PathBuf)> = dirs.iter().filter_map(|d| find_fit_file_for(d, variant).map(|f| (d, f))).collect();
             if let Some((d, f)) = fit.iter().find(|(d, _)| missing_components(d).is_empty()).or_else(|| fit.first()) {
-                return Some(ModelLocation { dir: (*d).clone(), file: Some(f.clone()), source: "library", explicit_file: false });
+                return Some(ModelLocation { dir: (*d).clone(), file: Some(f.clone()), source: "library", explicit_file: false, variant });
             }
-            if let Some(d) = dirs.iter().find(|d| d.join(MODEL_FILE).is_file()) {
-                return Some(ModelLocation { dir: d.clone(), file: Some(d.join(MODEL_FILE)), source: "library", explicit_file: false });
+            if variant == ModelVariant::Original {
+                if let Some(d) = dirs.iter().find(|d| d.join(MODEL_FILE).is_file()) {
+                    return Some(ModelLocation { dir: d.clone(), file: Some(d.join(MODEL_FILE)), source: "library", explicit_file: false, variant });
+                }
             }
         }
     }
-    if let Some(root) = engine_root {
-        let cand = root.join("models").join(MODEL_FILE);
-        if cand.is_file() {
-            return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine", explicit_file: false });
+    if variant == ModelVariant::Original {
+        if let Some(root) = engine_root {
+            let cand = root.join("models").join(MODEL_FILE);
+            if cand.is_file() {
+                return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine", explicit_file: false, variant });
+            }
         }
     }
     None
@@ -658,10 +867,15 @@ pub fn model_layout_problems_for(loc: &ModelLocation) -> Vec<String> {
         if !loc.file.as_ref().is_some_and(|p| p.is_file()) {
             missing.push(loc.file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "model file".to_string()));
         }
-    } else if select_model_file(&loc.dir).is_none() {
-        missing.push(FIT_MODEL_FILE.to_string());
-        missing.push(LEGACY_FIT_MODEL_FILE.to_string());
-        missing.push(MODEL_FILE.to_string());
+    } else if select_model_file_for(&loc.dir, loc.variant).is_none() {
+        match loc.variant {
+            ModelVariant::Original => {
+                missing.push(FIT_MODEL_FILE.to_string());
+                missing.push(LEGACY_FIT_MODEL_FILE.to_string());
+                missing.push(MODEL_FILE.to_string());
+            }
+            ModelVariant::Abliterated => missing.push(ABLITERATED_FIT_MODEL_FILE.to_string()),
+        }
     }
     missing.extend(missing_components(base));
     missing

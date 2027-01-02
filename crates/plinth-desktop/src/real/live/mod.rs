@@ -192,11 +192,18 @@ pub async fn status(app: &Arc<App>) -> Value {
     let component = engine::component_status(app);
     let root = app.library_root().await;
     let layout = engine::configured_engine_dir(app).0.as_deref().map(engine::resolve_layout).unwrap_or_default();
+    let variant = engine::selected_model_variant(app);
     let model_status = match engine::locate_model(app, &root, layout.root.as_deref()) {
-        None => json!({
-            "installed": false, "source": "none", "dir": null, "file": null, "model_file": null, "kind": null,
-            "missing": [engine::FIT_MODEL_FILE, engine::LEGACY_FIT_MODEL_FILE, engine::MODEL_FILE],
-        }),
+        None => {
+            let missing: Vec<&str> = match variant {
+                engine::ModelVariant::Original => vec![engine::FIT_MODEL_FILE, engine::LEGACY_FIT_MODEL_FILE, engine::MODEL_FILE],
+                engine::ModelVariant::Abliterated => vec![engine::ABLITERATED_FIT_MODEL_FILE],
+            };
+            json!({
+                "installed": false, "source": "none", "dir": null, "file": null, "model_file": null, "kind": null,
+                "variant": variant.id(), "missing": missing,
+            })
+        }
         Some(loc) => {
             let missing = engine::model_layout_problems_for(&loc);
             let selected = loc.file.clone().or_else(|| engine::model_path_of(&loc.dir));
@@ -208,6 +215,8 @@ pub async fn status(app: &Arc<App>) -> Value {
                 "file": selected.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
                 "model_file": selected.as_ref().map(|p| p.display().to_string()),
                 "kind": selected.as_ref().map(|p| engine::model_kind_of(p)),
+                "variant": loc.variant.id(),
+                "file_variant": selected.as_ref().map(|p| engine::model_file_variant(p)),
                 "missing": missing,
             })
         }
@@ -264,7 +273,13 @@ pub async fn status(app: &Arc<App>) -> Value {
             "model": engine_model,
         },
         "model": model_status,
-        "model_tiers": engine::tiers_json(&hw),
+        "model_variant": variant.id(),
+        "model_variants": engine::ModelVariant::ALL.iter().map(|v| json!({
+            "id": v.id(),
+            "repo": v.repo(),
+            "default_file": v.default_file(),
+        })).collect::<Vec<_>>(),
+        "model_tiers": engine::tiers_json_for(&hw, variant),
         "voices": voices_status,
         "session": session_info,
         "defaults": defaults,

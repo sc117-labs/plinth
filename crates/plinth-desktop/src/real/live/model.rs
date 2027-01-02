@@ -3,7 +3,10 @@
 //! kept as published (`audio/`, `vision/`, `tts/`, `token2wav-gguf/`).
 
 use super::super::state::{now_ms, App, TaskCtl};
-use super::engine::{FIT_MODEL_FILE, FIT_MODEL_REPO, LIVE_MODEL_FILES, MODEL_COMPONENTS, MODEL_FILE, MODEL_REPO};
+use super::engine::{
+    FitTier, ModelVariant, ABLITERATED_FIT_MODEL_REPO, ABLITERATED_FIT_MODEL_REVISION, FIT_MODEL_FILE,
+    FIT_MODEL_REPO, FIT_MODEL_REVISION, LIVE_MODEL_FILES, MODEL_COMPONENTS, MODEL_FILE, MODEL_REPO,
+};
 use plinth_runtime::progress::FnSink;
 use plinth_runtime::{
     DownloadPlacement, DownloadRequest, Downloader, DownloaderConfig, Library, TaskProgress, TaskState,
@@ -31,6 +34,11 @@ pub struct LiveModelPlan {
     /// Set when the companion files come from a sub-folder of the repository (`Q8_0/`): after the download they are put beside the model
     /// without that prefix, where the engine looks for them.
     pub stage_prefix: Option<String>,
+    /// The model choice this plan installs.
+    pub variant: ModelVariant,
+    /// When set, every file except the main model file is fetched from this other repository/revision
+    /// (the abliterated release shares the byte-identical companion set of the original FIT repository).
+    pub companion_source: Option<(String, String)>,
 }
 
 fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
@@ -55,51 +63,127 @@ pub async fn plan_live_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
 /// [`super::engine::FIT_MODEL_REVISION`]. The source (Hugging Face or its mirror / ModelScope) is chosen by the same
 /// probe as every other download, so it works where Hugging Face is not reachable; the pinned commit and every file's
 /// SHA-256 are checked on every source.
+/// The error prefix of a tier that is not published on Hugging Face yet; the commands turn it into
+/// the short `live_model_tier_unavailable` message before anything is written to disk.
+pub const TIER_UNAVAILABLE_PREFIX: &str = "live_tier_unavailable:";
+
+pub fn tier_unavailable(err: &str) -> Option<&str> {
+    err.strip_prefix(TIER_UNAVAILABLE_PREFIX)
+}
+
 pub async fn plan_fit_model(app: &Arc<App>, tier: Option<&str>) -> Result<LiveModelPlan, String> {
-    plan_fit_model_with_preference(app, tier, false).await
+    let variant = super::engine::selected_model_variant(app);
+    plan_fit_model_for_variant(app, tier, false, variant).await
 }
 
 /// The same plan, with a preference for the F16 companion set when the target folder already holds
 /// F16 companions (so only the missing ones are fetched instead of switching the whole set to Q8_0).
 pub async fn plan_fit_model_with_preference(app: &Arc<App>, tier: Option<&str>, prefer_f16: bool) -> Result<LiveModelPlan, String> {
-    // the tier chosen from the card's VRAM unless one of the published tiers is named ("auto" uses the VRAM choice)
-    let hw = app.hardware().await;
-    let file = match tier.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto")) {
-        None => super::engine::recommended_tier(&hw).file,
-        Some(id) => super::engine::fit_tier(id).map(|t| t.file).ok_or_else(|| format!("unknown model tier {id}"))?,
-    };
-    let (rep, _) = super::super::hubmap::probe_cached_source(app, FIT_MODEL_REPO, super::engine::FIT_MODEL_REVISION, None).await?;
-    let listed: Vec<String> = rep.repo_files.iter().map(|f| f.path.clone()).collect();
-    if !listed.iter().any(|p| p == file) {
-        return Err(format!("{file} is not published in {FIT_MODEL_REPO} at {} yet", super::engine::FIT_MODEL_REVISION));
-    }
-    let mut wanted: Vec<&str> = vec![file];
-    let q8_list: &[&str] = if prefer_f16 { &[] } else { super::engine::COMPANIONS_Q8 };
-    let companions = companion_set(&listed, q8_list, MODEL_COMPONENTS);
-    let q8 = companions.first().is_some_and(|f| f.starts_with(super::engine::Q8_PREFIX));
-    wanted.extend(companions);
-    let mut plan = plan_repo_at(app, FIT_MODEL_REPO, super::engine::FIT_MODEL_REVISION, &wanted, file).await?;
-    plan.record_key = Some("live-model-fit".to_string());
-    plan.stage_prefix = q8.then(|| super::engine::Q8_PREFIX.to_string());
-    Ok(plan)
+    let variant = super::engine::selected_model_variant(app);
+    plan_fit_model_for_variant(app, tier, prefer_f16, variant).await
 }
 
-/// The published FIT tier whose model file is already lying in `dir` (or `dir-q8` beside it), if any.
+fn chosen_tier(hw: &plinth_runtime::hardware::HardwareProfile, tier: Option<&str>) -> Result<&'static FitTier, String> {
+    // the tier chosen from the card's VRAM unless one of the published tiers is named ("auto" uses the VRAM choice)
+    match tier.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto")) {
+        None => Ok(super::engine::recommended_tier(hw)),
+        Some(id) => super::engine::fit_tier(id).ok_or_else(|| format!("unknown model tier {id}")),
+    }
+}
+
+/// The one-click plan for one model variant. The original uses the pinned FIT repository as before.
+/// The abliterated release lists its published tiers on `main`; its model file is pinned by exact
+/// size and SHA-256, and its companions are the byte-identical files of the original FIT repository
+/// at its pinned commit, so they are shared with (and reused from) the original download.
+pub async fn plan_fit_model_for_variant(app: &Arc<App>, tier: Option<&str>, prefer_f16: bool, variant: ModelVariant) -> Result<LiveModelPlan, String> {
+    let hw = app.hardware().await;
+    let chosen = chosen_tier(&hw, tier)?;
+    match variant {
+        ModelVariant::Original => {
+            let file = chosen.file;
+            let (rep, _) = super::super::hubmap::probe_cached_source(app, FIT_MODEL_REPO, FIT_MODEL_REVISION, None).await?;
+            let listed: Vec<String> = rep.repo_files.iter().map(|f| f.path.clone()).collect();
+            if !listed.iter().any(|p| p == file) {
+                return Err(format!("{file} is not published in {FIT_MODEL_REPO} at {FIT_MODEL_REVISION} yet"));
+            }
+            let mut wanted: Vec<&str> = vec![file];
+            let q8_list: &[&str] = if prefer_f16 { &[] } else { super::engine::COMPANIONS_Q8 };
+            let companions = companion_set(&listed, q8_list, MODEL_COMPONENTS);
+            let q8 = companions.first().is_some_and(|f| f.starts_with(super::engine::Q8_PREFIX));
+            wanted.extend(companions);
+            let mut plan = plan_repo_at(app, FIT_MODEL_REPO, FIT_MODEL_REVISION, &wanted, file).await?;
+            plan.record_key = Some("live-model-fit".to_string());
+            plan.stage_prefix = q8.then(|| super::engine::Q8_PREFIX.to_string());
+            plan.variant = variant;
+            Ok(plan)
+        }
+        ModelVariant::Abliterated => {
+            let file = chosen.abliterated_file;
+            let expected_bytes = chosen.abliterated_bytes;
+            let expected_sha = chosen.abliterated_sha256;
+            let (abl_rep, _) = super::super::hubmap::probe_cached_source(app, ABLITERATED_FIT_MODEL_REPO, ABLITERATED_FIT_MODEL_REVISION, None).await?;
+            let Some(entry) = abl_rep.repo_files.iter().find(|f| f.path == file) else {
+                return Err(format!("{TIER_UNAVAILABLE_PREFIX}{}", chosen.id));
+            };
+            if entry.size != expected_bytes {
+                return Err(format!(
+                    "{ABLITERATED_FIT_MODEL_REPO} lists {file} as {} bytes, pinned {expected_bytes}; refusing an inconsistent download",
+                    entry.size
+                ));
+            }
+            if let Some(listed_sha) = entry.sha256.as_deref() {
+                if !listed_sha.eq_ignore_ascii_case(expected_sha) {
+                    return Err(format!(
+                        "{ABLITERATED_FIT_MODEL_REPO} lists a different SHA-256 for {file} than the pinned one; refusing an inconsistent download"
+                    ));
+                }
+            }
+            let (fit_rep, _) = super::super::hubmap::probe_cached_source(app, FIT_MODEL_REPO, FIT_MODEL_REVISION, None).await?;
+            let listed: Vec<String> = fit_rep.repo_files.iter().map(|f| f.path.clone()).collect();
+            let q8_list: &[&str] = if prefer_f16 { &[] } else { super::engine::COMPANIONS_Q8 };
+            let companions = companion_set(&listed, q8_list, MODEL_COMPONENTS);
+            let q8 = companions.first().is_some_and(|f| f.starts_with(super::engine::Q8_PREFIX));
+            let companion_files = entries_from_report(FIT_MODEL_REPO, FIT_MODEL_REVISION, &companions, &fit_rep)?;
+            let mut files = vec![(file.to_string(), expected_bytes, Some(expected_sha.to_string()))];
+            files.extend(companion_files);
+            let total_bytes: u64 = files.iter().map(|f| f.1).sum();
+            Ok(LiveModelPlan {
+                repo: ABLITERATED_FIT_MODEL_REPO.to_string(),
+                revision: ABLITERATED_FIT_MODEL_REVISION.to_string(),
+                source: abl_rep.source.as_str().to_string(),
+                files,
+                total_bytes,
+                main_file: file.to_string(),
+                record_key: Some("live-model-fit".to_string()),
+                stage_prefix: q8.then(|| super::engine::Q8_PREFIX.to_string()),
+                variant,
+                companion_source: Some((FIT_MODEL_REPO.to_string(), FIT_MODEL_REVISION.to_string())),
+            })
+        }
+    }
+}
+
+/// The published FIT tier whose model file of this variant is already lying in `dir` (or `dir-q8` beside it), if any.
 /// Used to reuse a partial download of another tier instead of fetching the recommended one over it.
-pub fn existing_tier_in_dir(dir: &Path) -> Option<&'static super::engine::FitTier> {
+pub fn existing_tier_in_dir_for(dir: &Path, variant: ModelVariant) -> Option<&'static FitTier> {
     let sibling = sibling_q8_dir(dir);
     for d in [dir, sibling.as_path()] {
         for tier in super::engine::FIT_TIERS {
-            if d.join(tier.file).is_file() {
+            if d.join(variant.tier_file(tier)).is_file() {
                 return Some(tier);
             }
         }
-        // The legacy name was the Q4_K_S file under its old name.
-        if d.join(super::engine::LEGACY_FIT_MODEL_FILE).is_file() {
+        // The legacy name was the original Q4_K_S file under its old name.
+        if variant == ModelVariant::Original && d.join(super::engine::LEGACY_FIT_MODEL_FILE).is_file() {
             return super::engine::fit_tier("Q4_K_S");
         }
     }
     None
+}
+
+/// The original variant's existing tier, kept for callers/tests before the abliterated choice existed.
+pub fn existing_tier_in_dir(dir: &Path) -> Option<&'static FitTier> {
+    existing_tier_in_dir_for(dir, ModelVariant::Original)
 }
 
 fn sibling_q8_dir(dir: &Path) -> PathBuf {
@@ -257,10 +341,8 @@ pub fn companion_set<'a>(listed: &[String], q8: &'a [&'a str], f16: &'a [&'a str
     }
 }
 
-async fn plan_repo_at(app: &Arc<App>, repo: &str, revision: &str, wanted_files: &[&str], main_file: &str) -> Result<LiveModelPlan, String> {
-    let (rep, _) = super::super::hubmap::probe_cached_source(app, repo, revision, None).await?;
+fn entries_from_report(repo: &str, revision: &str, wanted_files: &[&str], rep: &plinth_hub::ProbeReport) -> Result<Vec<(String, u64, Option<String>)>, String> {
     let pinned = revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit());
-    let revision = if pinned { revision.to_string() } else if rep.revision.is_empty() { "main".to_string() } else { rep.revision.clone() };
     let mut files = Vec::new();
     for wanted in wanted_files {
         let Some(f) = rep.repo_files.iter().find(|f| f.path == *wanted) else {
@@ -272,8 +354,20 @@ async fn plan_repo_at(app: &Arc<App>, repo: &str, revision: &str, wanted_files: 
         };
         files.push((f.path.clone(), f.size, Some(sha)));
     }
+    Ok(files)
+}
+
+async fn plan_repo_at(app: &Arc<App>, repo: &str, revision: &str, wanted_files: &[&str], main_file: &str) -> Result<LiveModelPlan, String> {
+    let (rep, _) = super::super::hubmap::probe_cached_source(app, repo, revision, None).await?;
+    let pinned = revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit());
+    let revision = if pinned { revision.to_string() } else if rep.revision.is_empty() { "main".to_string() } else { rep.revision.clone() };
+    let files = entries_from_report(repo, &revision, wanted_files, &rep)?;
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
-    Ok(LiveModelPlan { repo: repo.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes, main_file: main_file.to_string(), record_key: None, stage_prefix: None })
+    Ok(LiveModelPlan {
+        repo: repo.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes,
+        main_file: main_file.to_string(), record_key: None, stage_prefix: None,
+        variant: ModelVariant::Original, companion_source: None,
+    })
 }
 
 /// The local folder the plan installs into.
@@ -335,11 +429,23 @@ pub fn remaining_bytes_for_plan_subset(
                 continue;
             }
         }
-        let (part_path, _) = plinth_runtime::download::state::part_paths(downloads_dir, &plan.repo, &plan.revision, path);
+        let (repo, revision) = plan_file_source(plan, path);
+        let (part_path, _) = plinth_runtime::download::state::part_paths(downloads_dir, repo, revision, path);
         let allocated = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0).min(*size);
         needed = needed.saturating_add(size.saturating_sub(allocated));
     }
     needed
+}
+
+/// The repository/revision a plan file comes from: the main model file from the plan's repository and
+/// every companion from the shared companion source when one is set.
+fn plan_file_source<'a>(plan: &'a LiveModelPlan, path: &str) -> (&'a str, &'a str) {
+    if path != plan.main_file {
+        if let Some((repo, revision)) = &plan.companion_source {
+            return (repo.as_str(), revision.as_str());
+        }
+    }
+    (plan.repo.as_str(), plan.revision.as_str())
 }
 
 /// Refuses a download that cannot fit on the library drive before it starts, keeping the same reserve the
@@ -521,9 +627,10 @@ pub async fn download_live_model_observed(
         if skip.contains(path) {
             continue;
         }
+        let (file_repo, file_revision) = plan_file_source(&plan, path);
         let req = DownloadRequest {
-            repo: plan.repo.clone(),
-            revision: plan.revision.clone(),
+            repo: file_repo.to_string(),
+            revision: file_revision.to_string(),
             file: path.clone(),
             expected_sha256: sha.clone(),
             expected_size: Some(*size),
@@ -592,6 +699,13 @@ pub async fn download_live_model_observed(
         observer.error(&err);
         return Err(err);
     }
+    // Shared companions downloaded through the original FIT repository are linked into this model
+    // folder (same bytes, no second download), where staging and the completeness check expect them.
+    if let Err(e) = place_shared_companions(&root, &dir, &plan) {
+        let msg = format!("could not share the companion files: {e}");
+        observer.error(&msg);
+        return Err(msg);
+    }
     // the Q8_0 companions are put beside the model under the names the engine looks for (nothing existing is overwritten or removed)
     let dir = match plan.stage_prefix.as_deref() {
         Some(prefix) => match stage_companions_impl(Some(&root), &dir, prefix, &plan.files, &plan.main_file) {
@@ -622,6 +736,39 @@ fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result
         std::fs::create_dir_all(parent)?;
     }
     std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+}
+
+/// Links the verified companion files from the shared companion repository folder into the model
+/// folder of a plan with `companion_source`. A companion already present and valid is left alone.
+fn place_shared_companions(root: &Path, dir: &Path, plan: &LiveModelPlan) -> Result<(), String> {
+    let Some((repo, revision)) = &plan.companion_source else { return Ok(()) };
+    let source_dir = model_dir_for_repo(root, repo, revision);
+    for (path, size, sha) in &plan.files {
+        if path == &plan.main_file {
+            continue;
+        }
+        let target = dir.join(path);
+        let valid = match sha.as_deref() {
+            Some(sha) => verify_existing_file(root, &target, *size, sha),
+            None => std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == *size),
+        };
+        if valid {
+            continue;
+        }
+        let from = source_dir.join(path);
+        let from_valid = match sha.as_deref() {
+            Some(sha) => verify_existing_file(root, &from, *size, sha),
+            None => std::fs::metadata(&from).is_ok_and(|m| m.is_file() && m.len() == *size),
+        };
+        if !from_valid {
+            return Err(format!("{path}: verified shared companion is missing at {}", from.display()));
+        }
+        if target.exists() {
+            std::fs::remove_file(&target).map_err(|e| format!("{path}: {e}"))?;
+        }
+        link_or_copy(&from, &target).map_err(|e| format!("{path}: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Puts the files of `<prefix>vision/...` etc. beside the model as `vision/...`, where the engine looks for them. When the model folder
@@ -738,4 +885,96 @@ pub(crate) fn staged_companions_complete(root: &Path, dir: &Path, plan: &LiveMod
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::real::live::engine::{
+        ABLITERATED_FIT_MODEL_FILE, ABLITERATED_FIT_MODEL_REPO, ABLITERATED_FIT_MODEL_REVISION, FIT_MODEL_REPO,
+        FIT_MODEL_REVISION, Q8_PREFIX,
+    };
+
+    #[test]
+    fn abliterated_plan_files_use_the_shared_companion_source() {
+        let plan = LiveModelPlan {
+            repo: ABLITERATED_FIT_MODEL_REPO.into(),
+            revision: ABLITERATED_FIT_MODEL_REVISION.into(),
+            source: "huggingface".into(),
+            files: vec![
+                (ABLITERATED_FIT_MODEL_FILE.into(), 10, Some("aa".repeat(32))),
+                ("Q8_0/audio/MiniCPM-o-5_5-audio-Q8_0.gguf".into(), 5, Some("bb".repeat(32))),
+            ],
+            total_bytes: 15,
+            main_file: ABLITERATED_FIT_MODEL_FILE.into(),
+            record_key: Some("live-model-fit".into()),
+            stage_prefix: Some(Q8_PREFIX.into()),
+            variant: ModelVariant::Abliterated,
+            companion_source: Some((FIT_MODEL_REPO.into(), FIT_MODEL_REVISION.into())),
+        };
+        assert_eq!(plan_file_source(&plan, ABLITERATED_FIT_MODEL_FILE), (ABLITERATED_FIT_MODEL_REPO, ABLITERATED_FIT_MODEL_REVISION));
+        assert_eq!(
+            plan_file_source(&plan, "Q8_0/audio/MiniCPM-o-5_5-audio-Q8_0.gguf"),
+            (FIT_MODEL_REPO, FIT_MODEL_REVISION)
+        );
+    }
+
+    #[test]
+    fn verified_local_main_and_original_companions_are_reused_and_shared_without_fetching() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let main_bytes = b"abliterated-model-bytes";
+        let comp_bytes = b"shared-audio-companion";
+        let main_sha = plinth_core::hash::sha256_bytes(main_bytes);
+        let comp_sha = plinth_core::hash::sha256_bytes(comp_bytes);
+        let main_name = "MiniCPM-o-5_5-abliterated-FIT-Q4_K_S.gguf";
+        let comp_rel = "Q8_0/audio/MiniCPM-o-5_5-audio-Q8_0.gguf";
+        assert_eq!(main_name, ABLITERATED_FIT_MODEL_FILE);
+
+        let local = d.path().join("local-model");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join(main_name), main_bytes).unwrap();
+        let fit_dir = model_dir_for_repo(root, FIT_MODEL_REPO, FIT_MODEL_REVISION);
+        let comp_path = fit_dir.join(comp_rel);
+        std::fs::create_dir_all(comp_path.parent().unwrap()).unwrap();
+        std::fs::write(&comp_path, comp_bytes).unwrap();
+
+        let plan = LiveModelPlan {
+            repo: ABLITERATED_FIT_MODEL_REPO.into(),
+            revision: ABLITERATED_FIT_MODEL_REVISION.into(),
+            source: "huggingface".into(),
+            files: vec![
+                (main_name.into(), main_bytes.len() as u64, Some(main_sha)),
+                (comp_rel.into(), comp_bytes.len() as u64, Some(comp_sha)),
+            ],
+            total_bytes: (main_bytes.len() + comp_bytes.len()) as u64,
+            main_file: main_name.into(),
+            record_key: Some("live-model-fit".into()),
+            stage_prefix: Some(Q8_PREFIX.into()),
+            variant: ModelVariant::Abliterated,
+            companion_source: Some((FIT_MODEL_REPO.into(), FIT_MODEL_REVISION.into())),
+        };
+        let target = model_dir_for_repo(root, ABLITERATED_FIT_MODEL_REPO, ABLITERATED_FIT_MODEL_REVISION);
+        let reuse = reuse_existing_with_dirs(root, &target, &[local.clone(), fit_dir.clone()], &plan);
+        assert_eq!(reuse.missing_files, 0, "local main + original companion need no download: {reuse:?}");
+        assert_eq!(reuse.reused_files, 2);
+        assert!(reuse.skip.contains(main_name));
+        assert!(reuse.skip.contains(comp_rel));
+        assert_eq!(std::fs::read(target.join(main_name)).unwrap(), main_bytes);
+        assert_eq!(std::fs::read(target.join(comp_rel)).unwrap(), comp_bytes);
+        assert!(local.join(main_name).is_file(), "reuse links, never moves, the local model");
+
+        std::fs::remove_file(target.join(comp_rel)).unwrap();
+        place_shared_companions(root, &target, &plan).unwrap();
+        assert_eq!(std::fs::read(target.join(comp_rel)).unwrap(), comp_bytes);
+        assert_eq!(std::fs::read(&comp_path).unwrap(), comp_bytes, "the shared source stays untouched");
+        assert!(fit_dir.join(comp_rel).is_file());
+    }
+
+    #[test]
+    fn tier_unavailable_code_is_recognized() {
+        let err = format!("{TIER_UNAVAILABLE_PREFIX}Q4_K_S");
+        assert_eq!(tier_unavailable(&err), Some("Q4_K_S"));
+        assert_eq!(tier_unavailable("some other error"), None);
+    }
 }

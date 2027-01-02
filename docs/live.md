@@ -95,6 +95,25 @@ ModelScope downloader from Plinth's settings and writes
 `<library>/models/openbmb/MiniCPM-o-5_5-gguf/<revision>/` unchanged, including the fixed
 `token2wav-gguf/` folder name.
 
+### Optional abliterated model
+
+The Live settings model section shows a small framed choice between the original model (the
+default; `live_model_variant` absent or `original`) and the optional abliterated release
+`SC117/MiniCPM-o-5_5-abliterated-FIT-GGUF` (preference value `abliterated`). The choice is
+remembered in the desktop preferences, applies from the next call, and switching never deletes a
+downloaded model. It uses the same five tiers (`Q4_K_S` default, `Q3_K_M`, `Q4_K_M`, `Q5_K_M`,
+`Q6_K`), the same VRAM-based default tier and the same memory hints. Each abliterated model file is
+pinned by exact size and SHA-256 (from the release `SHA256SUMS.txt`); the repository listing is
+checked for the same size and, when it publishes one, the same SHA-256, and the shared downloader
+still verifies every byte against that pin. The companions (audio, vision, TTS, token2wav and the
+`Q8_0` set) are byte-identical to the original FIT release: they come from
+`SC117/MiniCPM-o-5_5-FIT-GGUF` at its pinned commit, are reused when already present (including
+from the original model folder), and are linked into the abliterated model folder instead of being
+fetched twice. A complete local copy of the selected variant in the model folder is recognised
+without downloading, and a folder holding only the other variant does not satisfy it. A tier that
+is not on Hugging Face yet fails before anything is written with the short
+`live_model_tier_unavailable` message.
+
 ### One-click setup on the Live page
 
 When anything Live needs is missing (engine, model, the selected preset voice or the Pi component
@@ -147,10 +166,13 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   `FIT-Q4-Min.gguf` in the configured model folder (settings or `PLINTH_LIVE_MODEL_DIR`), then
   `<root>/models/` and `<root>/models_fit/` (either FIT name) before the active library, and only
   then library/engine official `MiniCPM-o-5_5-Q4_K_M.gguf`; a library official file never
-  overrides FIT. Both FIT names are accepted anywhere a FIT file is probed or selected. A model
-  path that points directly at a specific `.gguf` file is authoritative (custom filenames are
-  accepted without the FIT/official main-name check), while sibling tower folders still must
-  include `token2wav-gguf/`. The Live settings page offers the pinned FIT model download.
+  overrides FIT. When the abliterated choice is selected, the same places are probed for
+  `MiniCPM-o-5_5-abliterated-FIT-<tier>.gguf` instead (and only the abliterated library folder or a
+  local folder holding that file satisfies it). Both original FIT names and the abliterated FIT
+  names are accepted in the right choice. A model path that points directly at a specific `.gguf`
+  file is authoritative (custom filenames are accepted without the FIT/official main-name check),
+  while sibling tower folders still must include `token2wav-gguf/`. The Live settings page offers
+  the pinned FIT model download for the selected choice.
 - Each child gets its own Job Object / process group (Windows kill-on-close Job Objects; Unix process
   groups explicitly terminated with `terminate()` on stop and Drop, including descendants), and
   both always bind `127.0.0.1` only. A start reserves its generation before stopping the old engine

@@ -234,10 +234,11 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
     // companion files are verified (size + SHA-256) and skipped, and an existing F16 companion set
     // stays F16 instead of being replaced by Q8_0.
     let layout = engine::configured_engine_dir(app).0.as_deref().map(engine::resolve_layout).unwrap_or_default();
+    let variant = engine::selected_model_variant(app);
     let model_location = engine::locate_model(app, &root, layout.root.as_deref());
     let model_installed = model_location.as_ref().is_some_and(location_ready);
     let recommended = engine::recommended_tier(&hw);
-    let dir = model::model_dir_for_repo(&root, engine::FIT_MODEL_REPO, engine::FIT_MODEL_REVISION);
+    let dir = model::model_dir_for_repo(&root, variant.repo(), variant.revision());
     let mut model = ModelSetup {
         needed: false,
         plan: None,
@@ -252,26 +253,44 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
     if !model_installed {
         // An incomplete folder already chosen on this PC (settings, env or engine root) is a reuse
         // source too: its valid main/companion files are verified and linked into the library layout.
-        let extra_dirs: Vec<PathBuf> = model_location
+        let mut extra_dirs: Vec<PathBuf> = model_location
             .as_ref()
             .filter(|loc| !location_ready(loc))
             .map(|loc| loc.dir.clone())
             .filter(|d| *d != dir)
             .into_iter()
             .collect();
+        // The abliterated release shares the companion files of the original FIT repository, so its
+        // library folders are reuse sources too (verified files are linked, never fetched twice).
+        if variant == engine::ModelVariant::Abliterated {
+            extra_dirs.extend(shared_companion_dirs(&root));
+            extra_dirs.retain(|d| *d != dir);
+            extra_dirs.sort();
+            extra_dirs.dedup();
+        }
         let requested = tier.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto"));
         let chosen = if let Some(id) = requested {
             engine::fit_tier(id).ok_or_else(|| SetupError::bounded("live_setup_model_failed", format!("unknown model tier {id}")))?
         } else {
-            model::existing_tier_in_dir(&dir)
-                .or_else(|| extra_dirs.iter().find_map(|d| model::existing_tier_in_dir(d)))
+            model::existing_tier_in_dir_for(&dir, variant)
+                .or_else(|| extra_dirs.iter().find_map(|d| model::existing_tier_in_dir_for(d, variant)))
                 .unwrap_or(recommended)
         };
         let prefer_f16 = model::prefer_f16_companions(&dir)
             || extra_dirs.iter().any(|d| model::prefer_f16_companions(d));
-        let plan = model::plan_fit_model_with_preference(app, Some(chosen.id), prefer_f16)
+        let plan = model::plan_fit_model_for_variant(app, Some(chosen.id), prefer_f16, variant)
             .await
-            .map_err(|e| SetupError::bounded("live_setup_model_failed", e))?;
+            .map_err(|e| {
+                if let Some(tier_id) = model::tier_unavailable(&e) {
+                    SetupError::new(
+                        "live_model_tier_unavailable",
+                        json!({ "tier": tier_id }),
+                        format!("{tier_id} is not on Hugging Face yet"),
+                    )
+                } else {
+                    SetupError::bounded("live_setup_model_failed", e)
+                }
+            })?;
         let plan_for_reuse = plan.clone();
         let root_for_reuse = root.clone();
         let dir_for_reuse = dir.clone();
@@ -289,7 +308,7 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
             plan: Some(plan),
             dir,
             skip: reuse.skip,
-            bytes: if complete { 0 } else { chosen.bytes },
+            bytes: if complete { 0 } else { variant.tier_bytes(chosen) },
             fetch_bytes: if complete { 0 } else { reuse.missing_bytes },
             disk_bytes: if complete { 0 } else { disk_bytes },
             reused_files: reuse.reused_files,
@@ -401,6 +420,27 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
 /// A planned model is complete only when reuse verified every planned file (nothing was counted
 /// as missing/corrupt), the finished folder is present, and the engine-facing staged companions
 /// verify; presence alone must not skip a repair.
+/// Library folders of the original FIT repository (its pinned revision and any sibling revision
+/// folders) that hold the shared companion set the abliterated download reuses.
+fn shared_companion_dirs(root: &Path) -> Vec<PathBuf> {
+    let repo = engine::FIT_MODEL_REPO.split('/').fold(root.join("models"), |p, part| p.join(part));
+    let mut dirs = Vec::new();
+    if let Ok(rd) = fs::read_dir(&repo) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            }
+        }
+    }
+    let pinned = repo.join(engine::FIT_MODEL_REVISION);
+    if pinned.is_dir() {
+        dirs.push(pinned);
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 fn model_complete(root: &Path, reuse: &model::ModelReuse, dir: &Path, plan: &model::LiveModelPlan) -> bool {
     reuse.missing_files == 0
         && model::finished_dir(dir, &plan.main_file).is_some()
@@ -456,6 +496,7 @@ pub fn summary(
     let model_installed = model_status["installed"].as_bool().unwrap_or(false);
     let model_needed = !model_installed;
     let tier = engine::recommended_tier(hw);
+    let variant = engine::selected_model_variant(app);
     let main_present = model_status["file"].as_str().is_some_and(|s| !s.is_empty());
     let (model_bytes, model_approx) = if !model_needed {
         (0, false)
@@ -463,7 +504,7 @@ pub fn summary(
         let prefer_f16 = model_status["dir"].as_str().map(Path::new).is_some_and(model::prefer_f16_companions);
         (if prefer_f16 { F16_COMPANION_BYTES } else { Q8_COMPANION_BYTES }, true)
     } else {
-        (tier.bytes, !tier.exact)
+        (variant.tier_bytes(tier), !tier.exact)
     };
 
     let pi_status = pi_component::status(&EngLibrary::new(root.to_path_buf()));
@@ -509,6 +550,7 @@ pub fn summary(
             "exact": !model_approx,
             "approx": model_approx,
             "tier": tier.id,
+            "variant": variant.id(),
             "main_present": main_present,
         },
         "pi": {
@@ -934,8 +976,9 @@ async fn configure_live(app: &Arc<App>, handle: &AppHandle, plan: &SetupPlan) ->
     let planned_model = plan.model.plan.as_ref();
     let verified_library_dir = planned_model.and_then(|p| model::finished_dir(&plan.model.dir, &p.main_file));
     if let (Some(planned), Some(_)) = (planned_model, &verified_library_dir) {
-        // The tier the setup prepared wins over an older remembered selection before locate_model
-        // walks the folders (a previously selected tier may still be on disk beside it).
+        // The model choice and tier the setup prepared win over older remembered selections before
+        // locate_model walks the folders (a previously selected tier may still be on disk beside it).
+        engine::remember_selected_model_variant(app, planned.variant);
         engine::remember_selected_model(app, &planned.main_file);
     }
     let locate = |app: &Arc<App>, root: &Path| {
@@ -1368,6 +1411,8 @@ mod tests {
             main_file: "MiniCPM-o-5_5-FIT-Q4_K_S.gguf".into(),
             record_key: None,
             stage_prefix: Some("Q8_0/".into()),
+            variant: engine::ModelVariant::Original,
+            companion_source: None,
         };
         let reuse = model::reuse_existing(&root, &dir, &plan);
         assert!(reuse.skip.contains("MiniCPM-o-5_5-FIT-Q4_K_S.gguf"), "matching main file is reused");
@@ -1522,6 +1567,8 @@ mod tests {
             main_file: "MiniCPM-o-5_5-FIT-Q4_K_S.gguf".into(),
             record_key: None,
             stage_prefix: None,
+            variant: engine::ModelVariant::Original,
+            companion_source: None,
         };
         let reuse = model::reuse_existing_with_dirs(&root, &dir, std::slice::from_ref(&extra), &plan);
         assert!(reuse.skip.contains("MiniCPM-o-5_5-FIT-Q4_K_S.gguf"));
@@ -1597,6 +1644,8 @@ mod tests {
                 main_file: main_file.into(),
                 record_key: None,
                 stage_prefix: None,
+                variant: engine::ModelVariant::Original,
+                companion_source: None,
             }),
             dir: target.clone(),
             skip: HashSet::new(),
@@ -1662,6 +1711,8 @@ mod tests {
             main_file: engine::FIT_MODEL_FILE.into(),
             record_key: None,
             stage_prefix: None,
+            variant: engine::ModelVariant::Original,
+            companion_source: None,
         };
         let reuse = model::reuse_existing_with_dirs(&root, &dir, std::slice::from_ref(&extra), &plan);
         assert!(reuse.skip.contains(engine::FIT_MODEL_FILE), "the verified main file is reused");
@@ -1703,6 +1754,8 @@ mod tests {
             main_file: engine::FIT_MODEL_FILE.into(),
             record_key: None,
             stage_prefix: Some(engine::Q8_PREFIX.into()),
+            variant: engine::ModelVariant::Original,
+            companion_source: None,
         };
         let reuse = model::reuse_existing_with_dirs(&root, &dir, std::slice::from_ref(&extra), &plan);
         assert_eq!(reuse.missing_files, 0, "every repository-layout file is reused or linked from the configured folder");

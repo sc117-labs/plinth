@@ -93,6 +93,10 @@ fn err(code: &str, detail: &str) -> String {
     json!({ "code": code, "params": { "detail": detail } }).to_string()
 }
 
+fn err_params(code: &str, params: Value) -> String {
+    json!({ "code": code, "params": params }).to_string()
+}
+
 #[tauri::command]
 pub async fn live_status(app: A<'_>) -> R<Value> {
     Ok(super::status(app.inner()).await)
@@ -531,6 +535,24 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ModelVariantReq {
+    /// `original` (the default) or `abliterated`.
+    variant: String,
+}
+
+/// Remembers the Live model choice for the next call; the running call keeps the model it started with
+/// and no downloaded model is removed when switching. Returns the fresh status.
+#[tauri::command]
+pub async fn live_set_model_variant(app: A<'_>, req: ModelVariantReq) -> R<Value> {
+    let Some(variant) = super::engine::ModelVariant::parse(&req.variant) else {
+        return Err(err_params("live_model_variant_unknown", json!({ "variant": req.variant })));
+    };
+    super::engine::remember_selected_model_variant(app.inner(), variant);
+    Ok(super::status(app.inner()).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelDownloadReq {
     /// A tier id of `engine::FIT_TIERS` (`Q4_K_S` by default).
     #[serde(default)]
@@ -544,15 +566,21 @@ pub struct ModelDownloadReq {
 #[tauri::command]
 pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<ModelDownloadReq>) -> R<Value> {
     let app = app.inner().clone();
-    let guard = match reserve_download_slot(&app, "live-model-fit", super::engine::FIT_MODEL_REPO, "", 0).await? {
+    let variant = super::engine::selected_model_variant(&app);
+    let guard = match reserve_download_slot(&app, "live-model-fit", variant.repo(), "", 0).await? {
         Ok(guard) => guard,
         Err(running) => return Ok(running),
     };
     let tier = req.and_then(|r| r.tier);
-    let plan = super::model::plan_fit_model(&app, tier.as_deref()).await.map_err(|e| err("live_model_plan_failed", &e))?;
+    let plan = super::model::plan_fit_model_for_variant(&app, tier.as_deref(), false, variant).await
+        .map_err(|e| match super::model::tier_unavailable(&e) {
+            Some(tier_id) => err_params("live_model_tier_unavailable", json!({ "tier": tier_id })),
+            None => err("live_model_plan_failed", &e),
+        })?;
     let root = app.library_root().await;
     let dir = super::model::model_dir_for_repo(&root, &plan.repo, &plan.revision);
     if let Some(done) = super::model::finished_dir(&dir, &plan.main_file) {
+        super::engine::remember_selected_model_variant(&app, plan.variant);
         super::engine::remember_selected_model(&app, &plan.main_file);
         return Ok(json!({ "status": "present", "model_dir": done.display().to_string() }));
     }
@@ -573,7 +601,7 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
         updated_ms: started,
     });
     let out = json!({ "status": "started", "task_id": task, "repo": plan.repo, "source": plan.source, "bytes_total": plan.total_bytes, "files": plan.files.len() });
-    let (t2, ctl2, dir2, main_file) = (task.clone(), ctl.clone(), dir.clone(), plan.main_file.clone());
+    let (t2, ctl2, dir2, main_file, plan_variant) = (task.clone(), ctl.clone(), dir.clone(), plan.main_file.clone(), plan.variant);
     tauri::async_runtime::spawn(async move {
         let result = super::model::download_live_model(app.clone(), handle.clone(), t2.clone(), ctl2.clone(), plan).await;
         let done = result.as_ref().ok().cloned().or_else(|| super::model::finished_dir(&dir2, &main_file));
@@ -591,6 +619,7 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
             }
         }
         if ok {
+            super::engine::remember_selected_model_variant(&app, plan_variant);
             super::engine::remember_selected_model(&app, &main_file);
         }
         ctl2.done.store(true, std::sync::atomic::Ordering::SeqCst);
