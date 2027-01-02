@@ -1212,6 +1212,7 @@
   "instances.copy_cli": "复制命令",
   "instances.empty_note": "只用一个模型时用工作台；多开点“新建模型设置”",
   "instances.empty_title": "还没有实例",
+  "instances.engine_follows_active": "跟随活动构建",
   "instances.err_no_build": "还没有选引擎版本，暂时不能启动",
   "instances.eyebrow": "同时运行多个模型",
   "instances.go_engines": "去引擎页",

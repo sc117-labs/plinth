@@ -129,6 +129,37 @@ const DRAFT = {
   note: 'no build is installed for this instance yet',
   definition: definition('draft', 'llama_cpp', '', 'Qwen3-0.6B-Q8_0.gguf', false),
 };
+/** A follow-active record: the all-null build triple plus `follow_active: true` and no note (§1.2, `EngineRef::follow_active`). */
+const followActiveDefinition = (alias, engine, model) => ({
+  ...definition(alias, engine, '', model, false),
+  engine: { id: engine, version: null, backend: null, commit: null, build_dir: null, follow_active: true },
+});
+const FOLLOWER = {
+  ...WRITER,
+  alias: 'follower',
+  engine: 'llama_cpp',
+  model: 'Qwen3-0.6B-Q8_0.gguf',
+  last_exit: null,
+  note: null,
+  definition: followActiveDefinition('follower', 'llama_cpp', 'Qwen3-0.6B-Q8_0.gguf'),
+};
+const FOLLOWER_FAILED = {
+  ...FOLLOWER,
+  alias: 'follower-failed',
+  engine: 'basalt',
+  state: 'failed',
+  last_exit: { line: 'engine exited with code 1', code: 1 },
+  definition: followActiveDefinition('follower-failed', 'basalt', 'Qwen3-0.6B-Q8_0.gguf'),
+};
+const FOLLOWER_RUNNING = {
+  ...FOLLOWER,
+  alias: 'follower-live',
+  state: 'running',
+  published: true,
+  port: 17882,
+  pid: 4322,
+  definition: followActiveDefinition('follower-live', 'llama_cpp', 'Qwen3-0.6B-Q8_0.gguf'),
+};
 /** A `<alias>.json` the store cannot use: listed in place, with the parse's own sentence (§1.5). */
 const BROKEN = { alias: 'broken', state: 'unknown', published: false, port: null, run_dir: null, last_exit: null, note: null, error: 'unknown field `launch_profile`, expected one of `preset`, `devices`', definition: null };
 
@@ -322,6 +353,49 @@ test('a record with no build selected says so, and offers the engine page instea
   assert.ok(out.includes(t('instances.next_no_build')), 'and the next step');
   assert.match(out, /data-action="choose-engine"/, 'the button reaches the engines page');
   assert.ok(disabled(out, 'ins-start', 'draft'), 'there is nothing to start');
+});
+
+test('a follow_active instance follows the active build, with Start/Restart offered and no no-build block', () => {
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [FOLLOWER, FOLLOWER_FAILED, FOLLOWER_RUNNING, DRAFT, WRITER] });
+      const out = html();
+      const rows = out.split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, 5, `${lang}: one row per definition`);
+      const followText = esc(t('instances.engine_follows_active'));
+      // Stopped follow-active: Start and Restart are offered; nothing is drawn as a missing build.
+      assert.ok(rows[0].includes(`<span class="t-meta ins-what">${esc(`llama.cpp · ${t('instances.engine_follows_active')} · ${FOLLOWER.definition.model.name}`)}</span>`), `${lang}: the engine line names the engine and its follow-active intent without a version`);
+      assert.ok(!rows[0].includes(esc(t('instances.err_no_build'))), `${lang}: no no-build sentence`);
+      assert.ok(!rows[0].includes(esc(t('instances.next_no_build'))), `${lang}: no no-build next step`);
+      assert.ok(!rows[0].includes('ins-nobuild'), `${lang}: no no-build block`);
+      assert.ok(!disabled(out, 'ins-start', 'follower'), `${lang}: Start is offered for a stopped follow-active instance`);
+      assert.ok(disabled(out, 'ins-stop', 'follower'), `${lang}: Stop stays disabled while stopped`);
+      assert.ok(!disabled(out, 'ins-restart', 'follower'), `${lang}: Restart is offered too`);
+      // Failed follow-active: same start/restart offer, its own failure line kept.
+      assert.ok(rows[1].includes(followText), `${lang}: the failed row says it follows the active build`);
+      assert.ok(rows[1].includes(esc(t('instances.last_exit', { line: FOLLOWER_FAILED.last_exit.line }))), `${lang}: the failure reason is kept`);
+      assert.ok(!rows[1].includes('ins-nobuild'), `${lang}: no no-build block on a failed follow-active row`);
+      assert.ok(!disabled(out, 'ins-start', 'follower-failed'), `${lang}: Start stays offered after a failure`);
+      assert.ok(!disabled(out, 'ins-restart', 'follower-failed'), `${lang}: Restart stays offered after a failure`);
+      assert.ok(disabled(out, 'ins-stop', 'follower-failed'), `${lang}: Stop is disabled while failed`);
+      // Running follow-active: Stop/Start/Restart logic is unchanged by the follow-active flag.
+      assert.ok(rows[2].includes(followText), `${lang}: a running row says it follows the active build`);
+      assert.ok(!rows[2].includes('ins-nobuild'), `${lang}: no no-build block while running`);
+      assert.ok(!disabled(out, 'ins-stop', 'follower-live'), `${lang}: Stop is offered while running`);
+      assert.ok(disabled(out, 'ins-start', 'follower-live'), `${lang}: Start stays disabled while running`);
+      assert.ok(!disabled(out, 'ins-restart', 'follower-live'), `${lang}: Restart is offered while running`);
+      // DRAFT (no build, no follow_active) is still the missing-build case.
+      assert.ok(rows[3].includes('ins-nobuild') && rows[3].includes(esc(t('instances.err_no_build'))), `${lang}: DRAFT still shows the no-build block`);
+      assert.ok(disabled(out, 'ins-start', 'draft') && disabled(out, 'ins-restart', 'draft'), `${lang}: DRAFT still cannot start or restart`);
+      assert.ok(!rows[3].includes(followText), `${lang}: DRAFT is not marked as following anything`);
+      // A pinned build is unchanged: version and backend show, and no follow-active wording is added.
+      assert.ok(rows[4].includes(`<span class="t-meta ins-what">${esc('llama.cpp b12971 · cuda13 · Qwen3-0.6B-Q8_0.gguf')}</span>`), `${lang}: a pinned build keeps its version and backend`);
+      assert.ok(!rows[4].includes(followText), `${lang}: a pinned build is not marked as follow-active`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
 });
 
 test('a file that cannot be used is listed in place, with its own sentence', () => {

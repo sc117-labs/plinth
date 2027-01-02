@@ -1212,6 +1212,7 @@
   "instances.copy_cli": "Copy the command",
   "instances.empty_note": "For one model use Studio; for more press New model setup",
   "instances.empty_title": "No instances yet",
+  "instances.engine_follows_active": "Follows the active build",
   "instances.err_no_build": "No engine version is chosen yet, so this cannot start.",
   "instances.eyebrow": "Run models side by side",
   "instances.go_engines": "Open Engines",
