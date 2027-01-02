@@ -670,9 +670,11 @@ pub fn remember_selected_model(app: &App, file_name: &str) {
         return;
     }
     if let Ok(mut ui) = app.ui.lock() {
-        ui[SELECTED_MODEL_KEY] = json!(name);
-        if let Some(variant) = fit_variant_of_file_name(name) {
-            ui[selected_key_for(variant)] = json!(name);
+        // Keep one remembered tier per variant: an abliterated choice/download must not overwrite
+        // the original variant's saved tier (and vice versa).
+        match fit_variant_of_file_name(name) {
+            Some(variant) => ui[selected_key_for(variant)] = json!(name),
+            None => ui[SELECTED_MODEL_KEY] = json!(name),
         }
     }
     app.save_ui();
@@ -693,25 +695,23 @@ pub fn remember_selected_model_variant(app: &App, variant: ModelVariant) {
 
 fn selected_model_file_for(app: &App, dir: &Path, variant: ModelVariant) -> Option<PathBuf> {
     let ui = app.ui.lock().ok()?;
-    let mut names: Vec<String> = Vec::new();
-    if let Some(n) = ui.get(selected_key_for(variant)).and_then(Value::as_str) {
-        names.push(n.trim().to_string());
-    }
-    if let Some(n) = ui.get(SELECTED_MODEL_KEY).and_then(Value::as_str) {
-        let n = n.trim().to_string();
-        if !names.contains(&n) {
-            names.push(n);
-        }
-    }
-    for name in names {
+    let keys: &[&str] = match variant {
+        ModelVariant::Original => &[SELECTED_MODEL_KEY],
+        // The abliterated key is its own; the legacy global key is only read when it names an
+        // abliterated file (older profiles), so the original's filename can never match here.
+        ModelVariant::Abliterated => &[SELECTED_MODEL_KEY_ABLITERATED, SELECTED_MODEL_KEY],
+    };
+    for key in keys {
+        let Some(raw) = ui.get(*key).and_then(Value::as_str) else { continue };
+        let name = raw.trim();
         if name.is_empty() || name.contains(['/', '\\']) {
             continue;
         }
         let belongs = match variant {
-            ModelVariant::Original => is_original_fit_file_name(&name),
-            ModelVariant::Abliterated => is_abliterated_fit_file_name(&name),
+            ModelVariant::Original => is_original_fit_file_name(name),
+            ModelVariant::Abliterated => is_abliterated_fit_file_name(name),
         };
-        let p = dir.join(&name);
+        let p = dir.join(name);
         if belongs && p.is_file() {
             return Some(p);
         }
@@ -760,7 +760,12 @@ fn model_location(app: &App, raw: &Path, source: &'static str, variant: ModelVar
 /// engine-root official fallback. An explicit settings file always wins; a library official file
 /// never overrides a FIT file found in a model folder or under the engine root.
 pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) -> Option<ModelLocation> {
-    let variant = selected_model_variant(app);
+    locate_model_for_variant(app, library_root, engine_root, selected_model_variant(app))
+}
+
+/// The model location for one explicit variant, independent of the currently selected preference
+/// (used by setup to finish a planned variant while the person switches the choice meanwhile).
+pub fn locate_model_for_variant(app: &App, library_root: &Path, engine_root: Option<&Path>, variant: ModelVariant) -> Option<ModelLocation> {
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
         return Some(model_location(app, Path::new(&dir), "settings", variant));

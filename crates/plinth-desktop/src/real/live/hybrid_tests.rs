@@ -1899,6 +1899,10 @@ fn abliterated_local_copy_is_recognised_and_switching_keeps_both_models() {
     std::fs::write(folder.join(tier.abliterated_file), b"abliterated-q4km").unwrap();
     remember_selected_model(&app, tier.file);
     remember_selected_model(&app, tier.abliterated_file);
+    // A newer original tier must not override the remembered original choice when abliterated was
+    // selected/downloaded afterwards.
+    std::fs::write(folder.join(fit_tier("Q6_K").unwrap().file), b"newer-original").unwrap();
+    std::fs::write(folder.join(fit_tier("Q6_K").unwrap().abliterated_file), b"newer-abliterated").unwrap();
     remember_selected_model_variant(&app, ModelVariant::Original);
     let loc_orig_tier = locate_model(&app, &lib, None).unwrap();
     assert_eq!(loc_orig_tier.file.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(tier.file));

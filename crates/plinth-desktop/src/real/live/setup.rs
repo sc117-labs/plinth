@@ -159,6 +159,8 @@ pub struct SetupPlan {
     pub weights: Vec<(&'static str, u64)>,
     pub total_bytes: u64,
     pub disk_needed: u64,
+    /// The model variant this plan was prepared for (the person may switch while it runs).
+    pub variant: engine::ModelVariant,
 }
 
 impl SetupPlan {
@@ -414,7 +416,7 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
         };
         weights.push((*step, w));
     }
-    Ok(SetupPlan { root, engine, model, pi, voice, steps, weights, total_bytes, disk_needed })
+    Ok(SetupPlan { root, engine, model, pi, voice, steps, weights, total_bytes, disk_needed, variant })
 }
 
 /// A planned model is complete only when reuse verified every planned file (nothing was counted
@@ -422,7 +424,7 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
 /// verify; presence alone must not skip a repair.
 /// Library folders of the original FIT repository (its pinned revision and any sibling revision
 /// folders) that hold the shared companion set the abliterated download reuses.
-fn shared_companion_dirs(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn shared_companion_dirs(root: &Path) -> Vec<PathBuf> {
     let repo = engine::FIT_MODEL_REPO.split('/').fold(root.join("models"), |p, part| p.join(part));
     let mut dirs = Vec::new();
     if let Ok(rd) = fs::read_dir(&repo) {
@@ -941,6 +943,8 @@ impl voices::VoiceObserver for SetupVoiceObserver {
 /// alone, and every check uses the planned library root.
 async fn configure_live(app: &Arc<App>, handle: &AppHandle, plan: &SetupPlan) -> Result<(), SetupError> {
     let root = plan.root.clone();
+    let current_variant = engine::selected_model_variant(app);
+    let planned_variant = plan.variant;
     let hw = app.hardware().await;
     let (override_dir, override_source) = engine::configured_dir_override(app);
     let override_valid = override_dir.as_deref().and_then(engine::resolve_server_exe).is_some();
@@ -976,14 +980,13 @@ async fn configure_live(app: &Arc<App>, handle: &AppHandle, plan: &SetupPlan) ->
     let planned_model = plan.model.plan.as_ref();
     let verified_library_dir = planned_model.and_then(|p| model::finished_dir(&plan.model.dir, &p.main_file));
     if let (Some(planned), Some(_)) = (planned_model, &verified_library_dir) {
-        // The model choice and tier the setup prepared win over older remembered selections before
-        // locate_model walks the folders (a previously selected tier may still be on disk beside it).
-        engine::remember_selected_model_variant(app, planned.variant);
+        // Only the planned variant's remembered tier changes; the model choice stays whatever the
+        // person selected (a choice switched while setup runs must not be overwritten).
         engine::remember_selected_model(app, &planned.main_file);
     }
     let locate = |app: &Arc<App>, root: &Path| {
         let layout = engine::configured_engine_dir(app).0.as_deref().map(engine::resolve_layout).unwrap_or_default();
-        engine::locate_model(app, root, layout.root.as_deref())
+        engine::locate_model_for_variant(app, root, layout.root.as_deref(), planned_variant)
     };
     let mut loc = locate(app, &root);
     let mut ready = loc.as_ref().is_some_and(location_ready);
@@ -1001,18 +1004,25 @@ async fn configure_live(app: &Arc<App>, handle: &AppHandle, plan: &SetupPlan) ->
     }
     if !ready {
         // A higher-priority engine-root (or env) FIT folder can be incomplete while the library copy
-        // just prepared is complete: point the model folder at the verified library copy explicitly.
+        // just prepared is complete: point the model folder at the verified library copy explicitly,
+        // unless the person switched the choice meanwhile (then the planned model is complete in the
+        // library without writing a folder preference that belongs to another variant).
         if let Some(done) = &verified_library_dir {
             if let Some(planned) = planned_model {
-                if let Ok(mut ui) = app.ui.lock() {
-                    if let Some(obj) = ui.as_object_mut() {
-                        obj.insert("live_model_dir".into(), json!(done.display().to_string()));
+                if planned_variant == current_variant {
+                    if let Ok(mut ui) = app.ui.lock() {
+                        if let Some(obj) = ui.as_object_mut() {
+                            obj.insert("live_model_dir".into(), json!(done.display().to_string()));
+                        }
                     }
+                    app.save_ui();
+                    engine::remember_selected_model(app, &planned.main_file);
+                    loc = locate(app, &root);
+                    ready = loc.as_ref().is_some_and(location_ready);
+                } else {
+                    engine::remember_selected_model(app, &planned.main_file);
+                    ready = true;
                 }
-                app.save_ui();
-                engine::remember_selected_model(app, &planned.main_file);
-                loc = locate(app, &root);
-                ready = loc.as_ref().is_some_and(location_ready);
             }
         }
     }
@@ -1287,6 +1297,7 @@ mod tests {
             weights,
             total_bytes: 165,
             disk_needed: 295,
+            variant: engine::ModelVariant::Original,
         }
     }
 
@@ -1662,6 +1673,62 @@ mod tests {
         assert!(model_installed_at(&app, &lib), "the configured Live model is ready");
         assert!(!other_lib.join("models").exists(), "configuration used the planned library root, not the active library that changed meanwhile");
         assert!(!lib.join("models/local").exists());
+    }
+
+    #[tokio::test]
+    async fn configure_keeps_a_model_variant_switched_while_setup_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        let lib = d.path().join("library");
+        let engine_dir = d.path().join("engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::write(engine_dir.join("llama-omni-server.exe"), b"fake").unwrap();
+        let rev = engine::FIT_MODEL_REVISION;
+        let target = lib.join("models").join("SC117").join("MiniCPM-o-5_5-FIT-GGUF").join(rev);
+        std::fs::create_dir_all(&target).unwrap();
+        let main_file = engine::FIT_MODEL_FILE;
+        std::fs::write(target.join(main_file), b"planned-main").unwrap();
+        for rel in engine::MODEL_COMPONENTS {
+            let p = target.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"companion").unwrap();
+        }
+        {
+            let mut ui = app.ui.lock().unwrap();
+            ui["live_engine_dir"] = json!(engine_dir.display().to_string());
+            ui[engine::SELECTED_MODEL_VARIANT_KEY] = json!("abliterated");
+        }
+        let handle = crate::real::live::tests::real_handle(&app).await;
+        let mut plan = empty_plan(vec!["configure"], vec![("configure", 1)]);
+        plan.root = lib.clone();
+        plan.variant = engine::ModelVariant::Original;
+        plan.model = ModelSetup {
+            needed: false,
+            plan: Some(model::LiveModelPlan {
+                repo: engine::FIT_MODEL_REPO.into(),
+                revision: rev.into(),
+                source: "huggingface".into(),
+                files: vec![(main_file.into(), 13, Some("ab".repeat(32)))],
+                total_bytes: 13,
+                main_file: main_file.into(),
+                record_key: None,
+                stage_prefix: None,
+                variant: engine::ModelVariant::Original,
+                companion_source: None,
+            }),
+            dir: target.clone(),
+            skip: HashSet::new(),
+            bytes: 0,
+            fetch_bytes: 0,
+            disk_bytes: 0,
+            reused_files: 0,
+            tier_id: "Q4_K_S".into(),
+        };
+        configure_live(&app, &handle, &plan).await.expect("configure finishes the planned original model");
+        assert_eq!(engine::selected_model_variant(&app), engine::ModelVariant::Abliterated, "the newer explicit choice is not reversed");
+        let ui = app.ui.lock().unwrap().clone();
+        assert_eq!(ui[engine::SELECTED_MODEL_KEY], json!(main_file), "the planned original tier is remembered for Original");
+        assert!(ui.get("live_model_dir").is_none(), "a folder preference for the other variant is not forced");
     }
 
     #[test]

@@ -518,9 +518,24 @@ impl ModelObserver for LegacyModelObserver {
 /// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and
 /// `task://progress` events, and leaves the model folder on success.
 pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) -> Result<PathBuf, String> {
+    download_live_model_with_skip(app, h, task, ctl, plan, None, HashSet::new()).await
+}
+
+/// Like [`download_live_model`], starting with files already verified on disk (`skip`) and one
+/// explicit library root, so a standalone settings download can reuse a local model or the shared
+/// original companions without fetching them again.
+pub async fn download_live_model_with_skip(
+    app: Arc<App>,
+    h: AppHandle,
+    task: String,
+    ctl: Arc<TaskCtl>,
+    plan: LiveModelPlan,
+    root: Option<PathBuf>,
+    skip: HashSet<String>,
+) -> Result<PathBuf, String> {
     let total = plan.total_bytes;
     let obs = Arc::new(LegacyModelObserver { h: h.clone(), task: task.clone(), _plan_total: total });
-    download_live_model_observed(app, h, task, ctl, plan, None, HashSet::new(), obs).await
+    download_live_model_observed(app, h, task, ctl, plan, root, skip, obs).await
 }
 
 /// The shared downloader behind [`download_live_model`](download_live_model): files in `skip` were
