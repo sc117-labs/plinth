@@ -5,7 +5,7 @@ import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, defaultProfileFor, optionsText, engineName, buildText } from '../hub.js';
 import { studioMotion, tweenText } from '../motion.js';
-import { beforeLaunch, launchAdvice, launchIssue, launchNotice } from '../launchcheck.js';
+import { beforeLaunch, launchAdvice, launchIssue, launchNotice, failureRunDir } from '../launchcheck.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 import { runActive } from '../downloadbadge.js';
@@ -206,7 +206,7 @@ export function render() {
   // next to the run bar / failure notice: one visible entry each, reusing the shared log reader and
   // the existing diagnostics export (local preview, then confirm).
   const logDiag = on || h.state === 'error';
-  const failedRun = typeof i.message?.params?.run_dir === 'string' ? i.message.params.run_dir : '';
+  const failedRun = failureRunDir(i);
   const paint = () => {
   el().innerHTML = `
   ${legacyBanner()}
@@ -279,7 +279,7 @@ export const actions = {
    *  `run_logs`; the dialog's Export diagnostics button is the one shared preview-and-confirm action. */
   async 'ws-full-log'() {
     const inst = S.instance;
-    const run = inst?.message?.params?.run_dir || null;
+    const run = failureRunDir(inst) || null;
     let r;
     try { r = await api.runLogs(10000, run); } catch (e) { toast(e.message, 'error'); return; }
     const alias = inst?.alias || inst?.name || '';

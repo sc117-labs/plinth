@@ -1845,10 +1845,18 @@ mod tests {
         assert!(launch_cmd.contains("v0.12.0-cpu"), "the launched command comes from the v0.12.0 build: {launch_cmd}");
         crate::real::cmds::instances_stop_inner(&app, None, "default").await.unwrap();
 
-        // A follow_active instance starts the new active build without any switch step.
+        // A follow_active instance starts the new active build without any switch step. A stale failure
+        // message from an older run is cleared by the successful publish (no old run_dir on the running page).
+        {
+            let mut stale = app.instance.lock().unwrap();
+            stale.state = "error";
+            stale.message = Some(Coded::new(Code::EngineCrashed).with("exit_code", "1").with("engine_error", "old run").with("run_dir", "runs/stale-previous"));
+        }
         crate::real::cmds::instances_start_inner(&app, None, "follower").await.unwrap();
         let page = app.instance.lock().unwrap().clone();
         assert_eq!(page.state, "running");
+        assert_eq!(page.message.as_ref().map(|m| m.code), Some(Code::InstRunning));
+        assert!(page.message.as_ref().and_then(|m| m.params.get("run_dir")).is_none(), "no stale failure run_dir remains on the running page");
         assert_eq!(page.build.as_ref().map(|b| b.version.as_str()), Some("v0.12.0"), "follow_active page shows v0.12.0");
         let follower_runner = inst.registry.runner_handle("follower").await.unwrap();
         assert_eq!(follower_runner.view().build.as_ref().map(|b| b.version.as_str()), Some("v0.12.0"), "follow_active process runs v0.12.0");

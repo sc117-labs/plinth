@@ -610,6 +610,10 @@ pub(super) async fn publish_instance_inner(
             i.state = "running";
             i.port = port;
             i.pid = pid;
+            // A successful publish starts a new run: never keep a previous failure's message (and its old
+            // run_dir) on the page as if it described the process that is running now.
+            i.message = Some(Coded::new(Code::InstRunning));
+            i.fallback = None;
             i.alias = name.clone();
             i.repo = repo;
             i.revision = revision;
