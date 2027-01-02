@@ -2713,10 +2713,13 @@ impl Updater {
         if let Some(why) = crate::install::poly_control_archive_tree_problem(dest, commit) {
             return Err(Self::unpack_error(&f.name, format!("the control archive is not the paired source ({commit}): {why}")));
         }
+        let files = describe_control_component(dest)
+            .map_err(|why| Self::unpack_error(&f.name, format!("the unpacked PolyStrata control files cannot be recorded: {why}")))?;
         let receipt = serde_json::json!({
             "component": expected_id,
             "assets": poly_control_asset_json(f),
             "installed_at": crate::library::utc_iso(SystemTime::now()),
+            "files": files,
         });
         let rp = dest.join("component.json");
         std::fs::write(&rp, serde_json::to_vec_pretty(&receipt).unwrap_or_default())
@@ -2763,40 +2766,16 @@ impl Updater {
         let id = crate::install::poly_control_component_id(commit);
         let canonical = components.join(&id);
         if poly_control_component_problem(&canonical, &id, f, commit).is_none() {
+            // The canonical name is written only by a fresh component install (or an older Plinth). Reuse it read-only
+            // when its receipt, files and source tree all still verify; this update never owns or deletes it.
             return crate::install::poly_control_terminal(&canonical)
                 .ok_or_else(|| Self::unpack_error(ctl_name, "the paired PolyStrata control folder has no usable terminal tree"));
         }
 
-        // First install: fill the content-addressed name only when it is absent. If another process publishes it
-        // meanwhile, reuse that verified folder instead of overwriting anything.
-        if std::fs::symlink_metadata(&canonical).is_err() {
-            let token = strata_component_generation();
-            let partial = components.join(format!(".{id}.partial-{token}"));
-            match std::fs::create_dir(&partial) {
-                Ok(()) => {
-                    let extracted = self.extract_poly_control_into(f, ctl_path, commit, &id, &partial, budget, sink);
-                    if let Err(fail) = extracted {
-                        let _ = std::fs::remove_dir_all(&partial);
-                        return Err(fail);
-                    }
-                    if std::fs::symlink_metadata(&canonical).is_err() && std::fs::rename(&partial, &canonical).is_ok() {
-                        self.note_poly_control_created(canonical.clone());
-                        return crate::install::poly_control_terminal(&canonical)
-                            .ok_or_else(|| Self::unpack_error(ctl_name, "the paired PolyStrata control folder has no usable terminal tree"));
-                    }
-                    let _ = std::fs::remove_dir_all(&partial);
-                    if poly_control_component_problem(&canonical, &id, f, commit).is_none() {
-                        return crate::install::poly_control_terminal(&canonical)
-                            .ok_or_else(|| Self::unpack_error(ctl_name, "the paired PolyStrata control folder has no usable terminal tree"));
-                    }
-                }
-                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(Self::unpack_error(ctl_name, e)),
-                Err(_) => {}
-            }
-        }
-
-        // The content-addressed folder exists but is damaged/incomplete/another source (or could not be published
-        // above): publish a fresh isolated component beside it. Existing folders and shared references are never changed.
+        // A component this update needs but the canonical name does not hold (absent, damaged or another source) is
+        // always published under a unique generation path that only this update knows. No other update reuses a
+        // generation by scanning; it becomes reusable only through the committed build record after the switch. Therefore
+        // this update's cleanup can remove only its own fresh directory and can never delete a shared Control folder.
         for _ in 0..8 {
             let fresh_id = format!("{id}-g{}", strata_component_generation());
             let fresh_dir = components.join(&fresh_id);
@@ -3342,7 +3321,7 @@ fn strata_component_generation() -> String {
 
 /// Every file below a Control component except its receipt: regular files record size and SHA-256, in-tree symlinks
 /// record their target. Anything else (a link leaving the folder, a special file) is refused.
-fn describe_control_component(root: &Path) -> std::result::Result<Vec<Value>, String> {
+pub(crate) fn describe_control_component(root: &Path) -> std::result::Result<Vec<Value>, String> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<Value>) -> std::result::Result<(), String> {
         let rd = std::fs::read_dir(dir).map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
         for e in rd {
@@ -3612,6 +3591,16 @@ fn poly_control_component_problem(dir: &Path, expected_id: &str, f: &TargetFile,
     if let Some(why) = crate::install::poly_control_archive_tree_problem(dir, commit) {
         return Some(why);
     }
+    let Some(recorded) = receipt.get("files").and_then(Value::as_array).filter(|files| !files.is_empty()) else {
+        return Some("its receipt has no file-digest record to verify".into());
+    };
+    let current = match describe_control_component(dir) {
+        Ok(files) => files,
+        Err(why) => return Some(format!("its files cannot be verified ({why})")),
+    };
+    if current.as_slice() != recorded.as_slice() {
+        return Some("its files differ from the verified file-digest record".into());
+    }
     None
 }
 
@@ -3838,8 +3827,10 @@ enum UpdateOtherError {
     Cancelled,
 }
 
-/// Removes a fresh PolyStrata Control component published for an update that failed before the build switch. The old
-/// build and old Control folders are never part of this; only the folder this update created is removed.
+/// Removes a fresh PolyStrata Control component published for an update that failed before the build switch. The folder
+/// is a unique generation path owned only by this update until the build is committed (the shared canonical component
+/// is never marked created and cleanup never deletes it), so no other build can reference it yet. The old build and old
+/// Control folders are never part of this; only this update's own folder is removed.
 struct RemoveCreatedControlOnDrop(Option<PathBuf>);
 
 impl Drop for RemoveCreatedControlOnDrop {
@@ -5836,11 +5827,24 @@ mod tests {
         lib.root().join("components").join(crate::install::poly_control_component_id(POLY_FIXTURE_CONTROL_COMMIT))
     }
 
-    fn new_fixture_control_rel() -> PathBuf {
-        PathBuf::from("components")
-            .join(crate::install::poly_control_component_id(POLY_FIXTURE_CONTROL_COMMIT))
-            .join(format!("PolyStrata-{POLY_FIXTURE_CONTROL_COMMIT}"))
-            .join("terminal")
+    fn fixture_control_dirs(lib: &Library) -> Vec<PathBuf> {
+        let prefix = format!("polystrata-control-{}-g", &POLY_FIXTURE_CONTROL_COMMIT[..8]);
+        let mut out: Vec<PathBuf> = std::fs::read_dir(crate::install::components_dir(lib)).into_iter().flatten().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn assert_fixture_control_generation(lib: &Library, ctl: &Path) -> PathBuf {
+        let shown = ctl.to_string_lossy().replace(char::from(92), "/");
+        let prefix = format!("components/polystrata-control-{}-g", &POLY_FIXTURE_CONTROL_COMMIT[..8]);
+        assert!(shown.starts_with(&prefix), "an update publishes its own private Control generation: {shown}");
+        assert!(shown.ends_with(&format!("/PolyStrata-{}/terminal", POLY_FIXTURE_CONTROL_COMMIT)), "{shown}");
+        let abs = lib.root().join(ctl);
+        assert!(crate::polystrata::is_poly_control(&abs), "{shown}");
+        abs
     }
 
     /// A control folder the person pointed an import at is theirs, even when it sits under the library root: the update
@@ -5860,8 +5864,7 @@ mod tests {
         let paths = poly_update_paths(t.path());
         let (meta, _) = u.assemble_poly(&current, &poly_target(), &paths, &staging, None, &crate::adapter::NoProgress).unwrap_or_else(|e| panic!("the update installs the paired control: {}", e.message));
         let ctl = meta.library_components.iter().find(|(k, _)| k == "control_dir").expect("the paired control tree is recorded").1.clone();
-        assert_eq!(ctl, new_fixture_control_rel(), "the new build uses the verified pair's Control, not the person's old folder");
-        assert!(crate::polystrata::is_poly_control(&u.lib.root().join(&ctl)));
+        assert_fixture_control_generation(&u.lib, &ctl);
         assert!(!meta.external_components.iter().any(|(k, _)| k == "control_dir"), "the old external folder is not recorded as the new build's control");
         assert_eq!(snapshot_tree(&own), before, "the person's folder is byte-for-byte untouched");
     }
@@ -5886,8 +5889,7 @@ mod tests {
         let paths = poly_update_paths(t.path());
         let (meta, _) = u.assemble_poly(&current, &poly_target(), &paths, &staging, None, &crate::adapter::NoProgress).unwrap_or_else(|e| panic!("a real 0.1.9 install updates: {}", e.message));
         let ctl = meta.library_components.iter().find(|(k, _)| k == "control_dir").expect("the new control tree is recorded").1.clone();
-        assert_eq!(ctl, new_fixture_control_rel(), "the new build uses the new verified pair, not the old folder");
-        assert!(crate::polystrata::is_poly_control(&lib.root().join(&ctl)));
+        assert_fixture_control_generation(lib, &ctl);
         assert_eq!(snapshot_tree(&comp), before, "the legacy folder is not moved, deleted or rewritten");
         assert_eq!(current.components.get("control_dir"), Some(&terminal), "the old build keeps pointing at its old folder");
     }
@@ -5908,8 +5910,7 @@ mod tests {
         let paths = poly_update_paths(t.path());
         let (meta, _) = u.assemble_poly(&current, &poly_target(), &paths, &staging, None, &crate::adapter::NoProgress).unwrap_or_else(|e| panic!("an existing 461eeedf install upgrades: {}", e.message));
         let ctl = meta.library_components.iter().find(|(k, _)| k == "control_dir").expect("the new control tree is recorded").1.clone();
-        assert_eq!(ctl, new_fixture_control_rel());
-        assert!(crate::polystrata::is_poly_control(&u.lib.root().join(&ctl)));
+        assert_fixture_control_generation(&u.lib, &ctl);
         assert_eq!(snapshot_tree(&old), before, "the old 461eeedf component stays byte-for-byte for rollback");
         assert!(!crate::install::component_ready(&u.lib, crate::install::Component::PolyControl), "the old folder is not the new poly.20 component");
         assert!(!crate::install::component_ready(&u.lib, crate::install::Component::PolyControlHip), "the old folder is not the new poly.19 component");
@@ -5935,7 +5936,7 @@ mod tests {
             let paths = poly_update_paths(t.path());
             let (meta, _) = u.assemble_poly(&current, &poly_target(), &paths, &staging, None, &crate::adapter::NoProgress).unwrap_or_else(|e| panic!("{case}: the new pair is installed: {}", e.message));
             let ctl = meta.library_components.iter().find(|(k, _)| k == "control_dir").expect("the new control tree is recorded").1.clone();
-            assert_eq!(ctl, new_fixture_control_rel(), "{case}");
+            assert_fixture_control_generation(&u.lib, &ctl);
             assert_eq!(snapshot_tree(&legacy), before, "{case}: the old folder is untouched");
         }
     }
@@ -5965,6 +5966,57 @@ mod tests {
         assert_eq!(snapshot_tree(&canonical), before, "the existing folder at the canonical name is never overwritten");
     }
 
+    /// A healthy canonical Control component carrying a matching file-digest receipt is reused read-only; a tampered
+    /// file with an intact receipt makes it invalid, so the update publishes a fresh private generation beside it and
+    /// leaves the canonical folder untouched.
+    #[test]
+    fn a_canonical_control_component_is_reused_only_while_its_recorded_files_match() {
+        let (t, u) = strata_updater();
+        let canonical = new_fixture_control_components_dir(&u.lib);
+        let commit = POLY_FIXTURE_CONTROL_COMMIT;
+        let root = canonical.join(format!("PolyStrata-{commit}"));
+        let terminal = root.join("terminal");
+        std::fs::create_dir_all(terminal.join("serve")).unwrap();
+        std::fs::create_dir_all(terminal.join("tools")).unwrap();
+        std::fs::write(terminal.join("serve/server.py"), "# serves strata-poly pair\n").unwrap();
+        std::fs::write(terminal.join("tools/strata_tokenizer.py"), "# tokenizer llama4\n").unwrap();
+        let target = poly_target();
+        let control = target.files.iter().find(|f| f.name.starts_with("polystrata-control-")).unwrap();
+        let files = describe_control_component(&canonical).unwrap();
+        let id = crate::install::poly_control_component_id(commit);
+        let receipt_json = serde_json::json!({"component": id, "assets": poly_control_asset_json(control), "installed_at": "2026-01-01T00:00:00Z", "files": files});
+        std::fs::write(canonical.join("component.json"), serde_json::to_vec_pretty(&receipt_json).unwrap()).unwrap();
+        let before = snapshot_tree(&canonical);
+
+        let old = poly_control_folder(&u.lib.root().join("components").join("polystrata-control-461eeedf"));
+        receipt(&old, &[old_461_poly_control()]);
+        let old_terminal = old.join("PolyStrata-461eeedf").join("terminal");
+        let python = u.lib.root().join("components").join("strata-control-0.1.77");
+        let current = poly_current(&u.lib, &old_terminal, &python);
+
+        let staging = t.path().join("staging-ok");
+        std::fs::create_dir_all(&staging).unwrap();
+        let paths = poly_update_paths(t.path());
+        let (meta, _) = u.assemble_poly(&current, &target, &paths, &staging, None, &crate::adapter::NoProgress).unwrap_or_else(|e| panic!("healthy canonical Control must be reused: {}", e.message));
+        let ctl = meta.library_components.iter().find(|(k, _)| k == "control_dir").expect("control_dir").1.clone();
+        let want = PathBuf::from("components").join(&id).join(format!("PolyStrata-{commit}")).join("terminal");
+        assert_eq!(ctl, want, "the healthy canonical Control component is reused read-only");
+        assert_eq!(snapshot_tree(&canonical), before, "reuse leaves the canonical folder byte-for-byte");
+
+        std::fs::write(terminal.join("tools/strata_tokenizer.py"), "# truncated").unwrap();
+        let tampered = snapshot_tree(&canonical);
+        assert!(poly_control_component_problem(&canonical, &id, control, commit).is_some(), "the file-digest record catches the truncation");
+        let staging = t.path().join("staging-bad");
+        std::fs::create_dir_all(&staging).unwrap();
+        let paths = poly_update_paths(t.path());
+        let (meta, _) = u.assemble_poly(&current, &target, &paths, &staging, None, &crate::adapter::NoProgress).unwrap_or_else(|e| panic!("tampered canonical Control must get a fresh generation: {}", e.message));
+        let ctl = meta.library_components.iter().find(|(k, _)| k == "control_dir").expect("control_dir").1.clone();
+        let shown = ctl.to_string_lossy().replace(char::from(92), "/");
+        assert!(shown.starts_with(&format!("components/polystrata-control-{}-g", &commit[..8])), "a fresh private generation is used: {shown}");
+        assert_eq!(std::fs::read(u.lib.root().join(&ctl).join("tools/strata_tokenizer.py")).unwrap(), b"# tokenizer llama4\n");
+        assert_eq!(snapshot_tree(&canonical), tampered, "the tampered canonical folder is never overwritten or deleted");
+    }
+
     /// A missing, damaged, mismatched or wrong-release Control target fails before the new build is written, leaving the
     /// old build and every old Control folder untouched and no partial component behind.
     #[test]
@@ -5992,7 +6044,7 @@ mod tests {
         let e = match run(&target, &paths) { Err(e) => e, Ok(_) => panic!("missing control target must fail") };
         assert!(e.message.contains("Control") || e.message.contains("control"), "{}", e.message);
         assert_eq!(snapshot_tree(&old), before);
-        assert!(!new_fixture_control_components_dir(&u.lib).exists(), "no component is published without a Control target");
+        assert!(fixture_control_dirs(&u.lib).is_empty(), "no component is published without a Control target");
 
         // 2. bytes that do not match the target checksum
         let paths = poly_update_paths(t.path());
@@ -6000,7 +6052,7 @@ mod tests {
         let e = match run(&poly_target(), &paths) { Err(e) => e, Ok(_) => panic!("damaged control bytes must fail") };
         assert!(e.message.contains("checksum"), "{}", e.message);
         assert_eq!(snapshot_tree(&old), before);
-        assert!(!new_fixture_control_components_dir(&u.lib).exists());
+        assert!(fixture_control_dirs(&u.lib).is_empty());
 
         // 3. a valid archive of another commit under this target's name/URL
         let wrong_commit = "9999999999999999999999999999999999999999";
@@ -6024,7 +6076,7 @@ mod tests {
         let e = match run(&target, &paths) { Err(e) => e, Ok(_) => panic!("a Control archive of another commit must fail") };
         assert!(e.message.contains("paired source") || e.message.contains("not the paired"), "{}", e.message);
         assert_eq!(snapshot_tree(&old), before);
-        assert!(!new_fixture_control_components_dir(&u.lib).exists(), "no component is published from a mismatched archive");
+        assert!(fixture_control_dirs(&u.lib).is_empty(), "no component is published from a mismatched archive");
 
         // 4. the engine names another release (checked before a Control component is published)
         let paths = poly_update_paths(t.path());
@@ -6044,7 +6096,7 @@ mod tests {
         let e = match run(&poly_target(), &paths) { Err(e) => e, Ok(_) => panic!("an engine of another release must fail") };
         assert!(e.message.contains("BUILD.json") || e.message.contains("paired release"), "{}", e.message);
         assert_eq!(snapshot_tree(&old), before);
-        assert!(!new_fixture_control_components_dir(&u.lib).exists(), "the engine is checked before a Control component is published");
+        assert!(fixture_control_dirs(&u.lib).is_empty(), "the engine is checked before a Control component is published");
 
         // 5. a production release tag with a Control asset that is not its pinned pair
         let mut target = poly_target();
@@ -6067,7 +6119,7 @@ mod tests {
             assert!(e.message.contains("pinned pair"), "{}", e.message);
         }
         assert_eq!(snapshot_tree(&old), before);
-        assert!(!new_fixture_control_components_dir(&u.lib).exists());
+        assert!(fixture_control_dirs(&u.lib).is_empty());
     }
 
     /// Changing the Control pair changes the tokenizer conversion identity: a tokenizer made by the old Control is

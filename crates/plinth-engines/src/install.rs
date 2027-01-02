@@ -275,12 +275,18 @@ pub fn installed_component(lib: &Library, c: Component) -> Option<PathBuf> {
         // PolyStrata Control components are the half of a release pair whose receipt and id are checked before anything is
         // reused: a folder at the right name with another source's receipt is not the pinned component.
         if matches!(c, Component::PolyControl | Component::PolyControlHip) {
+            let receipt = std::fs::read(own.join(RECEIPT)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
             let receipt_ok = receipt_proves(&own, c)
-                && std::fs::read(own.join(RECEIPT)).ok()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .and_then(|v| v.get("component").and_then(|v| v.as_str()).map(|id| id == c.id()))
-                    .unwrap_or(false);
-            if receipt_ok {
+                && receipt.as_ref().and_then(|v| v.get("component").and_then(|v| v.as_str()).map(|id| id == c.id())).unwrap_or(false);
+            // A receipt that carries a file-digest record must still match every file: a truncated or modified
+            // tokenizer/server.py is not a ready component. Legacy/test receipts without that record keep the old rule.
+            let files_ok = match receipt.as_ref().and_then(|v| v.get("files")) {
+                Some(recorded) => recorded.as_array().is_some_and(|recorded| {
+                    crate::update::other::describe_control_component(&own).is_ok_and(|current| current.as_slice() == recorded.as_slice())
+                }),
+                None => true,
+            };
+            if receipt_ok && files_ok {
                 return Some(own);
             }
         } else {
@@ -1196,11 +1202,18 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        let receipt = serde_json::json!({
+        let mut receipt = serde_json::json!({
             "component": c.id(),
             "assets": c.assets().iter().map(|a| serde_json::json!({"name": a.name, "size": a.size, "sha256": a.sha256})).collect::<Vec<_>>(),
             "installed_at": utc_iso(std::time::SystemTime::now()),
         });
+        if matches!(c, Component::PolyControl | Component::PolyControlHip) {
+            // Like the Strata Control component, a PolyStrata Control source records every extracted file's size and
+            // SHA-256 (or in-tree link target), so a later update reuses it only when its source files still match.
+            let files = crate::update::other::describe_control_component(&partial)
+                .map_err(|why| Error::Unsupported(format!("the PolyStrata control source cannot be recorded: {why}")))?;
+            receipt["files"] = serde_json::Value::Array(files);
+        }
         let rp = partial.join(RECEIPT);
         std::fs::write(&rp, serde_json::to_vec_pretty(&receipt).expect("json")).at(&rp)?;
         if ctx.sink.cancelled() {
@@ -2254,6 +2267,32 @@ mod tests {
         assert!(receipt_proves(&dir, Component::PolyControl), "its receipt records the pinned assets");
         assert_eq!(poly_control_dir(&lib), Some(poly_control_root(&dir)));
         assert_eq!(std::fs::read(legacy.join(RECEIPT)).unwrap(), before, "the old folder is byte-for-byte as it was");
+    }
+
+    /// A fresh PolyStrata Control component records every extracted file's size and SHA-256 in its receipt. A later
+    /// truncated tokenizer makes the component not ready (update reuse rejects it) and a fresh install restores it.
+    #[test]
+    fn a_control_component_receipt_digests_its_files_and_a_tampered_tokenizer_is_not_ready() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let good: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(Box::leak(a_poly_control_zip().into_boxed_slice())));
+        let dir = with_ctx(&lib, &Some(good), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(RECEIPT)).unwrap()).unwrap();
+        let files = receipt.get("files").and_then(|v| v.as_array()).expect("the receipt records the extracted files");
+        let tokenizer = poly_control_root(&dir).join("tools/strata_tokenizer.py");
+        let entry = files.iter().find(|f| f["path"].as_str().is_some_and(|p| p.ends_with("tools/strata_tokenizer.py"))).expect("the tokenizer digest is recorded");
+        assert_eq!(entry["size"].as_u64(), Some(std::fs::metadata(&tokenizer).unwrap().len()));
+        let want_sha = crate::download::sha256_file(&tokenizer).unwrap();
+        assert_eq!(entry["sha256"].as_str(), Some(want_sha.as_str()));
+        assert!(component_ready(&lib, Component::PolyControl));
+
+        std::fs::write(&tokenizer, b"# truncated").unwrap();
+        assert!(!component_ready(&lib, Component::PolyControl), "a modified tokenizer with an intact receipt is not a ready component");
+        let retry: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(Box::leak(a_poly_control_zip().into_boxed_slice())));
+        let restored = with_ctx(&lib, &Some(retry), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(restored, dir);
+        assert!(component_ready(&lib, Component::PolyControl));
+        assert_eq!(std::fs::read(&tokenizer).unwrap(), b"# tokenizer\n");
     }
 
     #[test]
@@ -4980,7 +5019,7 @@ mod tests {
         assert!(receipt_proves(&dest, Component::PolyControl));
         assert_eq!(fixture.reads(), 1, "the archive is read once, after the gate allowed the installation");
         assert_eq!(fixture.writes(), 0, "the verified placeholder bytes are reused without overwriting the file");
-        assert_eq!(testing::content_reads(), 1, "the precheck did not open content; only the post-gate verification did");
+        assert_eq!(testing::content_reads(), 3, "the precheck did not open content; the post-gate archive check and the two unpacked Control files digested for the receipt did");
         assert!(!archive.exists(), "a committed install cleans the archive as before");
     }
 
@@ -5007,7 +5046,7 @@ mod tests {
         assert!(receipt_proves(&dest, Component::PolyControl));
         assert_eq!(fixture.reads(), 1);
         assert_eq!(fixture.writes(), 1, "the corrupted cache was not trusted; verified bytes were fetched after the gate");
-        assert_eq!(testing::content_reads(), 1);
+        assert_eq!(testing::content_reads(), 3, "the post-gate archive check and the two unpacked Control files digested for the receipt");
         assert!(!archive.exists());
     }
 
@@ -5038,7 +5077,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, Error::Cancelled), "expected cancellation at the replacement boundary, got {err:?}");
-        assert_eq!(testing::content_reads(), 1, "only the post-gate verification read the placeholder");
+        assert_eq!(testing::content_reads(), 3, "the post-gate verification read the placeholder and the two unpacked Control files digested for the receipt");
         assert_eq!(fixture.reads(), 1);
         assert_eq!(fixture.writes(), 0);
         assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);

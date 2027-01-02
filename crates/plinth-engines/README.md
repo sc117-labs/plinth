@@ -842,10 +842,14 @@ with all five Windows HIP packages. Plinth pins two complete pairs: CUDA (Window
 the poly.20 engine archives with the poly.20 Control source (`6d1d4bc6...`), and Windows HIP uses the
 five poly.19 engine archives with the poly.19 Control source (`9a018224...`). A fresh install uses the
 pair of the card's backend; an update downloads the engine and its release's Control together,
-verifies both size/SHA-256 and the Control's archive root and receipt, installs the Control as its
-own component (`polystrata-control-6d1d4bc6` or `polystrata-control-9a018224`) and records it in the
-new build. Old builds and their old Control folders (including `461eeedf` and the legacy
-`df2c3ff3` name) are never moved, rewritten or deleted, so rollback keeps working. A release without
+verifies both size/SHA-256 and the Control's archive root and receipt, records every extracted
+Control file's size/SHA-256 in the component receipt, and reuses an existing canonical component
+(`polystrata-control-6d1d4bc6` or `polystrata-control-9a018224`) only while those file digests
+still match; otherwise it publishes a private `-g...` generation for this update and never
+overwrites or deletes the old folder. The new build records that Control tree. Old builds and their
+old Control folders (including `461eeedf` and the legacy `df2c3ff3` name) are never moved, rewritten
+or deleted, so rollback keeps working, and a failed update removes only its own private Control
+generation. A release without
 a pinned Control pair is never offered, and the update keeps #842's fallback: the newest release
 without this card's package falls back to the newest release that ships it with its own pinned pair
 (for example poly.20 has no Windows HIP, so HIP falls back to poly.19). The old converted tokenizer
