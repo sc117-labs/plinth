@@ -36,6 +36,8 @@ pub struct Live {
     pub session: tokio::sync::Mutex<Option<engine::LiveSession>>,
     pub confirms: std::sync::Mutex<tools::ConfirmState>,
     pub downloads: std::sync::Mutex<HashMap<String, tools::DownloadRec>>,
+    /// Running/recent web_search tasks shown as cards (elapsed, steps, added lines, stop/cancel state).
+    pub web_tasks: std::sync::Mutex<HashMap<String, websearch::WebTask>>,
     /// The one-click setup task snapshot: progress, failure and the last Pi result, so a reloaded page finds it again.
     pub setup: std::sync::Mutex<Option<Value>>,
     /// Serializes starting the one-click setup task so two quick clicks cannot both pass the
@@ -80,6 +82,7 @@ impl Live {
             session: tokio::sync::Mutex::new(None),
             confirms: std::sync::Mutex::new(tools::ConfirmState::default()),
             downloads: std::sync::Mutex::new(HashMap::new()),
+            web_tasks: std::sync::Mutex::new(HashMap::new()),
             setup: std::sync::Mutex::new(None),
             setup_start: std::sync::Mutex::new(()),
             spoken: std::sync::Mutex::new((0, String::new())),
@@ -264,6 +267,7 @@ pub async fn status(app: &Arc<App>) -> Value {
         "setup": setup_status,
         "confirm_generation": tools::confirm_generation(app),
         "downloads": tools::native_downloads_json(app)["downloads"].clone(),
+        "web_tasks": websearch::snapshot_json(app),
         "privacy": {
             "loopback_only": true,
             "audio_saved": false,
@@ -304,19 +308,34 @@ async fn wait_health_owned(app: &Arc<App>, port: u16, gen: u64, timeout: Duratio
 }
 
 async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
+    stop_current_choice(app, handle, reason, notify, None).await
+}
+
+async fn stop_current_choice(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool, task_choice: Option<bool>) -> bool {
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     flush_reply(app).await;
     app.live.gen.fetch_add(1, Ordering::SeqCst);
-    stop_owned_session_engine(app, handle, reason, notify).await
+    stop_owned_session_engine(app, handle, reason, notify, task_choice).await
 }
 
-async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
+async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool, task_choice: Option<bool>) -> bool {
     app.live.renewing.store(false, Ordering::SeqCst);
     app.live.barge_suppress.store(false, Ordering::SeqCst);
     app.live.speech.stop();
     app.live.typing.store(false, Ordering::SeqCst);
     app.live.typing_pending.store(false, Ordering::SeqCst);
     app.live.typing_nudges.store(0, Ordering::SeqCst);
+    // Apply an explicit hang-up choice before the session is taken away, so a kept search can never
+    // observe a dead session while its keep flag is not set yet.
+    if let (Some(h), Some(keep)) = (handle, task_choice) {
+        agent::on_call_end_choice(app, h, keep);
+        if keep {
+            websearch::keep_running(app);
+        } else {
+            websearch::cancel_running(app, Some(h), true);
+        }
+        let _ = tools::expire_confirmations(app, h, reason);
+    }
     let had_session = {
         let s = app.live.session.lock().await.take();
         let had = s.is_some();
@@ -330,7 +349,9 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     let mut engine_slot = app.live.engine.lock().await;
     let had_engine = engine_slot.is_some();
     if let Some(h) = handle {
-        cancel_call_work(app, h, reason);
+        if task_choice.is_none() {
+            cancel_call_work(app, h, reason);
+        }
         if notify {
             // Emit as soon as the session is stopped; the page closes microphone/camera/screen now,
             // before waiting for the two child processes to exit.
@@ -343,7 +364,9 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     }
     // A running Pi task may be using the Live engine's chat endpoint. Ending the voice call keeps
     // that engine until Pi finishes, then releases it if no new call has taken over the slot.
-    let keep_for_pi = reason == "stopped" && app.live.agent.has_live_model_run();
+    // Retain the engine while a Pi task on the Live model is active for an explicit/kept call end or
+    // a replacement start; a kept Pi task must not lose its model under a new call.
+    let keep_for_pi = matches!(reason, "stopped" | "session_replaced") && app.live.agent.has_live_model_run();
     if keep_for_pi {
         let engine_gen = engine_slot.as_ref().map(|e| e.generation);
         let app2 = app.clone();
@@ -679,13 +702,55 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
 /// new start, a terminal backend session.closed / WebSocket disconnect, engine exit, failed renewal):
 /// withdraws pending agent cards and cancels active work_task runs/processes, then expires every
 /// Live confirmation card. Never answers a pending approval as allowed.
+/// Adds one user line to the running task: a Pi/ACP task in the agent hub, or a running web_search task.
+/// `task_id` selects a specific card; without it the current task (hub run first, else latest web search) gets it.
+pub async fn add_task_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Option<&str>, line: &str) -> Result<Value, String> {
+    let line = agent::report::normalize_task(line).map_err(|e| e.to_string())?;
+    let hub_match = match task_id {
+        Some(id) => app.live.agent.runs().into_iter().any(|r| r.active() && r.id == id),
+        None => app.live.agent.active_run().is_some(),
+    };
+    if hub_match {
+        return app.live.agent.add_line(task_id, &line);
+    }
+    websearch::add_line(app, handle, task_id, &line).await
+}
+
 pub(super) fn cancel_call_work(app: &Arc<App>, handle: &AppHandle, reason: &str) {
     agent::on_call_end(app, handle);
+    // Implicit/replacement call end preserves searches the user already chose to keep; only an
+    // explicit Stop (hang-up choice, card Stop or voice stop all) cancels kept searches.
+    websearch::cancel_running(app, Some(handle), false);
     let _ = tools::expire_confirmations(app, handle, reason);
+}
+
+/// Stops one task by id (a task card's Stop button), or every running task when no id is given
+/// (voice stop all). Unrelated cards stay running.
+pub async fn stop_task(app: &Arc<App>, handle: Option<&AppHandle>, id: Option<&str>) -> bool {
+    match id {
+        Some(id) => {
+            if app.live.agent.stop_run(id).await {
+                return true;
+            }
+            websearch::cancel_task(app, handle, id)
+        }
+        None => {
+            let hub = app.live.agent.stop().await;
+            let web = websearch::cancel_running(app, handle, true) > 0;
+            hub || web
+        }
+    }
 }
 
 pub async fn stop(app: &Arc<App>, handle: &AppHandle) -> Value {
     stop_current(app, Some(handle), "stopped", true).await;
+    status(app).await
+}
+
+/// Explicit End from the page: `keep_tasks = true` lets running tasks finish (engine held only while a
+/// Pi task still needs it), `false` (the default) stops every running task. Pending cards are always denied.
+pub async fn stop_with_choice(app: &Arc<App>, handle: &AppHandle, keep_tasks: bool) -> Value {
+    stop_current_choice(app, Some(handle), "stopped", true, Some(keep_tasks)).await;
     status(app).await
 }
 
@@ -696,6 +761,7 @@ pub async fn stop_owned_inner(app: &Arc<App>, handle: &AppHandle) -> bool {
 /// Window close-to-tray hides the window but keeps the webview alive: stop Live first so the page
 /// receives live.stopped (and closes its capture) and the Pilot engine releases its VRAM.
 pub fn stop_for_window_hide(app: &Arc<App>, handle: &AppHandle) {
+    app.live.voice.page_hidden();
     let (app, handle) = (app.clone(), handle.clone());
     tauri::async_runtime::spawn(async move {
         let _ = stop(&app, &handle).await;
@@ -845,15 +911,25 @@ pub async fn start_with_options(
             }
         }
     }
+    // Re-check right before ending the old call: a Pi task may have started while the conversation,
+    // voice overlay or speech stop was awaited.
+    if app.live.agent.has_live_model_run() {
+        return Err(coded("live_agent_pi_busy", "Pi is still using the Live engine for its task; wait for it to finish or stop Pi first"));
+    }
     // Reserve this start's generation before stopping the old engine or any async probe. A stop
     // after this point increments live.gen, so every later stage sees it and exits without starting.
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
     app.live.barge_suppress.store(false, Ordering::SeqCst);
     flush_reply(app).await;
-    stop_owned_session_engine(app, Some(handle), "session_replaced", false).await;
+    stop_owned_session_engine(app, Some(handle), "session_replaced", false, None).await;
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
+    }
+    // A Pi task started in the tiny gap before the old session was stopped keeps the old engine;
+    // refuse the new start rather than launching a second engine over the kept task's model.
+    if app.live.agent.has_live_model_run() {
+        return Err(coded("live_agent_pi_busy", "Pi is still using the Live engine for its task; wait for it to finish or stop Pi first"));
     }
     if stop_instance && running_instance.is_some() {
         if let Err(u) = super::engine::stop_instance(app, handle).await {
@@ -1205,6 +1281,14 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
 
 /// Like `append_audio_with_speaking`, with the optional headphone route that bypasses echo gating.
 pub async fn append_audio_with_options(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool) -> Result<Value, String> {
+    append_audio_for_shown(app, audio_b64, frame_b64, model_speaking, headphones, false, None).await
+}
+
+/// The same with the page's shown-card token and page-established quiet carried by the audio unit: speech captured
+/// for an earlier shown card never counts for the newly shown one, and gated loud audio is unknown unless the page
+/// established that the echo-cancelled residual was quiet.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_audio_for_shown(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool, voice_quiet: bool, shown_token: Option<u64>) -> Result<Value, String> {
     if audio_b64.is_empty() || audio_b64.len() > 400_000 {
         return Err(coded("live_invalid_audio", "audio chunk is empty or too large"));
     }
@@ -1235,16 +1319,20 @@ pub async fn append_audio_with_options(app: &Arc<App>, audio_b64: &str, frame_b6
         }
         // User speech for the voice confirmation guard (nothing of the audio is kept). When the page
         // says the model's playback is active, or the server-side playback estimate still has a short
-        // tail, TTS echo is never counted as the user; a quiet sample clears any disarmed state.
+        // tail, loud/gated audio is unknown: never assent and never proof of quiet. Real quiet the page
+        // established (echo-cancelled residual below speech level) may still count as quiet, and after
+        // playback ends a quiet unit clears any disarmed state before the user's answer counts.
+        let level = vconfirm::rms_of(&audio);
         gated = !headphones && (model_speaking || app.live.speech.is_audible());
         if gated {
-            app.live.voice.note_level(0.0);
+            if voice_quiet {
+                app.live.voice.note_level_for(0.0, shown_token);
+            }
         } else {
-            let level = vconfirm::rms_of(&audio);
             if level > vconfirm::SPEECH_RMS {
                 app.live.barge_suppress.store(false, Ordering::SeqCst);
             }
-            app.live.voice.note_unit(&audio);
+            app.live.voice.note_level_for(level, shown_token);
         }
         input_id = s.next_input_id();
         // While the page is playing the model's own voice, leaked speaker audio must not enter the
@@ -1311,6 +1399,11 @@ pub fn pump_typing_unit(app: &Arc<App>, section: &engine::LiveSession) {
 /// tool results already enter through), count it as user speech for confirmation cards, record it as a user entry, and
 /// send one silent unit so the model answers now. When the microphone works, no extra unit is sent: the next 1 s mic unit carries it.
 pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool) -> Result<Value, String> {
+    send_text_for_shown(app, text, frame_b64, typing, None).await
+}
+
+/// The same with the page's shown-card token; a typed answer from before a card switch cannot answer the new card.
+pub async fn send_text_for_shown(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool, shown_token: Option<u64>) -> Result<Value, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(coded("live_invalid_text", "typed input is empty"));
@@ -1325,8 +1418,8 @@ pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typi
     app.live.typing_pending.store(typing, Ordering::SeqCst);
     app.live.typing_nudges.store(0, Ordering::SeqCst);
     app.live.barge_suppress.store(false, Ordering::SeqCst);
-    // The user's typed yes/no answers the newest open card exactly like speech (the card still must have appeared first).
-    app.live.voice.note_text();
+    // The user's typed yes/no answers the currently shown card exactly like speech (the card must have appeared first).
+    app.live.voice.note_text_with_token(shown_token);
     let session = app.live.session.lock().await;
     let Some(s) = session.as_ref() else {
         return Err(coded("live_no_session", ""));

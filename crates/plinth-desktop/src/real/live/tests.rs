@@ -746,19 +746,124 @@ async fn model_playback_and_tts_tail_never_arm_the_voice_confirmation_guard() {
         port: 1,
     });
     let loud = pcm_unit(&vec![0.3f32; 16000]);
-    app.live.voice.card_shown("card-echo");
-    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    app.live.voice.page_shown(Some("card-echo"));
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-echo".into(), false)));
     // Loud TTS echo while the page reports playback: not user speech, card stays unarmed.
     append_audio_with_speaking(&app, &loud, None, true).await.unwrap();
-    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-echo".into(), false)));
     // Server audio chunk estimate also blocks units after the page flag goes quiet (short tail).
     app.live.speech.on_server_event(&json!({"type":"response.spoken.delta","audio":"A".repeat(400_000)}));
     append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
-    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
-    // After a barge-in the model is no longer audible; a real user unit arms the card again.
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-echo".into(), false)));
+    // After a barge-in the model is no longer audible; a real quiet unit then speech arms the card again.
     app.live.speech.on_barge_in();
+    let quiet = pcm_unit(&vec![0.0f32; 16000]);
+    append_audio_with_speaking(&app, &quiet, None, false).await.unwrap();
     append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
-    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), true)));
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-echo".into(), true)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playback_gated_loud_audio_is_unknown_and_never_arms_or_clears_disarm() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let loud = pcm_unit(&vec![0.3f32; 16000]);
+    let quiet = pcm_unit(&vec![0.0f32; 16000]);
+    app.live.voice.page_shown_with_token(Some("card-a"), Some(1));
+    app.live.voice.note_level_for(0.0, Some(1));
+    app.live.voice.note_level_for(0.3, Some(1));
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-a".into(), true)));
+    app.live.voice.answered_by_voice();
+    app.live.voice.page_shown_with_token(Some("card-b"), Some(2));
+    // Gated loud audio while the model plays is unknown: neither assent nor proof of quiet.
+    append_audio_for_shown(&app, &loud, None, true, false, false, Some(2)).await.unwrap();
+    // The real #859 page replaces gated speaker audio with synthetic silence; without the page's quiet
+    // flag that silence is still unknown and must not arm the card or clear the disarm.
+    append_audio_for_shown(&app, &quiet, None, true, false, false, Some(2)).await.unwrap();
+    app.live.speech.on_server_event(&json!({"type":"response.spoken.delta","audio":"A".repeat(400_000)}));
+    append_audio_for_shown(&app, &loud, None, false, false, false, Some(2)).await.unwrap();
+    app.live.speech.on_barge_in();
+    // Playback is over but the user is still talking over it: no quiet was observed, so no yes for B.
+    append_audio_for_shown(&app, &loud, None, false, false, false, Some(2)).await.unwrap();
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-b".into(), false)), "gated loud units neither arm B nor clear quiet/disarm");
+    // Real quiet the page establishes clears the disarm, then a fresh yes answers B.
+    append_audio_for_shown(&app, &quiet, None, false, false, false, Some(2)).await.unwrap();
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-b".into(), false)), "quiet alone is not a yes");
+    append_audio_for_shown(&app, &loud, None, false, false, false, Some(2)).await.unwrap();
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-b".into(), true)), "a yes after real quiet counts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_established_quiet_during_playback_can_prepare_the_next_yes() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let loud = pcm_unit(&vec![0.3f32; 16000]);
+    let quiet = pcm_unit(&vec![0.0f32; 16000]);
+    app.live.voice.page_shown_with_token(Some("card-a"), Some(1));
+    app.live.voice.note_level_for(0.0, Some(1));
+    app.live.voice.note_level_for(0.3, Some(1));
+    app.live.voice.answered_by_voice();
+    app.live.voice.page_shown_with_token(Some("card-b"), Some(2));
+    // While the model speaks, the page's echo-cancelled residual is below speech level: real quiet may count.
+    append_audio_for_shown(&app, &quiet, None, true, false, true, Some(2)).await.unwrap();
+    // The user waited for the model to finish and now says yes; the quiet already cleared the disarm.
+    append_audio_for_shown(&app, &loud, None, false, false, false, Some(2)).await.unwrap();
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-b".into(), true)), "a yes after page-established quiet during playback counts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_audio_unit_from_the_old_shown_token_never_arms_the_new_card() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let loud = pcm_unit(&vec![0.3f32; 16000]);
+    let quiet = pcm_unit(&vec![0.0f32; 16000]);
+    app.live.voice.page_shown_with_token(Some("card-a"), Some(10));
+    append_audio_for_shown(&app, &quiet, None, false, false, false, Some(10)).await.unwrap();
+    append_audio_for_shown(&app, &loud, None, false, false, false, Some(10)).await.unwrap();
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-a".into(), true)));
+    // Switch to B while a unit captured for A is still in flight; that unit arrives after B is shown.
+    app.live.voice.page_shown_with_token(Some("card-b"), Some(11));
+    append_audio_for_shown(&app, &loud, None, false, false, false, Some(10)).await.unwrap();
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-b".into(), false)), "speech buffered for A never answers B");
+    append_audio_for_shown(&app, &quiet, None, false, false, false, Some(11)).await.unwrap();
+    append_audio_for_shown(&app, &loud, None, false, false, false, Some(11)).await.unwrap();
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-b".into(), true)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -785,12 +890,15 @@ async fn model_playback_sends_silence_to_the_engine_instead_of_leaked_speaker_au
     assert_eq!(bytes.len(), 16000 * 4, "the silent unit keeps the original length");
     assert!(bytes.iter().all(|&b| b == 0), "model playback is not sent back as a user turn");
     // Recognised headphones: no echo to keep out, so playback does not gate the engine uplink,
-    // captions route, or voice confirmation guard.
-    app.live.voice.card_shown("card-headphones");
+    // captions route, or voice confirmation guard. A quiet unit arms the shown card, then loud speech counts.
+    let quiet = pcm_unit(&vec![0.0f32; 16000]);
+    app.live.voice.page_shown(Some("card-headphones"));
+    append_audio_with_options(&app, &quiet, None, true, true).await.unwrap();
+    let _quiet: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
     append_audio_with_options(&app, &loud, None, true, true).await.unwrap();
     let headphone: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
     assert_eq!(headphone["input"]["audio_base64"].as_str().unwrap(), loud, "headphones keep the microphone live");
-    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-headphones".into(), true)));
+    assert_eq!(app.live.voice.shown_open(|_| true), Some(("card-headphones".into(), true)));
     // After a barge-in / playback stop, real user audio is forwarded unchanged.
     append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
     let real: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
@@ -829,36 +937,63 @@ async fn terminal_session_close_clears_the_active_session_for_status_and_reloads
 }
 
 #[test]
-fn typed_text_counts_as_the_open_cards_answer_once_like_speech() {
+fn typed_text_counts_as_the_shown_cards_answer_once_like_speech_and_switching_rearms() {
     let voice = vconfirm::VoiceState::default();
-    voice.card_shown("card-1");
-    assert_eq!(voice.newest_open(|_| true), Some(("card-1".into(), false)));
+    voice.note_text(); // typed before any card was reported shown
+    assert_eq!(voice.shown_open(|_| true), None, "a typed answer before a shown report approves nothing");
+    voice.page_shown(Some("card-1"));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-1".into(), false)), "typed words from before the card was shown do not count");
     voice.note_text();
-    assert_eq!(voice.newest_open(|_| true), Some(("card-1".into(), true)));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-1".into(), true)));
     // The typed yes answered the card; the words that did it are used up, so a second card shown
     // now still needs its own answer.
     voice.answered_by_voice();
-    voice.card_shown("card-2");
-    assert_eq!(voice.newest_open(|_| true), Some(("card-2".into(), false)));
+    voice.page_shown(Some("card-2"));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-2".into(), false)));
     voice.note_text();
-    assert_eq!(voice.newest_open(|_| true), Some(("card-2".into(), true)));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-2".into(), true)));
 
-    // Two cards are open at once: one spoken yes answers the newest and cannot answer the older
-    // card even after a quiet unit clears the disarmed state until the user speaks again.
+    // Two cards open, the older one shown: only it can be answered; the newer hidden card is never a fallback.
     let two = vconfirm::VoiceState::default();
-    two.card_shown("older");
-    two.note_level(0.3);
-    two.card_shown("newer");
-    assert_eq!(two.newest_open(|_| true), Some(("newer".into(), false)));
+    two.page_shown(Some("older"));
     two.note_level(0.0);
     two.note_level(0.3);
-    assert_eq!(two.newest_open(|_| true), Some(("newer".into(), true)));
-    two.answered_by_voice();
-    assert_eq!(two.newest_open(|id| id == "older"), Some(("older".into(), false)));
-    two.note_level(0.0);
-    assert_eq!(two.newest_open(|id| id == "older"), Some(("older".into(), false)));
-    two.note_level(0.3);
-    assert_eq!(two.newest_open(|id| id == "older"), Some(("older".into(), true)));
+    assert_eq!(two.shown_open(|_| true), Some(("older".into(), true)));
+    two.page_shown(Some("newer"));
+    assert_eq!(two.shown_open(|_| true), Some(("newer".into(), false)), "speech before the newer card was shown does not count");
+    two.page_shown(Some("older"));
+    assert_eq!(two.shown_open(|_| true), Some(("older".into(), false)), "switching back re-arms the guard");
+    two.page_shown(None);
+    assert_eq!(two.shown_open(|_| true), None, "no card shown means no answer target");
+}
+
+#[test]
+fn buffered_audio_and_typed_input_tagged_for_the_old_card_never_approve_the_new_one() {
+    let voice = vconfirm::VoiceState::default();
+    voice.page_shown_with_token(Some("card-a"), Some(10));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-a".into(), false)));
+    // The microphone can hold a one-second unit captured while card A was shown; the page switches to
+    // card B (new token) before that unit arrives, so the old unit must not count for B.
+    voice.page_shown_with_token(Some("card-b"), Some(11));
+    voice.note_level_for(0.3, Some(10));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-b".into(), false)), "speech captured for A never answers B");
+    voice.note_text_with_token(Some(10));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-b".into(), false)), "typed input sent for A never answers B");
+    voice.note_level_for(0.0, Some(11));
+    voice.note_level_for(0.3, Some(11));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-b".into(), true)), "input captured after B was shown counts once");
+    // Switching back to the same card id with a new token re-arms and ignores the previous token's words.
+    voice.page_shown_with_token(Some("card-a"), Some(12));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-a".into(), false)), "switching back re-arms the guard");
+    voice.note_level_for(0.3, Some(11));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-a".into(), false)), "the previous token does not count for the switched-back card");
+    voice.note_level_for(0.3, Some(12));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-a".into(), false)), "speech under the switched-back token still needs quiet after the switch");
+    voice.note_level_for(0.0, Some(12));
+    voice.note_level_for(0.3, Some(12));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-a".into(), true)));
+    voice.note_text_with_token(Some(12));
+    assert_eq!(voice.shown_open(|_| true), Some(("card-a".into(), true)));
 }
 
 fn read_wav_16k(path: &std::path::Path) -> Vec<f32> {
@@ -1237,10 +1372,14 @@ async fn backend_tools_return_results_barge_in_keeps_cards_and_a_spoken_answer_s
     assert_eq!(app.live.confirms.lock().unwrap().pending.len(), 1, "a card ends when it is answered, replaced, at call end or at its timeout");
     assert!(rx.try_recv().is_err(), "barge-in answers nothing");
     assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.barge_in"));
-    // A spoken answer needs user speech that arrived after the card appeared: the model cannot approve its own request.
+    // A spoken answer only applies to the approval card the page reports shown, and only with speech after it.
     let (ok, early) = super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
     assert!(ok && early["status"] == "waiting_for_user", "{early}");
     assert_eq!(app.live.confirms.lock().unwrap().pending.len(), 1);
+    app.live.voice.page_shown(Some(&id));
+    let (ok, early) = super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && early["status"] == "waiting_for_user", "speech before the card was reported shown does not count: {early}");
+    app.live.voice.note_level(0.0); // quiet after the card appeared
     app.live.voice.note_level(0.2); // the user speaks
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
     assert!(ok && spoken["status"] == "declined" && spoken["answered_by"] == "voice", "{spoken}");
@@ -1475,7 +1614,9 @@ async fn hiding_to_tray_stops_live_engine_and_session() {
         poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
         temp_dir: temp, params: json!({}), generation: 3, voice_root: None, voice_id: None,
     });
+    app.live.voice.page_shown(Some("card-window-hide"));
     super::stop_for_window_hide(&app, &handle);
+    assert!(app.live.voice.shown_open(|_| true).is_none(), "a hidden main window has no shown approval card");
     let evs = wait_events_until(&events, std::time::Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
     assert!(evs.iter().any(|e| e["type"] == "live.stopped"), "page is told to close capture: {:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
     assert!(app.live.session.lock().await.is_none(), "session is closed");

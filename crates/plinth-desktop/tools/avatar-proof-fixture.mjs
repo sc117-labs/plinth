@@ -206,6 +206,13 @@ export function avatarProofSeed(cfg) {
       emit('live://event', { type: 'live.stopped' });
       return makeStatus(window.__mockLive.mode);
     },
+    live_stop_choice: (req) => {
+      window.__mockLive.engineRunning = !!req.keep_tasks;
+      window.__mockLive.session = null;
+      window.__mockLive.mode = 'ready';
+      emit('live://event', { type: 'live.stopped' });
+      return makeStatus(window.__mockLive.mode);
+    },
     live_append_audio: () => ({ ok: true }),
     live_send_text: () => ({ ok: true }),
     live_set_typing: () => ({ ok: true }),
@@ -213,6 +220,14 @@ export function avatarProofSeed(cfg) {
     live_confirm: (req) => {
       emit('live://event', { type: 'live.confirm.resolved', id: req.id, status: req.allow ? 'confirmed' : 'declined', reason: 'clicked' });
       return { ok: true };
+    },
+    live_confirm_shown: (req) => {
+      const id = req && req.id || null;
+      if (window.__mockLive) {
+        if (!Array.isArray(window.__mockLive.shownReports)) window.__mockLive.shownReports = [];
+        window.__mockLive.shownReports.push(id);
+      }
+      return { ok: true, shown: id };
     },
     live_history_list: () => {
       if (window.__mockLive.historyMode === 'error') throw msg('live_history_invalid_data');

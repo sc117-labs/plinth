@@ -354,21 +354,23 @@ export function autoPlainBadges(rootEl = document.body) {
   }).observe(rootEl, { childList: true, characterData: true, subtree: true });
 }
 
-/** A yes/no dialog. `body` is HTML built by the caller (escape what you insert). Resolves true only on the explicit button; Esc, the backdrop and Cancel resolve false. */
-export function confirmDialog({ title, body, ok = lz('common.confirm'), cancel = lz('common.cancel'), danger = false }) {
+/** A yes/no dialog. `body` is HTML built by the caller (escape what you insert). Resolves true only on the explicit button; Esc, the backdrop and Cancel resolve false. With `cancelPrimary`, Cancel is the filled default action and OK is the outline alternative (both still keep Cancel focused). */
+export function confirmDialog({ title, body, ok = lz('common.confirm'), cancel = lz('common.cancel'), danger = false, cancelPrimary = false }) {
   const dlg = $('#dlg-confirm');
   $('#dc-t').textContent = title;
   $('#dc-body').innerHTML = body;
   const okb = $('#dc-ok');
+  const cancelb = $('#dc-cancel');
   okb.textContent = ok;
-  okb.className = `btn ${danger ? 'btn-danger' : 'btn-primary'}`;
-  $('#dc-cancel').textContent = cancel;
+  okb.className = `btn ${cancelPrimary ? 'btn-outline' : danger ? 'btn-danger' : 'btn-primary'}`;
+  cancelb.textContent = cancel;
+  cancelb.className = `btn ${cancelPrimary ? 'btn-primary' : 'btn-ghost'}`;
   return new Promise((resolve) => {
     dlg.returnValue = '';
     okb.onclick = () => closeDlg(dlg, 'ok');
     dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true });
     openDlg(dlg);
-    $('#dc-cancel').focus();
+    cancelb.focus();
   });
 }
 

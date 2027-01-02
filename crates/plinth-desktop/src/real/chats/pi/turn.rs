@@ -89,6 +89,10 @@ pub(crate) async fn start(
     let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
     let stop = held.stop.clone();
     let request = held.request.clone();
+    // Register steering before spawning so a line added as soon as this turn starts (even while Pi
+    // is still preparing) is buffered in this channel instead of failing as a finished turn.
+    let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    held.set_steer(steer_tx);
     tokio::spawn(run(
         app.clone(),
         page,
@@ -104,8 +108,40 @@ pub(crate) async fn start(
         stop,
         tools,
         search,
+        steer_rx,
     ));
     Ok(answer)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_steer_line(
+    store: &Arc<ChatStore>,
+    reply: MessageId,
+    runtime: &Arc<PiRuntime>,
+    generation: u64,
+    process: &Arc<PiProcess>,
+    prompt_id: &str,
+    seq_next: &mut i64,
+    line: String,
+) -> bool {
+    // Clear any reuse key left from an earlier finished turn: a later branch from that reply must not
+    // reuse this process carrying instructions outside its saved path.
+    runtime.forget_reusable(generation);
+    // Persist the accepted line in the conversation store before handing it to Pi, so the ordinary chat
+    // record and a later session rebuild both contain the instruction.
+    if on(store, {
+        let line = line.clone();
+        move |s| s.add_steering(reply, &line)
+    })
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    let id = format!("steer-{}-{}", prompt_id, *seq_next);
+    *seq_next += 1;
+    let _ = process.send(json!({ "id": id, "type": "steer", "message": line })).await;
+    true
 }
 
 struct AssistantFinal {
@@ -137,6 +173,7 @@ async fn run(
     mut stop: watch::Receiver<bool>,
     tools: Vec<String>,
     search_initial: Option<search_backend::Config>,
+    mut steer_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
     let started = Instant::now();
     let full_access = own.pi_permission() == PiPermission::Full;
@@ -230,6 +267,8 @@ async fn run(
     let mut tool_rows: HashMap<String, ToolCall> = HashMap::new();
     let mut custom_fail: HashMap<String, String> = HashMap::new();
     let mut seq_next: i64 = 0;
+    let mut steer_closed = false;
+    let mut had_steer = false;
     let changes = &app.chats.changes;
 
     'turn: loop {
@@ -246,6 +285,7 @@ async fn run(
             Event(Option<Value>),
             Stop,
             Deadline,
+            Steer(Option<String>),
         }
         let next = if stopping {
             let left = stop_deadline.unwrap_or_else(Instant::now).saturating_duration_since(Instant::now());
@@ -258,11 +298,24 @@ async fn run(
             tokio::select! {
                 biased;
                 _ = wait_stop(&mut stop) => Next::Stop,
+                line = steer_rx.recv(), if !steer_closed => Next::Steer(line),
                 ev = events.recv() => Next::Event(ev),
             }
         };
         let value = match next {
             Next::Stop => continue,
+            Next::Steer(Some(line)) => {
+                had_steer = true;
+                if !forward_steer_line(&store, reply, &runtime, generation, &process, &prompt_id, &mut seq_next, line).await {
+                    failed = true;
+                    break 'turn;
+                }
+                continue;
+            }
+            Next::Steer(None) => {
+                steer_closed = true;
+                continue;
+            }
             Next::Deadline => {
                 // The abort did not settle inside the grace period: kill the whole tree now.
                 shell_registry.cancel_conversation(conversation);
@@ -506,7 +559,7 @@ async fn run(
                     // immediate press on Allow/Cancel cannot answer "chat_tool_gone".
                     row.status = ToolStatus::Awaiting;
                     update_tool_row(&store, reply, &row).await;
-                    let (tx, rx) = oneshot::channel::<Decision>();
+                    let (tx, mut rx) = oneshot::channel::<Decision>();
                     app.chats.wait_decision(request.clone(), row.seq, DecisionSlot {
                         conversation,
                         remember_allowed,
@@ -527,11 +580,28 @@ async fn run(
                         Stop,
                         Timeout,
                     }
-                    let outcome = tokio::select! {
-                        biased;
-                        _ = wait_stop(&mut stop) => ConfirmWait::Stop,
-                        res = rx => ConfirmWait::Answer(res.ok()),
-                        _ = tokio::time::sleep(confirm_timeout) => ConfirmWait::Timeout,
+                    let confirm_deadline = tokio::time::Instant::now() + confirm_timeout;
+                    let timeout_fut = tokio::time::sleep_until(confirm_deadline);
+                    tokio::pin!(timeout_fut);
+                    let outcome = loop {
+                        tokio::select! {
+                            biased;
+                            _ = wait_stop(&mut stop) => break ConfirmWait::Stop,
+                            res = &mut rx => break ConfirmWait::Answer(res.ok()),
+                            _ = &mut timeout_fut => break ConfirmWait::Timeout,
+                            line = steer_rx.recv(), if !steer_closed => match line {
+                                Some(line) => {
+                                    had_steer = true;
+                                    if !forward_steer_line(&store, reply, &runtime, generation, &process, &prompt_id, &mut seq_next, line).await {
+                                        app.chats.drop_decision(&request, row.seq);
+                                        answer_confirm(&process, id.clone(), false).await;
+                                        failed = true;
+                                        break 'turn;
+                                    }
+                                }
+                                None => steer_closed = true,
+                            },
+                        }
                     };
                     app.chats.drop_decision(&request, row.seq);
                     match outcome {
@@ -692,10 +762,24 @@ async fn run(
                         let proxy = app.settings().proxy;
                         let base = app.chats.search_base_hint();
                         let timeout = app.chats.search_timeout;
-                        let outcome = tokio::select! {
-                            biased;
-                            _ = wait_stop(&mut stop) => None,
-                            res = search_backend::run(&proxy, &config, &req.query, base.as_deref(), timeout) => Some(res),
+                        let search_fut = search_backend::run(&proxy, &config, &req.query, base.as_deref(), timeout);
+                        tokio::pin!(search_fut);
+                        let outcome = loop {
+                            tokio::select! {
+                                biased;
+                                _ = wait_stop(&mut stop) => break None,
+                                res = &mut search_fut => break Some(res),
+                                line = steer_rx.recv(), if !steer_closed => match line {
+                                    Some(line) => {
+                                        had_steer = true;
+                                        if !forward_steer_line(&store, reply, &runtime, generation, &process, &prompt_id, &mut seq_next, line).await {
+                                            failed = true;
+                                            break 'turn;
+                                        }
+                                    }
+                                    None => steer_closed = true,
+                                },
+                            }
                         };
                         let Some(outcome) = outcome else {
                             if let Some(row) = tool_rows.get_mut(&call_id) {
@@ -999,6 +1083,19 @@ async fn run(
         }
     }
 
+    // The receive loop is over (Pi settled or closed): close steering first, then deliver and save any line
+    // that was accepted just before close_steer (already in the channel). After close_steer, steer_pi returns
+    // false, so an addition racing completion is either handled here or rejected, never silently dropped.
+    #[cfg(test)]
+    app.cross_test_gate("pi.after_loop").await;
+    held.close_steer();
+    while let Ok(line) = steer_rx.try_recv() {
+        had_steer = true;
+        if !forward_steer_line(&store, reply, &runtime, generation, &process, &prompt_id, &mut seq_next, line).await {
+            failed = true;
+            break;
+        }
+    }
     let stopped = stopping || *stop.borrow();
     let (status, error) = if stopped {
         (Status::Stopped, None)
@@ -1052,7 +1149,9 @@ async fn run(
         finish_reason,
     )
     .await;
-    if status == Status::Done {
+    // A turn that received steering lines must not leave a reusable process keyed only by the reply's
+    // own path: that key excludes the steering children, so a later edit/branch could reuse old instructions.
+    if status == Status::Done && !had_steer {
         if let Ok(saved) = on(&store, move |s| s.path(conversation, reply)).await {
             let history = session::history_without_prompt(&saved, None);
             let key = session::history_key(&history, &target, &workspace);
@@ -1606,6 +1705,7 @@ async fn finish_turn(
     usage: Option<Value>,
     finish_reason: Option<String>,
 ) -> Option<i64> {
+    held.close_steer();
     let finish_result = Finish {
         status,
         content: Some(content),

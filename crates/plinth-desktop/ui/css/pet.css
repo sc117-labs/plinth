@@ -4,6 +4,12 @@ body { color: #fff; font-family: "Resource Han Rounded", "Segoe UI", system-ui, 
 .pet-root { position: fixed; inset: 0; width: 100%; height: 100%; background: transparent; cursor: grab; touch-action: none; outline: none; }
 .pet-root.is-dragging { cursor: grabbing; }
 .pet-root:focus-visible { outline: 2px solid #fff; outline-offset: -4px; }
+/* Small badge for a pending approval or a failed task; clicking it opens Plinth on that card. */
+.pet-attention { position: fixed; top: 10%; right: 10%; z-index: 4; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 2px solid #1b1b1a; border-radius: 999px; background: #e8dac2; color: #2b2418; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); font: 800 16px/1 "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+.pet-attention[hidden] { display: none; }
+.pet-attention[data-kind="failed"] { background: #e3b1b1; }
+.pet-attention:hover { filter: brightness(1.05); }
+.pet-attention:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .pet-avatar { position: fixed; inset: 0; display: grid; place-items: center; pointer-events: none; }
 .pet-avatar > * { grid-area: 1 / 1; }
 .pet-canvas { image-rendering: pixelated; image-rendering: crisp-edges; display: block; position: relative; z-index: 1; }

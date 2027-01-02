@@ -211,6 +211,11 @@ pub async fn live_stop() -> R<Value> {
 }
 
 #[tauri::command]
+pub async fn live_stop_choice(_req: Value) -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
 pub async fn live_append_audio(_req: Value) -> R<Value> {
     Err(json!({ "code": "live_no_session", "params": {} }).to_string())
 }
@@ -218,6 +223,11 @@ pub async fn live_append_audio(_req: Value) -> R<Value> {
 #[tauri::command]
 pub async fn live_send_text(_req: Value) -> R<Value> {
     Err(json!({ "code": "live_no_session", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_task_line(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_task_line_no_task", "params": {} }).to_string())
 }
 
 #[tauri::command]
@@ -233,6 +243,11 @@ pub async fn live_barge_in() -> R<Value> {
 #[tauri::command]
 pub async fn live_confirm(_req: Value) -> R<Value> {
     Err(json!({ "code": "live_confirmation_expired", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_confirm_shown(_req: Value) -> R<Value> {
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
@@ -333,6 +348,6 @@ pub fn live_agent_draft(_req: Value) -> R<Value> {
 }
 
 #[tauri::command]
-pub fn live_agent_stop() -> R<Value> {
+pub fn live_agent_stop(_req: Option<Value>) -> R<Value> {
     Ok(json!({ "ok": true, "stopped": false }))
 }

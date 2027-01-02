@@ -785,3 +785,34 @@ async fn reused_call_ids_across_rounds_and_image_results_survive_rebuild() {
     assert!(built.contains("image:image/png:iVBORw0KGgo="), "the rebuilt tool result still has its image block: {built}");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+#[tokio::test]
+async fn steering_line_reaches_pi_while_a_tool_confirmation_is_waiting() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-steer-confirm");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let t = rig.send(id, None, version, "TOOLCONFIRM").await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let awaiting = wait_tool(&mut rig, Some("awaiting")).await;
+    let seq = tool_event(&awaiting)["seq"].as_i64().unwrap();
+    assert!(rig.app.chats.steer_pi(id, &request, "确认前改主意".into()), "steering is accepted while an approval waits");
+    timeout(Duration::from_millis(1500), async {
+        loop {
+            if rpc_log(&ws).iter().any(|c| c["type"] == "steer" && c["message"] == "确认前改主意") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steer reaches Pi without waiting for the approval answer");
+    decide(&rig, id, &request, seq, false, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let thread = rig.thread(id).await;
+    assert!(thread.iter().any(|m| m["role"] == "user" && m["content"] == "确认前改主意"), "the steering line is saved in the conversation: {thread:?}");
+    rig.app.chats.close(Leaving::Quit).await;
+}

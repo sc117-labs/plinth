@@ -349,7 +349,7 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
 ## Tools and confirmations
 
 `get_hardware`, `list_local_models`, `search_models`, `list_engines`, `download_model`,
-`deploy_model`, `stop_engine`, `web_search`, `work_task`, `agent_status`, `agent_stop`,
+`deploy_model`, `stop_engine`, `web_search`, `work_task`, `task_add_line`, `agent_status`, `agent_stop`,
 `answer_confirm`, plus `agent_task` only when an external coding agent (Claude Code, Codex, Kiro)
 is connected. Argument objects are validated as untrusted input (known keys only, bounded strings,
 no control characters).
@@ -360,9 +360,17 @@ no control characters).
   model instance, no second model loaded — in the Live working folder and access mode. `ask` keeps
   the Pi approval cards (click or voice `answer_confirm`; writes/edits, shell commands, reads outside
   the folder and web searches ask), `full` starts the Pi conversation in full access and allows
-  those calls once without cards. Ending the Live call cancels a running `work_task` at once: pending
-  approval cards are withdrawn and denied, the Pi turn and its process tree stop, the Live engine is
-  no longer held for it, and no late result is delivered or recorded. Pi is not listed in
+  those calls once without cards. Running task cards show elapsed time and a step count (distinct
+  tool calls); the user can add a line to a running task by typing on its card or by voice
+  (`task_add_line`): Pi receives it immediately through the documented `steer` RPC, an ACP agent gets
+  it as the next prompt after the current turn, and a running `web_search` carries it with the result
+  material without sending another request. Ending the Live call while tasks run asks **让它做完 /
+  Let it finish** or **停掉 / Stop it**, with Stop focused as the default. Unanswered confirmation
+  and approval cards at hang-up are always denied, never allowed. Stop cancels every running task
+  (`work_task`, external coding agents, web searches); Let it finish keeps them running, denies any
+  later approval request instead of showing a new card, and holds the Live engine only while a kept
+  Pi task still needs it, with a visible Stop button on the card and in the top-bar pill. No late
+  result from a stopped task is delivered or recorded. Pi is not listed in
   `agent_task`; asking for Pi or 派 (`match_agent` aliases 派 to Pi) routes to `work_task`. `agent_task`
   stays for Claude Code, Codex and Kiro only when the user explicitly names them; those external
   agent runs keep their existing survive-the-call behaviour.
@@ -371,7 +379,9 @@ no control characters).
   answered by click or voice) and skips the card in `full` access; re-reads the service after the
   card so a provider or key change refuses the call before dispatch; cancels when the call ends.
   The record stores structured sources (title, URL, snippet) while the model gets a URL-free result
-  with an instruction to answer briefly. No page-fetch tool exists in the chat page, so Live has none.
+  with an instruction to answer briefly. A running search is a task card with elapsed time, steps,
+  added lines and Stop; on hang-up it is kept or cancelled by the same choice as Pi tasks. No
+  page-fetch tool exists in the chat page, so Live has none.
 
 - Read-only tools run immediately. The engine/model download also has a one-click button in Live
   settings; the pinned engine release and model files are checked against their SHA-256 pins.
@@ -385,7 +395,7 @@ no control characters).
   stopped. Deploying a model ends the current voice call and can take the Pilot's engine offline;
   stopping the Pilot is either confirmed on the card or explicitly requested, and nothing else on
   the PC is unloaded automatically. The engine stays available for an active Pi task after the call
-  ends until that task finishes.
+  ends until the last task finishes, and the visible Stop control remains available while it does.
 
 ## Verification
 

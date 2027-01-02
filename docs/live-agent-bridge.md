@@ -33,7 +33,10 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
 7. An external coding-agent run belongs to the app, not to the call: ending the call or barging in does not
    stop it, and when the user calls back the recap contains the running or finished task. The Live model's own
    `work_task` run is cancelled by the end of the call together with its pending approval cards and process tree,
-   and nothing from it is delivered or executed afterwards.
+   and nothing from it is delivered or executed afterwards. An explicit hang-up with running tasks asks Let it
+   finish / Stop (default Stop): Stop cancels every active task; Let it finish keeps them running but denies every
+   pending approval at hang-up and refuses any later approval request without showing a new card, so a kept task
+   never obtains permission after the call ended. A kept Pi task holds the Live engine only until it finishes.
 
 ## Safety rules and where they are enforced
 
@@ -42,7 +45,7 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
 | In ask access every message to an agent needs an answer (voice or click); text is editable on the card | only `Hub::click_task` (card answered) and `Hub::start_now` (full access) call `session/prompt`; `agent_task` only calls `Hub::propose_task` in ask access | `nothing_reaches_the_agent_before_the_click...`, `a_click_with_an_edited_text...`, `a_declined_card...` |
 | Ask-first mode set explicitly on every prompt and read back; otherwise nothing is sent | `Hub::apply_access` → `Hub::enforce_ask` (set_mode / set_config_option, then wait for `current_mode_update` / `config_option_update` / response) | `the_session_is_set_to_ask_mode...`, `a_mode_change_the_agent_ignores...`, `an_unconfirmed_mode_change...` |
 | Permission cards offer only allow-once and reject-once; never allow-always, also in full access | `Hub::on_permission` keeps `allow_once` / `reject_once` option ids only | `allow_always_is_never_chosen...`, `reject_selects...`, `full_access_sends_at_once...` |
-| No answer, call end or timeout is never an allow | silence is answered `cancelled`; call end leaves an external agent's request open but denies and withdraws a `work_task` approval at once; agent cards live outside the model's confirmation state | `no_answer_is_never_an_allow`, `call_end_with_a_pending_request...`, `call_end_cancels_a_pi_work_approval_and_the_run_immediately` |
+| No answer, call end or timeout is never an allow | silence is answered `cancelled`; call end denies and withdraws every unanswered approval card (external agents keep running, work_task runs stop); explicit hang-up (keep or stop) also denies later approval requests on a kept task (`kept_after_call`); agent cards live outside the model's confirmation state | `no_answer_is_never_an_allow`, `call_end_denies_a_pending_external_request...`, `call_end_cancels_a_pi_work_approval_and_the_run_immediately`, `keeping_tasks_on_call_end_denies_open_and_later_approvals_but_lets_work_finish`, `explicit_keep_denies_a_pending_external_permission_and_never_allows_it` |
 | Barge-in does not expire a card and does not cancel the run | `live::barge_in` only flushes the reply (`live.barge_in`, `expired: []`) | `backend_tools_return_results_barge_in_keeps_cards...`, `barge_in_never_answers...` |
 | A voice answer needs user speech after the card appeared; each next card needs new speech | `vconfirm::VoiceState` counts speech units (RMS above 0.018, the page's threshold) in `append_audio`; `answer_confirm` without new speech returns `waiting_for_user` | `the_voice_guard_counts_only_speech...`, `answer_confirm_settles_the_newest_card...` |
 | A running task keeps the mode it started with; a refused full mode means ask mode, said on screen and to the model | `RunInner.access` / `fallback`, `Hub::apply_access` | `a_task_keeps_the_mode_it_started_with`, `an_agent_that_refuses_full_access...` |
@@ -112,7 +115,7 @@ through the same tools, cards, events and rules.
 * **Model:** the Live engine's own loaded o5.5 through `POST /v1/chat/completions` on the port Live already uses (the engine build that serves it; probed once per engine process with a one-token request that carries a tool, so a build without the endpoint or without tool support is not used); otherwise the running local model (context at least 8192 and a template with tools); otherwise Pi is listed as not ready with the reason (`note_code`: `pi_not_installed`, `pi_no_model`, `pi_endpoint_missing`, `pi_context_small`, `pi_tools_unsupported`). Pi never runs as plain chat: on the Live engine its tools are never switched off, and a conversation without tools is refused.
 * **Route:** `chats::turn::route_pi` and `chat::open_live` add the Live engine as a loopback target for Pi turns only (the same-process check is the engine's pid and port; the request carries no Plinth capability and no proxy). Ordinary chat keeps `route` and never reaches the Live engine.
 * **Facade:** `chats::live_pi` (`conversation`, `send`, `cancel`, `decide`) makes or reuses one Pi conversation per agent folder (Pi mode, the folder as workspace, tools on), starts the turn through the same `turn::start` as the chat page, so the run is an ordinary saved conversation there. The conversation is created with `pi_permission` set explicitly to `ask` (or `full` when the task starts in full access; `pi_full_default` is never consulted) and read back before every turn; one that does not match the task's mode is neither reused nor run.
-* **Approvals:** a call that waits (`chat://tool`, status `awaiting`) becomes an `agent_permission` card (action `edit` / `execute` / `read` / `fetch`, the diff or the command as detail); the answer (voice or click) goes through `Chats::decide` once, never with "remember"; in full access the call is allowed once at once. Silence for 120 s denies the call. A stop, a call that was answered in the chat page, or the end of the turn closes the card. Call end and barge-in leave it open, as for the ACP agents.
+* **Approvals:** a call that waits (`chat://tool`, status `awaiting`) becomes an `agent_permission` card (action `edit` / `execute` / `read` / `fetch`, the diff or the command as detail); the answer (voice or click) goes through `Chats::decide` once, never with "remember"; in full access the call is allowed once at once. Silence for 120 s denies the call. A stop, a call that was answered in the chat page, or the end of the turn closes the card. Call end denies and withdraws every unanswered approval card; barge-in leaves cards open. `task_add_line` (typed on the card or by voice) sends a steering line to the running Pi turn via `chats::live_pi::steer` / the `steer` RPC.
 * **Install and local Pi:** `live_agent_connect({id: "pi"})` installs Pi's pinned component (the Chat page's own,
   62 MB) when no compatible Pi is already on the PC. Plinth discovers a local `pi` launcher on PATH or in the usual
   npm/pnpm/`~/.pi` folders and reads its version from `--version` (or the npm package beside a `.cmd`/`.bat` shim).
@@ -121,8 +124,9 @@ through the same tools, cards, events and rules.
   cards read Installed with the version, and Connect names what it installs (Pi component) or checks.
 * **Cards:** `agent_task` cards of Pi carry `cloud: false`: the model runs on this PC. **Call end** withdraws any
   pending `agent_permission` card for a `work_task` run, answers the waiting Pi call as denied, cancels the turn
-  and kills its process tree; no completion, delta or approval from that run is delivered after `live.stopped`
-  (`ending_the_call_cancels_*` tests use the real stop path).
+  and kills its process tree unless the explicit hang-up choice was Let it finish; no completion, delta or approval
+  from a stopped run is delivered after `live.stopped` (`ending_the_call_cancels_*` tests use the real stop path).
+  Running task cards show elapsed time, distinct tool-call steps and lines added with `task_add_line`.
 
 ## Coding-assistant cards and conversation record
 

@@ -46,12 +46,6 @@ struct TauriSink {
 
 impl Sink for TauriSink {
     fn live_event(&self, v: Value) {
-        // a card that appears is marked for the voice guard: only speech after it can answer it
-        if v["type"] == "live.confirm.request" {
-            if let (Some(app), Some(id)) = (self.app.upgrade(), v["card"]["id"].as_str()) {
-                app.live.voice.card_shown(id);
-            }
-        }
         let _ = self.handle.emit("live://event", v);
     }
     fn standalone(&self, content: String) {
@@ -208,6 +202,7 @@ pub async fn snapshot_json(app: &Arc<App>) -> Value {
 /// A call started: approvals the agent still waits on are shown again.
 pub fn on_call_start(app: &Arc<App>, handle: &AppHandle) {
     bind(app, handle);
+    app.live.agent.on_call_start();
     app.live.agent.reemit_pending();
 }
 
@@ -215,6 +210,12 @@ pub fn on_call_start(app: &Arc<App>, handle: &AppHandle) {
 pub fn on_call_end(app: &Arc<App>, handle: &AppHandle) {
     bind(app, handle);
     app.live.agent.on_call_end();
+}
+
+/// Explicit hang-up choice: keep running tasks or stop them; unanswered approval cards are always denied.
+pub fn on_call_end_choice(app: &Arc<App>, handle: &AppHandle, keep: bool) {
+    bind(app, handle);
+    app.live.agent.on_call_end_choice(keep);
 }
 
 /// App quit: every agent tree is killed.

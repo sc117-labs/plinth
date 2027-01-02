@@ -277,11 +277,14 @@ pub fn run() {
             live::cmds::live_status,
             live::cmds::live_start,
             live::cmds::live_stop,
+            live::cmds::live_stop_choice,
             live::cmds::live_append_audio,
             live::cmds::live_send_text,
+            live::cmds::live_task_line,
             live::cmds::live_set_typing,
             live::cmds::live_barge_in,
             live::cmds::live_confirm,
+            live::cmds::live_confirm_shown,
             live::cmds::live_component_status,
             live::cmds::live_component_install,
             live::cmds::live_setup_start,
@@ -464,6 +467,12 @@ pub fn run() {
                     _ => {}
                 }
                 return;
+            }
+            if matches!(ev, WindowEvent::Resized(_)) {
+                // Minimizing or hiding the main window removes its approval card from the screen for voice answers.
+                if w.is_minimized().unwrap_or(false) || !w.is_visible().unwrap_or(false) {
+                    window_state.live.voice.page_hidden();
+                }
             }
             if let WindowEvent::CloseRequested { api, .. } = ev {
                 api.prevent_close();

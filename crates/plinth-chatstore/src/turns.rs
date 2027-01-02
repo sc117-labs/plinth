@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::files::Files;
 use crate::model::*;
 use crate::now_ms;
-use crate::store::{insert_conversation, ChatStore};
+use crate::store::{generating, insert_conversation, ChatStore};
 use crate::tree::*;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
@@ -74,6 +74,49 @@ impl ChatStore {
         )?;
         let list = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<MessageId>>>()?;
         Ok(list)
+    }
+
+    /// Persists a steering line accepted while a reply is generating, as a user message on the conversation's
+    /// current leaf after that reply, selected as the new leaf. It is part of the thread and replayed history.
+    pub fn add_steering(&self, reply: MessageId, content: &str) -> Result<MessageId> {
+        text(content)?;
+        if content.trim().is_empty() {
+            return Err(Error::Invalid("an empty message"));
+        }
+        self.lock().write(|tx, _| {
+            let (conversation, _) = generating(tx, reply)?;
+            // The conversation and reply must still be live: a reply deleted while the line waited
+            // cannot receive a visible steering child or become the leaf again.
+            live_conversation(tx, conversation)?;
+            if live_message(tx, conversation, reply)?.role != Role::Assistant {
+                return Err(Error::Invalid("steering belongs to an assistant reply"));
+            }
+            // Anchor to the generating reply and its existing steering messages, not to whatever
+            // branch the user happens to be viewing in another chat pane.
+            let mut parent = reply;
+            loop {
+                let next: Option<MessageId> = tx
+                    .query_row(
+                        "SELECT id FROM messages WHERE conversation_id = ?1 AND parent_id = ?2 AND role = 'user' AND deletion_id IS NULL ORDER BY id DESC LIMIT 1",
+                        params![conversation, parent],
+                        |r| Ok(MessageId(r.get(0)?)),
+                    )
+                    .optional()?;
+                match next {
+                    Some(id) => parent = id,
+                    None => break,
+                }
+            }
+            tx.execute(
+                "INSERT INTO messages (conversation_id, parent_id, role, status, content, created_at, updated_at)
+                 VALUES (?1, ?2, 'user', 'done', ?3, ?4, ?4)",
+                params![conversation, parent, content, now_ms()],
+            )?;
+            let id = MessageId(tx.last_insert_rowid());
+            set_leaf(tx, conversation, Some(id))?;
+            bump(tx, conversation, true)?;
+            Ok(id)
+        })
     }
 
     /// Ends a reply: its final text, how it ended and what it used. Returns the new version of the conversation. A turn that was

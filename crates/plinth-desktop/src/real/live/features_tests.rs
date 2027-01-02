@@ -1074,7 +1074,8 @@ async fn stop_card_is_answered_by_a_spoken_yes_through_answer_confirm() {
     let initial: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
     let initial: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
     assert_eq!(initial["status"], "awaiting_confirmation");
-    // the user says yes after the card appeared; the model answers it with answer_confirm
+    // the page reports this card as shown; the user says yes after it became shown and the model answers it
+    app.live.voice.page_shown(Some(&id));
     app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-answer".into(), "answer_confirm".into(), Some(json!({ "allow": true }))).await;
@@ -1319,6 +1320,8 @@ fn download_key_only_maps_the_live_model_name_or_repo() {
 struct MockSearch {
     calls: Arc<Mutex<Vec<(String, String)>>>,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// When true, a slow search waits here until released (deterministic without long sleeps).
+    hold: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -1354,7 +1357,11 @@ async fn mock_brave_search(
     let query = query_param(&uri, "q").unwrap_or_default();
     st.calls.lock().unwrap().push((token, query.clone()));
     let delay = st.delay_ms.load(Ordering::SeqCst);
-    if delay > 0 && query.contains("slow") {
+    if st.hold.load(Ordering::SeqCst) {
+        while st.hold.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    } else if delay > 0 && query.contains("slow") {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     axum::Json(json!({ "web": { "results": [
@@ -1462,6 +1469,9 @@ async fn live_web_search_asks_first_then_speaks_short_answer_and_records_sources
     assert_eq!(init_content["query"], "富士 X100 固件");
     let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
     let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    let card_id = card["id"].as_str().unwrap().to_string();
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     assert_eq!(card["kind"], "web_search");
     assert_eq!(card["query"], "富士 X100 固件");
     assert_eq!(card["host"], "api.search.brave.com");
@@ -1524,7 +1534,10 @@ async fn live_web_search_declines_without_sending_and_full_access_skips_the_card
     // Ask access: a spoken no sends nothing.
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-no".into(), "web_search".into(), Some(json!({"query": "不要搜索"}))).await;
     assert_eq!(next_ws(&mut rx, "awaiting result").await["type"], "input.tool_result");
-    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_events = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_id = card_events.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": false}))).await;
     assert!(ok && spoken["status"] == "declined", "{spoken}");
@@ -1569,8 +1582,11 @@ async fn live_web_search_refuses_when_the_saved_service_changed_after_the_card()
 
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-change".into(), "web_search".into(), Some(json!({"query": "等待时换密钥"}))).await;
     assert_eq!(next_ws(&mut rx, "awaiting result").await["type"], "input.tool_result");
-    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_events = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_id = card_events.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
     app.chats.search_secrets.set("chat_search_key_brave", new_key).unwrap();
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
     assert!(ok && spoken["status"] == "confirmed", "{spoken}");
@@ -1721,6 +1737,8 @@ async fn live_web_search_without_a_key_names_all_recipients_then_searches_with_b
     assert!(mock.calls.lock().unwrap().is_empty(), "nothing is sent before the user confirms");
     let doc = conversation::get(&app, "conv-search-nokey").unwrap();
     assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending"), "{doc}");
+    app.live.voice.page_shown(Some(card["id"].as_str().unwrap()));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
     assert!(ok && spoken["status"] == "confirmed", "{spoken}");
@@ -1827,13 +1845,16 @@ async fn repeated_identical_live_web_search_keeps_one_pending_record_and_resolve
     search_setup(&app, &base, "BSA-live-repeat-secret-0123456789");
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-a".into(), "web_search".into(), Some(json!({"query": "重复 搜索"}))).await;
     assert_eq!(next_ws(&mut rx, "first awaiting result").await["type"], "input.tool_result");
-    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_events = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_id = card_events.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-b".into(), "web_search".into(), Some(json!({"query": "重复 搜索"}))).await;
     assert_eq!(next_ws(&mut rx, "second awaiting result").await["type"], "input.tool_result");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let doc = conversation::get(&app, "conv-search-repeat").unwrap();
     let pending = doc["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending").count();
     assert_eq!(pending, 1, "the repeated call reuses the card and leaves only one pending history row: {doc}");
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
     assert!(ok && spoken["status"] == "confirmed", "{spoken}");
@@ -1859,4 +1880,549 @@ async fn web_search_from_an_ended_session_creates_no_card_and_sends_no_request()
     assert!(mock.calls.lock().unwrap().is_empty(), "nothing is searched");
     assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search"), "no card is created");
     server.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_task_reports_steps_elapsed_and_accepts_an_added_line() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.delay_ms.store(700, Ordering::SeqCst);
+    mock.hold.store(true, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-task-line").await;
+    search_setup(&app, &base, "BSA-live-task-line-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-line".into(), "web_search".into(), Some(json!({ "query": "slow 搜索" }))).await;
+    });
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["query"] == "slow 搜索" && e["state"] == "running")
+    }).await;
+    let task = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow 搜索").expect("running web task card event");
+    let task_id = task["id"].as_str().unwrap().to_string();
+    assert!(task_id.starts_with("web-"), "the card uses a host-generated task id: {task}");
+    assert_eq!(task["call_id"], "call-line", "the card still knows the requesting tool call: {task}");
+    assert!(task["started_ms"].as_u64().is_some_and(|ms| ms > 0), "the card has a start time for elapsed: {task}");
+    assert_eq!(task["steps"], 1, "a running search has one step: {task}");
+
+    // The voice tool sees the running search id in agent_status and task_add_line reaches that named task.
+    let (ok, status) = super::super::agent::tool::run_tool(&app, "agent_status", Some(&json!({}))).await;
+    assert!(ok && status["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"].as_str() == Some(task_id.as_str()) && t["query"] == "slow 搜索" && t["state"] == "running")), "agent_status lists the running web task id: {status}");
+    super::super::agent::tool::handle_tool(app.clone(), handle.clone(), 1, "call-add-line".into(), "task_add_line".into(), Some(json!({ "task": task_id, "line": "只看第一条结果" }))).await;
+    let added = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_id.as_str()) && e["notes"].as_array().is_some_and(|n| n.iter().any(|x| x == "只看第一条结果")))
+    }).await;
+    assert!(added.iter().any(|e| e["type"] == "live.web.status" && e["steps"] == 1), "the added line does not add a search step");
+    let added_result = loop {
+        let v = next_ws(&mut rx, "task_add_line result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-add-line" { break v; }
+    };
+    let added_content: Value = serde_json::from_str(added_result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(added_content["status"], "added", "{added_content}");
+    assert_eq!(added_content["notes"], json!(["只看第一条结果"]));
+    mock.hold.store(false, Ordering::SeqCst);
+
+    search.await.unwrap();
+    let result = loop {
+        let v = next_ws(&mut rx, "search result after added line").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-line" { break v; }
+    };
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "ok", "{content}");
+    assert_eq!(content["notes"], json!(["只看第一条结果"]), "the added line travels with the result material");
+    assert!(content["message"].as_str().unwrap().contains("用户补充：只看第一条结果"), "{content}");
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true)
+    }).await;
+    let done = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_id.as_str()) && e["state"] == "done")
+    }).await;
+    let rec_ev = done.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "web_search").unwrap();
+    assert_eq!(rec_ev["summary"]["notes"], json!(["只看第一条结果"]));
+    assert_eq!(mock.calls.lock().unwrap().len(), 1, "adding a line never sends another search request");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
+    // Keep: the search finishes and records its sources after the call ended.
+    let (base, mock, server) = serve_mock_search().await;
+    mock.hold.store(true, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-keep").await;
+    search_setup(&app, &base, "BSA-live-keep-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-keep".into(), "web_search".into(), Some(json!({ "query": "slow keep 搜索" }))).await;
+    });
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["query"] == "slow keep 搜索" && e["state"] == "running")
+    }).await;
+    let keep_id = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow keep 搜索").unwrap()["id"].as_str().unwrap().to_string();
+    let status = crate::real::live::stop_with_choice(&app, &handle, true).await;
+    assert!(app.live.session.lock().await.is_none(), "the call ended");
+    assert!(status["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"].as_str() == Some(keep_id.as_str()) && t["state"] == "running")), "the running web task stays on the card: {status}");
+    // Starting a new call replaces the dead session and runs the implicit cleanup: a kept search must survive it.
+    crate::real::live::cancel_call_work(&app, &handle, "session_replaced");
+    mock.hold.store(false, Ordering::SeqCst);
+    let done = wait_events_until(&events, Duration::from_secs(6), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(keep_id.as_str()) && e["state"] == "done")
+    }).await;
+    assert!(done.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(keep_id.as_str()) && e["state"] == "done"), "kept search finishes: {done:?}");
+    assert!(!done.iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-keep"), "a kept search finishing after the call ended does not emit a tool result into a later call: {done:?}");
+    search.await.unwrap();
+    let doc = conversation::get(&app, "conv-search-keep").unwrap();
+    let rec: Value = serde_json::from_str(doc["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("kept search record")["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec["query"], "slow keep 搜索");
+    let mut delivered = Vec::new();
+    while let Ok(text) = rx.try_recv() {
+        delivered.push(text);
+    }
+    assert!(!delivered.iter().any(|m| m.contains("input.tool_result") || m.contains("input.standalone_event")), "nothing is delivered to the ended call: {delivered:?}");
+    let after = crate::real::live::status(&app).await;
+    assert!(after["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"].as_str() == Some(keep_id.as_str()) && t["state"] == "done")), "reload shows the finished kept task: {after}");
+    server.abort();
+
+    // Stop: the default choice cancels the running search and records it as cancelled.
+    let (base, mock, server) = serve_mock_search().await;
+    mock.hold.store(true, Ordering::SeqCst);
+    let (app, handle, events, _rx) = live_search_test_app("conv-search-stop").await;
+    search_setup(&app, &base, "BSA-live-stop-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-stop".into(), "web_search".into(), Some(json!({ "query": "slow stop 搜索" }))).await;
+    });
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["query"] == "slow stop 搜索" && e["state"] == "running")
+    }).await;
+    let stop_id = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow stop 搜索").unwrap()["id"].as_str().unwrap().to_string();
+    crate::real::live::stop_with_choice(&app, &handle, false).await;
+    let cancelled = wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(stop_id.as_str()) && e["state"] == "cancelled")
+    }).await;
+    assert!(cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(stop_id.as_str()) && e["state"] == "cancelled"), "default Stop cancels the web search: {cancelled:?}");
+    mock.hold.store(false, Ordering::SeqCst);
+    search.await.unwrap();
+    let doc = conversation::get(&app, "conv-search-stop").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "cancelled"), "the stopped search is recorded cancelled: {doc}");
+    assert!(!doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok"), "a stopped search is not recorded as ok");
+    assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some(&stop_id), "太晚了").await.unwrap_err(), "no_running_task");
+    server.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_one_web_task_card_leaves_another_search_running() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.hold.store(true, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-web-stop-one").await;
+    search_setup(&app, &base, "BSA-live-stop-one-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let mut searches = Vec::new();
+    for id in ["call-web-a", "call-web-b"] {
+        let (app2, handle2) = (app.clone(), handle.clone());
+        let call_id = id.to_string();
+        let query = format!("slow {id} 搜索");
+        searches.push(tokio::spawn(async move {
+            tools::handle_tool_call(app2, handle2, 1, call_id, "web_search".into(), Some(json!({ "query": query }))).await;
+        }));
+    }
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        ["call-web-a", "call-web-b"].iter().all(|id| evs.iter().any(|e| e["type"] == "live.web.status" && e["call_id"] == *id && e["state"] == "running"))
+    }).await;
+    let task_a = running.iter().find(|e| e["type"] == "live.web.status" && e["call_id"] == "call-web-a").unwrap()["id"].as_str().unwrap().to_string();
+    let task_b = running.iter().find(|e| e["type"] == "live.web.status" && e["call_id"] == "call-web-b").unwrap()["id"].as_str().unwrap().to_string();
+    assert_ne!(task_a, task_b, "each search gets its own card id");
+    assert!(crate::real::live::stop_task(&app, Some(&handle), Some(&task_a)).await, "the card id matches the first search");
+    // Wait for both the cancelled card and the matching tool-result event: the result is emitted
+    // after an awaited send, so checking only the card event would race the tool-result event.
+    let cancelled = wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_a.as_str()) && e["state"] == "cancelled")
+            && evs.iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-web-a" && e["ok"] == false && e["summary"]["status"] == "cancelled")
+    }).await;
+    assert!(cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_a.as_str()) && e["state"] == "cancelled"));
+    assert!(cancelled.iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-web-a" && e["ok"] == false && e["summary"]["status"] == "cancelled"), "stopping a live full-access search emits the matching tool-result event: {cancelled:?}");
+    let stopped_result = loop {
+        let v = next_ws(&mut rx, "stopped full-access search result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-web-a" { break v; }
+    };
+    let stopped_content: Value = serde_json::from_str(stopped_result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(stopped_content["status"], "cancelled", "the live model is told its search was stopped: {stopped_content}");
+    assert!(!cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_b.as_str()) && matches!(e["state"].as_str(), Some("cancelled" | "done"))), "the other search keeps running: {cancelled:?}");
+    assert!(crate::real::live::stop_task(&app, Some(&handle), Some(&task_b)).await, "the second card stops its own search");
+    wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_b.as_str()) && e["state"] == "cancelled")
+    }).await;
+    for s in searches {
+        s.await.unwrap();
+    }
+    server.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_search_confirmation_expired_by_hang_up_can_never_take_effect() {
+    let (base, mock, server) = serve_mock_search().await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-expired-hangup").await;
+    search_setup(&app, &base, "BSA-live-expired-hangup-secret-0123456789");
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-expired".into(), "web_search".into(), Some(json!({ "query": "撤销后的搜索" }))).await;
+    let initial = next_ws(&mut rx, "awaiting confirmation result").await;
+    assert_eq!(initial["type"], "input.tool_result");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")
+    }).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
+
+    // Hang-up (Let it finish or Stop) expires every Live confirmation card.
+    crate::real::live::stop_with_choice(&app, &handle, true).await;
+    wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card.as_str() && e["status"] == "expired")
+    }).await;
+    // A stale click or voice answer for that revoked card is refused and never starts a search.
+    let err = tools::confirm(&app, &handle, &card, true, false).await.unwrap_err();
+    assert!(err.contains("live_confirmation_expired"), "the revoked card is expired: {err}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "an expired confirmation can never send a search after hang-up");
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card.as_str() && e["status"] == "confirmed"), "the revoked card never becomes confirmed");
+    let doc = conversation::get(&app, "conv-search-expired-hangup").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "expired"), "the record keeps the card expired: {doc}");
+    server.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reused_tool_call_id_never_overwrites_a_previous_search_card() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.hold.store(true, Ordering::SeqCst);
+    let (app, handle, events, _rx) = live_search_test_app("conv-web-reuse-id").await;
+    search_setup(&app, &base, "BSA-live-reuse-id-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let mut searches = Vec::new();
+    for query in ["slow 第一张", "slow 第二张"] {
+        let (app2, handle2) = (app.clone(), handle.clone());
+        searches.push(tokio::spawn(async move {
+            tools::handle_tool_call(app2, handle2, 1, "same-call-id".into(), "web_search".into(), Some(json!({ "query": query }))).await;
+        }));
+    }
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        ["slow 第一张", "slow 第二张"].iter().all(|q| evs.iter().any(|e| e["type"] == "live.web.status" && e["query"] == *q && e["state"] == "running"))
+    }).await;
+    let first = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow 第一张").unwrap();
+    let second = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow 第二张").unwrap();
+    assert_eq!(first["call_id"], "same-call-id");
+    assert_eq!(second["call_id"], "same-call-id");
+    assert_ne!(first["id"], second["id"], "reusing a session tool_call_id gets a distinct host card id");
+    let first_id = first["id"].as_str().unwrap().to_string();
+    let second_id = second["id"].as_str().unwrap().to_string();
+    assert!(crate::real::live::stop_task(&app, Some(&handle), Some(&first_id)).await);
+    let cancelled = wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(first_id.as_str()) && e["state"] == "cancelled")
+    }).await;
+    assert!(!cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(second_id.as_str()) && matches!(e["state"].as_str(), Some("cancelled" | "done"))), "the older card's stop cannot stop the second search: {cancelled:?}");
+    assert!(crate::real::live::stop_task(&app, Some(&handle), Some(&second_id)).await);
+    wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(second_id.as_str()) && e["state"] == "cancelled")
+    }).await;
+    mock.hold.store(false, Ordering::SeqCst);
+    for s in searches { s.await.unwrap(); }
+    server.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_added_line_overflow_is_rejected_and_all_accepted_notes_delivered() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.hold.store(true, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-web-notes-overflow").await;
+    search_setup(&app, &base, "BSA-live-notes-overflow-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-notes".into(), "web_search".into(), Some(json!({ "query": "slow notes 搜索" }))).await;
+    });
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["query"] == "slow notes 搜索" && e["state"] == "running")
+    }).await;
+    let task_id = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow notes 搜索").unwrap()["id"].as_str().unwrap().to_string();
+    let too_long = "长".repeat(301);
+    assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), &too_long).await.unwrap_err(), "note_too_long", "a line over the accepted limit is rejected, never silently truncated");
+    for i in 1..=8 {
+        let res = crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), &format!("note {i}")).await.unwrap();
+        assert_eq!(res["status"], "added");
+    }
+    assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), "note 9").await.unwrap_err(), "too_many_lines", "overflow is rejected instead of dropping an accepted note");
+    mock.hold.store(false, Ordering::SeqCst);
+    search.await.unwrap();
+    let result = loop {
+        let v = next_ws(&mut rx, "search result after notes").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-notes" { break v; }
+    };
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["notes"].as_array().unwrap().len(), 8, "all accepted notes travel with the result: {content}");
+    assert_eq!(content["notes"][0], "note 1");
+    assert_eq!(content["notes"][7], "note 8");
+    assert!(!content["notes"].to_string().contains("长长长"), "the rejected long line is not part of the result");
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_id.as_str()) && e["state"] == "done")
+    }).await;
+    let doc = conversation::get(&app, "conv-web-notes-overflow").unwrap();
+    let rec: Value = serde_json::from_str(doc["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("search record")["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec["notes"].as_array().unwrap().len(), 8);
+    server.abort();
+}
+
+fn synthetic_pending(app: &Arc<App>, id: &str, kind: &str, card: Value) {
+    let mut st = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
+    let generation = st.generation;
+    st.pending.insert(id.into(), tools::PendingConfirm {
+        id: id.into(),
+        generation,
+        kind: kind.into(),
+        tool_call_ids: Vec::new(),
+        signature: id.into(),
+        card,
+        payload: json!({}),
+        session: None,
+        search: None,
+    });
+}
+
+fn pending_ids(app: &Arc<App>) -> Vec<String> {
+    let mut ids: Vec<String> = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner()).pending.keys().cloned().collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answer_confirm_resolves_the_reported_shown_card_never_the_newest_hidden_one() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    synthetic_pending(&app, "confirm-old", "web_search", json!({ "id": "confirm-old", "kind": "web_search", "query": "旧卡搜索", "host": "api.search.brave.com", "requires_click": true }));
+    synthetic_pending(&app, "confirm-new", "deploy", json!({ "id": "confirm-new", "kind": "deploy", "model": { "name": "Hidden Model", "say": "Hidden Model" }, "params": { "context_length": 8192, "preset": "balanced" }, "requires_click": true }));
+    // The older card is the one on screen; speech happened while it is shown.
+    app.live.voice.page_shown(Some("confirm-old"));
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-new"], "the shown older card is answered; the newer hidden card is untouched");
+    let resolved = events.lock().unwrap().iter().find(|e| e["type"] == "live.confirm.resolved").cloned().expect("resolved event");
+    assert_eq!(resolved["id"], "confirm-old", "{resolved}");
+    // The newer card only becomes answerable after it is reported shown and the user speaks again.
+    app.live.voice.page_shown(Some("confirm-new"));
+    let (_, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert_eq!(r["status"], "waiting_for_user", "old speech/answer do not approve the newly shown card: {r}");
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert!(pending_ids(&app).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delayed_model_answer_for_an_older_card_never_settles_the_new_shown_card() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-a", "download_model", json!({ "id": "confirm-a", "kind": "download_model", "model": { "name": "Model A" }, "bytes": 1000000000u64, "requires_click": true }));
+    synthetic_pending(&app, "confirm-b", "stop_engine", json!({ "id": "confirm-b", "kind": "stop_engine", "target": "instance", "model": { "name": "Model B" }, "requires_click": true }));
+    // The page reports A and the user says yes to A; the model starts generating its answer.
+    app.live.voice.page_shown_with_token(Some("confirm-a"), Some(10));
+    app.live.voice.note_level_for(0.0, Some(10));
+    app.live.voice.note_level_for(0.3, Some(10));
+    // Before that answer arrives the page switches to B and the user speaks to B (say no).
+    app.live.voice.page_shown_with_token(Some("confirm-b"), Some(11));
+    app.live.voice.note_level_for(0.0, Some(11));
+    app.live.voice.note_level_for(0.3, Some(11));
+    // A's delayed answer names card A and must not approve B, even though B has fresh speech.
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-a" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "an answer naming the older card is refused: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a", "confirm-b"], "neither card was approved or denied by the delayed answer");
+    // Missing card is also refused for tokenized page reports (real UI).
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "a tokenized shown card requires its card id: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a", "confirm-b"]);
+    // B's own answer with card B works once the user answered B.
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false, "card": "confirm-b" }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"], "only the card named by the fresh answer is settled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn speech_crossing_a_card_switch_never_approves_the_new_shown_card() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-x", "web_search", json!({ "id": "confirm-x", "kind": "web_search", "query": "旧卡", "host": "api.search.brave.com" }));
+    synthetic_pending(&app, "confirm-y", "web_search", json!({ "id": "confirm-y", "kind": "web_search", "query": "新卡", "host": "api.search.brave.com" }));
+    // The user says yes to X after X appears.
+    app.live.voice.page_shown_with_token(Some("confirm-x"), Some(10));
+    app.live.voice.note_level_for(0.0, Some(10));
+    app.live.voice.note_level_for(0.3, Some(10));
+    assert_eq!(app.live.voice.shown_open_for_answer(|_| true), Some(("confirm-x".into(), true, true)));
+    // X resolves on its own (timeout/run end/renewal), the deck advances to Y, and the tail of the same
+    // sentence lands in units tagged with Y's token.
+    app.live.voice.page_shown_with_token(Some("confirm-y"), Some(11));
+    app.live.voice.note_level_for(0.3, Some(11));
+    assert_eq!(app.live.voice.shown_open_for_answer(|_| true), Some(("confirm-y".into(), false, true)), "speech already in progress at the switch does not count for Y");
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "the tail of the sentence said for X leaves Y pending: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x", "confirm-y"], "nothing was approved by the crossing utterance");
+    // Still talking with no quiet since the switch: still not counted.
+    app.live.voice.note_level_for(0.3, Some(11));
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "ongoing speech without quiet leaves Y pending: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x", "confirm-y"]);
+    // The user stops; a quiet unit is observed, but no yes after it yet: Y stays pending.
+    app.live.voice.note_level_for(0.0, Some(11));
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "quiet alone does not approve Y: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x", "confirm-y"]);
+    // A fresh yes after the quiet unit counts for Y.
+    app.live.voice.note_level_for(0.3, Some(11));
+    assert_eq!(app.live.voice.shown_open_for_answer(|_| true), Some(("confirm-y".into(), true, true)));
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x"], "only Y is settled by the fresh answer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_the_shown_approval_after_speaking_rearms_the_guard() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-a", "download_model", json!({ "id": "confirm-a", "kind": "download_model", "model": { "name": "Model A" }, "bytes": 1000000000u64, "requires_click": true }));
+    synthetic_pending(&app, "confirm-b", "stop_engine", json!({ "id": "confirm-b", "kind": "stop_engine", "target": "instance", "model": { "name": "Model B" }, "requires_click": true }));
+    app.live.voice.page_shown(Some("confirm-a"));
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    app.live.voice.page_shown(Some("confirm-b")); // switch after speaking
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "speech from before the switch cannot answer the newly shown card: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a", "confirm-b"]);
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"], "the newly shown card B is answered, not A");
+    // Switching back re-arms the guard again.
+    app.live.voice.page_shown(Some("confirm-a"));
+    let (_, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert_eq!(r["status"], "waiting_for_user", "switching back to A needs a fresh answer: {r}");
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert!(pending_ids(&app).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reported_shown_card_returns_waiting_for_user_and_approves_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-a", "download_model", json!({ "id": "confirm-a", "kind": "download_model", "model": { "name": "Model A" }, "requires_click": true }));
+    // No page report yet, even with speech: approve nothing, never fall back to newest.
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"]);
+    // A stale id (not open) is also not a shown approval.
+    app.live.voice.page_shown(Some("confirm-gone"));
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"]);
+    // Showing the card re-arms: speech from before it was shown does not count; then hiding it clears the target.
+    app.live.voice.page_shown(Some("confirm-a"));
+    let (_, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert_eq!(r["status"], "waiting_for_user", "speech before the report cannot approve it: {r}");
+    app.live.voice.page_shown(None);
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "hidden/no shown card approves nothing: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answer_confirm_shared_path_handles_download_deploy_stop_and_web_search_cards() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    let cards = [
+        ("confirm-dl", "download_model", json!({ "id": "confirm-dl", "kind": "download_model", "model": { "name": "Downloaded Model" }, "bytes": 1000000000u64 })),
+        ("confirm-deploy", "deploy", json!({ "id": "confirm-deploy", "kind": "deploy", "model": { "name": "Deployed Model" }, "params": { "context_length": 8192, "preset": "balanced" } })),
+        ("confirm-stop", "stop_engine", json!({ "id": "confirm-stop", "kind": "stop_engine", "target": "instance", "model": { "name": "Stopped Model" } })),
+        ("confirm-web", "web_search", json!({ "id": "confirm-web", "kind": "web_search", "query": "shared path", "host": "api.search.brave.com" })),
+    ];
+    for (id, kind, card) in cards {
+        synthetic_pending(&app, id, kind, card);
+        app.live.voice.page_shown(Some(id));
+        app.live.voice.note_level(0.0);
+        app.live.voice.note_level(0.3);
+        let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+        assert!(ok && r["status"] == "declined", "{kind}: {r}");
+        assert!(!pending_ids(&app).iter().any(|p| p == id), "{kind} card was resolved by the shared shown-card path");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn report_shown_prompts_the_model_with_only_the_shown_card_description() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-voice-prompt".into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    synthetic_pending(&app, "confirm-old", "web_search", json!({ "id": "confirm-old", "kind": "web_search", "query": "旧卡搜索", "host": "api.search.brave.com" }));
+    synthetic_pending(&app, "confirm-new", "download_model", json!({ "id": "confirm-new", "kind": "download_model", "model": { "name": "Hidden Model" }, "bytes": 1000000000u64 }));
+    // Showing the old card prompts only about the old card.
+    super::super::vconfirm::report_shown(&app, Some("confirm-old")).await;
+    let first = next_ws(&mut rx, "prompt for the shown old card").await;
+    let first_text = first["content"].as_str().unwrap_or("");
+    assert_eq!(first["type"], "input.standalone_event");
+    assert!(first_text.contains("旧卡搜索") && first_text.contains("联网搜索"), "{first_text}");
+    assert!(first_text.contains("confirm-old") && first_text.contains("card"), "the shown prompt carries the card id for answer_confirm: {first_text}");
+    assert!(!first_text.contains("Hidden Model"), "the hidden newer card is not described or offered for voice approval: {first_text}");
+    // Repeating the same report sends no duplicate prompt; switching prompts about the newly shown card only.
+    super::super::vconfirm::report_shown(&app, Some("confirm-old")).await;
+    assert!(rx.try_recv().is_err(), "a repeated shown report does not prompt again");
+    super::super::vconfirm::report_shown(&app, Some("confirm-new")).await;
+    let second = next_ws(&mut rx, "prompt for the newly shown card").await;
+    let second_text = second["content"].as_str().unwrap_or("");
+    assert!(second_text.contains("Hidden Model") && second_text.contains("下载"), "{second_text}");
+    assert!(second_text.contains("confirm-new"), "the new shown prompt carries the new card id: {second_text}");
+    assert!(!second_text.contains("旧卡搜索"), "{second_text}");
+    // Clearing the shown card sends no spoken prompt.
+    super::super::vconfirm::report_shown(&app, None).await;
+    assert!(rx.try_recv().is_err(), "hiding the card prompts nothing");
+    // A new token for the same card (page re-report after a reduced modal, renewal's replacement model)
+    // prompts again with the card id; repeating the same token does not.
+    super::super::vconfirm::report_shown_with_token(&app, Some("confirm-old"), Some(7)).await;
+    let token_prompt = next_ws(&mut rx, "token card prompt").await;
+    assert!(token_prompt["content"].as_str().unwrap_or("").contains("confirm-old"));
+    super::super::vconfirm::report_shown_with_token(&app, Some("confirm-old"), Some(8)).await;
+    let renewed_prompt = next_ws(&mut rx, "renewed model prompt for the same card").await;
+    assert!(renewed_prompt["content"].as_str().unwrap_or("").contains("confirm-old") && renewed_prompt["content"].as_str().unwrap_or("").contains("card"));
+    super::super::vconfirm::report_shown_with_token(&app, Some("confirm-old"), Some(8)).await;
+    assert!(rx.try_recv().is_err(), "the same card and token do not prompt twice");
 }

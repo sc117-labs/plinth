@@ -404,8 +404,13 @@ pub async fn pet_drag(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn pet_show_main(app: AppHandle) -> Value {
+pub async fn pet_show_main(app: AppHandle, req: Option<Value>) -> Value {
     crate::show_window_rt(&app);
+    // Clicking the pet's attention badge names the card to show ("confirm:<id>", "run:<id>", "web:<id>").
+    if let Some(card) = req.as_ref().and_then(|r| r.get("card")).and_then(Value::as_str).map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control)) {
+        let _ = app.emit("pet://show-card", json!({ "card": card }));
+    }
     json!({ "ok": true })
 }
 

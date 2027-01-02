@@ -6,12 +6,15 @@
 //! record or logs.
 
 use super::super::chats::{self, search as search_backend};
-use super::super::state::App;
+use super::super::state::{now_ms, App};
 use super::agent::defs::Access;
 use super::tools::{self, PendingConfirm, SessionTarget};
 use super::conversation;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tauri::AppHandle;
 
@@ -24,6 +27,9 @@ const MAX_TITLE_CHARS: usize = 200;
 /// model); a source whose URL is absurdly long is dropped instead.
 const MAX_URL_CHARS: usize = 2048;
 const MAX_SNIPPET_CHARS: usize = 500;
+/// Maximum accepted line added to a web search; accepted lines are delivered in full to the model
+/// and stored record (longer submissions are rejected rather than silently shortened).
+const MAX_NOTE_CHARS: usize = 300;
 
 fn cap_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -71,15 +77,234 @@ pub(crate) fn parse_sources(text: &str) -> Vec<Value> {
     out
 }
 
+/// One web_search task as the Live page and the task-line feature see it.
+#[derive(Clone)]
+pub struct WebTask {
+    /// Host-generated unique card id (independent of any session's tool_call_id, which may repeat).
+    pub id: String,
+    /// The Live session tool_call_id this search answers.
+    pub call_id: String,
+    pub query: String,
+    pub host: String,
+    pub conversation_id: Option<String>,
+    pub started_ms: u64,
+    pub steps: u64,
+    pub state: String,
+    /// True once the result snapshot has been captured or the task has finished: no more lines are accepted.
+    closed: bool,
+    pub notes: Vec<String>,
+    pub keep: Arc<AtomicBool>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+fn task_json(t: &WebTask) -> Value {
+    json!({
+        "type": "live.web.status",
+        "id": t.id,
+        "call_id": t.call_id,
+        "query": t.query,
+        "host": t.host,
+        "conversation_id": t.conversation_id,
+        "started_ms": t.started_ms,
+        "steps": t.steps,
+        "state": t.state,
+        "notes": t.notes,
+    })
+}
+
+fn emit_task(handle: Option<&AppHandle>, task: &WebTask) {
+    if let Some(h) = handle {
+        tools::emit_live(h, task_json(task));
+    }
+}
+
+fn prune_tasks(map: &mut std::collections::HashMap<String, WebTask>) {
+    while map.len() > 8 {
+        let Some(old) = map.iter().filter(|(_, t)| t.state != "running").min_by_key(|(_, t)| t.started_ms).map(|(id, _)| id.clone()) else { break };
+        map.remove(&old);
+    }
+}
+
+fn start_task(app: &Arc<App>, handle: &AppHandle, call_id: &str, query: &str, host: &str, conversation_id: Option<&str>) -> WebTask {
+    let id = format!("web-{}", app.seq.fetch_add(1, Ordering::SeqCst));
+    let task = WebTask {
+        id: id.clone(),
+        call_id: call_id.to_string(),
+        query: query.to_string(),
+        host: host.to_string(),
+        conversation_id: conversation_id.map(str::to_string),
+        started_ms: now_ms(),
+        steps: 1,
+        state: "running".into(),
+        closed: false,
+        notes: Vec::new(),
+        keep: Arc::new(AtomicBool::new(false)),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    {
+        let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        map.insert(id, task.clone());
+        prune_tasks(&mut map);
+    }
+    emit_task(Some(handle), &task);
+    task
+}
+
+fn finish_task(app: &Arc<App>, handle: &AppHandle, id: &str, state: &str) {
+    let task = {
+        let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(t) = map.get_mut(id) else { return; };
+        t.closed = true;
+        t.state = state.to_string();
+        t.clone()
+    };
+    emit_task(Some(handle), &task);
+}
+
+/// Atomically closes additions to a running search and captures its final notes under the task-map
+/// lock: a line racing finalization is either part of this snapshot or rejected as no longer running.
+fn close_task_notes(app: &Arc<App>, id: &str) -> Vec<String> {
+    let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(t) = map.get_mut(id) else { return Vec::new(); };
+    t.closed = true;
+    t.notes.clone()
+}
+
+/// Adds a line to the running web_search task (by id, else the latest running one). The line is delivered
+/// with the result material; it never changes the search query or sends another network request.
+pub async fn add_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Option<&str>, line: &str) -> Result<Value, String> {
+    let task = {
+        let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        let target = match task_id {
+            Some(id) => map.get_mut(id).filter(|t| t.state == "running" && !t.closed),
+            None => map.values_mut().filter(|t| t.state == "running" && !t.closed).max_by_key(|t| t.started_ms),
+        };
+        let Some(t) = target else { return Err("no_running_task".into()); };
+        if t.cancel.load(Ordering::SeqCst) {
+            return Err("task_stopping".into());
+        }
+        if line.chars().count() > MAX_NOTE_CHARS {
+            return Err("note_too_long".into());
+        }
+        // Every accepted line must reach the search result material; reject overflow instead of dropping an accepted line.
+        if t.notes.len() >= 8 {
+            return Err("too_many_lines".into());
+        }
+        t.notes.push(line.to_string());
+        t.clone()
+    };
+    emit_task(handle, &task);
+    Ok(json!({
+        "status": "added",
+        "task_id": task.id,
+        "line": line,
+        "steps": task.steps,
+        "notes": task.notes,
+        "message": "已把这句话加给正在运行的联网搜索任务，不要另开任务。",
+    }))
+}
+
+/// Stops every in-flight web search (the default Stop / disconnect path). Pending search cards are
+/// expired separately by expire_confirmations; searches already running see `cancel` and record cancelled.
+pub fn cancel_running(app: &Arc<App>, _handle: Option<&AppHandle>, include_kept: bool) -> usize {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let mut n = 0;
+    for t in map.values().filter(|t| t.state == "running") {
+        if !include_kept && t.keep.load(Ordering::SeqCst) {
+            continue;
+        }
+        t.cancel.store(true, Ordering::SeqCst);
+        n += 1;
+    }
+    n
+}
+
+/// Stops one specific running web search by its card id; unrelated tasks keep running.
+pub fn cancel_task(app: &Arc<App>, _handle: Option<&AppHandle>, id: &str) -> bool {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(t) = map.get(id).filter(|t| t.state == "running") else { return false; };
+    t.cancel.store(true, Ordering::SeqCst);
+    true
+}
+
+/// Keeps in-flight web searches running after the call ends (keep-tasks hang-up): they finish and record
+/// their sources, but the result is not delivered to the ended call.
+pub fn keep_running(app: &Arc<App>) {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    for t in map.values().filter(|t| t.state == "running") {
+        t.keep.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn has_running(app: &Arc<App>) -> bool {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    map.values().any(|t| t.state == "running")
+}
+
+/// Running and recent web tasks as the voice model sees them for task_add_line targeting.
+pub fn model_tasks(app: &Arc<App>) -> Vec<Value> {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list: Vec<WebTask> = map.values().cloned().collect();
+    list.sort_by_key(|t| t.started_ms);
+    list.into_iter().map(|t| json!({
+        "id": t.id,
+        "query": t.query.chars().take(160).collect::<String>(),
+        "state": t.state,
+        "steps": t.steps,
+        "added_lines": t.notes.iter().take(2).cloned().collect::<Vec<_>>(),
+    })).collect()
+}
+
+/// Running and recent web tasks for live_status / page reload.
+pub fn snapshot_json(app: &Arc<App>) -> Value {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list: Vec<WebTask> = map.values().cloned().collect();
+    list.sort_by_key(|t| t.started_ms);
+    Value::Array(list.into_iter().map(|t| {
+        let mut v = task_json(&t);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("type");
+        }
+        v
+    }).collect())
+}
+
 enum Outcome {
     Ok { text: String, sources: Vec<Value> },
     Failed { message: String, log: String },
     Cancelled,
 }
 
-async fn wait_session_gone(app: &Arc<App>, target: &SessionTarget) {
+/// Whether a search should stop when it has not started yet or is waiting: cancel wins, a kept search
+/// never stops, and after observing the session closed the keep flag is re-read so a stale pre-await false
+/// cannot cancel a search the user chose to let finish.
+fn search_should_stop(cancel: bool, keep_before: bool, alive: bool, keep_after: bool) -> bool {
+    cancel || (!keep_before && !alive && !keep_after)
+}
+
+/// A finished search is cancelled only when its session is gone and the keep flag read after observing that
+/// closure is false; let-finish sets the flag before removing the session.
+fn finish_is_cancelled(alive: bool, kept_after_alive: bool) -> bool {
+    !alive && !kept_after_alive
+}
+
+async fn search_should_stop_now(app: &Arc<App>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::SeqCst) {
+        return true;
+    }
+    if keep.load(Ordering::SeqCst) {
+        return false;
+    }
+    let alive = target.alive_in(app).await;
+    if alive {
+        return false;
+    }
+    search_should_stop(false, false, false, keep.load(Ordering::SeqCst))
+}
+
+async fn wait_search_stop(app: &Arc<App>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) {
     loop {
-        if !target.alive_in(app).await {
+        if search_should_stop_now(app, target, keep, cancel).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -115,17 +340,17 @@ async fn run_shared_entry(app: &Arc<App>, config: &search_backend::Config, query
     }
 }
 
-async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: &SessionTarget) -> Outcome {
-    if !target.alive_in(app).await {
+async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) -> Outcome {
+    if search_should_stop_now(app, target, keep, cancel).await {
         return Outcome::Cancelled;
     }
     let fut = call_chat_search(app, query, config.as_ref());
     tokio::pin!(fut);
-    let gone = wait_session_gone(app, target);
-    tokio::pin!(gone);
+    let stop = wait_search_stop(app, target, keep, cancel);
+    tokio::pin!(stop);
     tokio::select! {
         biased;
-        _ = &mut gone => Outcome::Cancelled,
+        _ = &mut stop => Outcome::Cancelled,
         res = &mut fut => match res {
             Ok((text, sources)) => Outcome::Ok { text, sources },
             Err((message, log)) => Outcome::Failed { message, log },
@@ -165,7 +390,21 @@ fn bounded_sources(sources: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn ok_record(query: &str, host: &str, text: &str, sources: &[Value]) -> Value {
+fn bounded_notes(notes: &[String]) -> Vec<String> {
+    // add_line rejects anything over MAX_NOTE_CHARS, so accepted lines are delivered whole here.
+    notes.to_vec()
+}
+
+fn notes_phrase(notes: &[String]) -> String {
+    let notes = bounded_notes(notes);
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("用户补充：{}。", notes.join("；"))
+    }
+}
+
+fn ok_record(query: &str, host: &str, text: &str, sources: &[Value], notes: &[String]) -> Value {
     let mut v = json!({
         "status": "ok",
         "query": query,
@@ -175,26 +414,57 @@ fn ok_record(query: &str, host: &str, text: &str, sources: &[Value]) -> Value {
     if !host.is_empty() {
         v["host"] = json!(host);
     }
-    v
-}
-
-fn model_result(query: &str, host: &str, text: &str) -> Value {
-    let mut v = json!({
-        "status": "ok",
-        "query": query,
-        "text": cap_chars(&speakable_text(text), MAX_MODEL_TEXT),
-        "message": "这是联网搜索结果。请用一句简短自然的话告诉用户答案，不要朗读链接、编号或符号；来源会显示在记录面板里。",
-    });
-    if !host.is_empty() {
-        v["host"] = json!(host);
+    if !notes.is_empty() {
+        v["notes"] = json!(bounded_notes(notes));
     }
     v
 }
 
-fn standalone_content(query: &str, host: &str, text: &str) -> String {
+/// Shorten the search text so the complete serialized tool result fits the tool-result limit, keeping the JSON
+/// valid and every accepted note whole. Never rely on a mid-string cut after serialization.
+fn fit_model_result(mut v: Value, max_chars: usize) -> Value {
+    let len = |value: &Value| serde_json::to_string(value).map(|s| s.chars().count()).unwrap_or(usize::MAX);
+    if len(&v) <= max_chars {
+        return v;
+    }
+    let full = v["text"].as_str().unwrap_or("").to_string();
+    let chars: Vec<char> = full.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        v["text"] = json!(chars[..mid].iter().collect::<String>());
+        if len(&v) <= max_chars {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    v["text"] = json!(chars[..lo].iter().collect::<String>());
+    v
+}
+
+fn model_result(query: &str, host: &str, text: &str, notes: &[String]) -> Value {
+    let extra = if notes.is_empty() { String::new() } else { format!(" {}", notes_phrase(notes)) };
+    let mut v = json!({
+        "status": "ok",
+        "query": query,
+        "text": cap_chars(&speakable_text(text), MAX_MODEL_TEXT),
+        "message": format!("这是联网搜索结果。请用一句简短自然的话告诉用户答案，不要朗读链接、编号或符号；来源会显示在记录面板里。{extra}"),
+    });
+    if !host.is_empty() {
+        v["host"] = json!(host);
+    }
+    if !notes.is_empty() {
+        v["notes"] = json!(bounded_notes(notes));
+    }
+    fit_model_result(v, tools::MAX_TOOL_RESULT_CHARS)
+}
+
+fn standalone_content(query: &str, host: &str, text: &str, notes: &[String]) -> String {
     let where_at = if host.is_empty() { String::new() } else { format!("，服务：{host}") };
+    let extra = if notes.is_empty() { String::new() } else { format!("{}", notes_phrase(notes)) };
     format!(
-        "联网搜索完成（关键词：{query}{where_at}）。请用简短自然的话直接回答用户，不要朗读链接、编号或符号；来源会显示在记录面板。结果：\n{}",
+        "联网搜索完成（关键词：{query}{where_at}）。{extra}请用简短自然的话直接回答用户，不要朗读链接、编号或符号；来源会显示在记录面板。结果：\n{}",
         cap_chars(&speakable_text(text), MAX_MODEL_TEXT)
     )
 }
@@ -291,33 +561,65 @@ pub(super) async fn handle_tool_call(
     }
     let host = config.consent_host().to_string();
     if super::agent::access(app) == Access::Full {
-        let outcome = run_search(app, &query, Some(config), target).await;
+        let task = start_task(app, handle, call_id, &query, &host, conversation_id);
+        let outcome = run_search(app, &query, Some(config), target, &task.keep, &task.cancel).await;
+        let alive = target.alive_in(app).await;
+        let kept = task.keep.load(Ordering::SeqCst);
+        let notes = close_task_notes(app, &task.id);
         match outcome {
             Outcome::Ok { text, sources } => {
-                if !target.alive_in(app).await {
+                if finish_is_cancelled(alive, kept) {
                     record_cancelled(app, conversation_id, &query, &host).await;
+                    finish_task(app, handle, &task.id, "cancelled");
                     return;
                 }
-                let rec = ok_record(&query, &host, &text, &sources);
+                let rec = ok_record(&query, &host, &text, &sources, &notes);
                 record(app, conversation_id, &rec, "ok").await;
-                let result = model_result(&query, &host, &text);
-                tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
-                tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+                if alive {
+                    let result = model_result(&query, &host, &text, &notes);
+                    tools::send_result_to_session(app, Some(target), call_id, result).await;
+                }
+                finish_task(app, handle, &task.id, "done");
+                if alive {
+                    tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+                }
             }
             Outcome::Failed { message, log } => {
                 app.log(handle, "warn", "live", log);
-                if !target.alive_in(app).await {
+                if finish_is_cancelled(alive, kept) {
                     record_cancelled(app, conversation_id, &query, &host).await;
+                    finish_task(app, handle, &task.id, "cancelled");
                     return;
                 }
                 let rec = error_record(&query, &host, &message);
                 record(app, conversation_id, &rec, "error").await;
-                let result = json!({ "status": "error", "error": { "code": "search_failed", "detail": message }, "message": message });
-                tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
-                tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": result }));
+                if alive {
+                    let result = json!({ "status": "error", "error": { "code": "search_failed", "detail": message }, "message": message });
+                    tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
+                }
+                finish_task(app, handle, &task.id, "failed");
+                if alive {
+                    tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": error_record(&query, &host, &message) }));
+                }
             }
             Outcome::Cancelled => {
                 record_cancelled(app, conversation_id, &query, &host).await;
+                finish_task(app, handle, &task.id, "cancelled");
+                if alive {
+                    let result = json!({
+                        "status": "cancelled",
+                        "reason": "stopped",
+                        "message": "这次联网搜索已被停止，没有搜到结果。请简短告诉用户已经停下，不要编造搜索结果。",
+                    });
+                    tools::send_result_to_session(app, Some(target), call_id, result).await;
+                    tools::emit_live(handle, json!({
+                        "type": "live.tool.result",
+                        "tool_call_id": call_id,
+                        "name": TOOL_NAME,
+                        "ok": false,
+                        "summary": cancelled_record(&query, &host),
+                    }));
+                }
             }
         }
         return;
@@ -378,7 +680,7 @@ pub(super) async fn handle_tool_call(
         "requires_click": true,
         "tool": TOOL_NAME,
         "query": query,
-        "message": format!("请用一句短话问用户要不要联网搜索“{query}”{host_hint}；用户点击确认或说话同意（调用 answer_confirm）后才会联网搜索，现在还没有发出搜索请求。"),
+        "message": format!("已生成确认联网搜索“{query}”{host_hint}的确认卡，现在还没有发出搜索请求。只有在这张卡显示在屏幕上并收到屏幕提示后，才针对它用一句短话问用户要不要联网搜索；它还没显示时不要用语音让用户批准，也不要调用 answer_confirm，更不要自己替用户决定。"),
     });
     tools::send_result_to_session(app, Some(target), call_id, initial).await;
 }
@@ -400,26 +702,58 @@ pub(super) async fn run_confirmed(
         record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
         return;
     };
-    let outcome = run_search(&app, &query, config, &target).await;
+    let task = start_task(&app, &handle, &call_id, &query, &host, conversation_id.as_deref());
+    let outcome = run_search(&app, &query, config, &target, &task.keep, &task.cancel).await;
     let alive = target.alive_in(&app).await;
-    if !alive {
+    let kept = task.keep.load(Ordering::SeqCst);
+    let notes = close_task_notes(&app, &task.id);
+    if finish_is_cancelled(alive, kept) {
         record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
+        finish_task(&app, &handle, &task.id, "cancelled");
         return;
     }
     match outcome {
         Outcome::Ok { text, sources } => {
-            let rec = ok_record(&query, &host, &text, &sources);
+            let rec = ok_record(&query, &host, &text, &sources, &notes);
             record(&app, conversation_id.as_deref(), &rec, "ok").await;
-            send_standalone(&app, &handle, Some(&target), standalone_content(&query, &host, &text)).await;
-            tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+            if alive {
+                send_standalone(&app, &handle, Some(&target), standalone_content(&query, &host, &text, &notes)).await;
+            }
+            finish_task(&app, &handle, &task.id, "done");
+            if alive {
+                tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+            }
         }
         Outcome::Failed { message, log } => {
             app.log(&handle, "warn", "live", log);
-            report_failure(&app, &handle, Some(&target), conversation_id.as_deref(), &call_id, &query, &host, &message).await;
+            let rec = error_record(&query, &host, &message);
+            record(&app, conversation_id.as_deref(), &rec, "error").await;
+            if alive {
+                send_standalone(&app, &handle, Some(&target), format!("这次联网搜索没有发出或没有成功：{message} 请简短告诉用户原因，不要编造搜索结果。")).await;
+            }
+            finish_task(&app, &handle, &task.id, "failed");
+            if alive {
+                tools::emit_live(&handle, json!({
+                    "type": "live.tool.result",
+                    "tool_call_id": call_id,
+                    "name": TOOL_NAME,
+                    "ok": false,
+                    "summary": { "status": "error", "query": query, "error": message },
+                }));
+            }
         }
         Outcome::Cancelled => {
             record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
-            tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": cancelled_record(&query, &host) }));
+            finish_task(&app, &handle, &task.id, "cancelled");
+            if alive {
+                let result = json!({
+                    "status": "cancelled",
+                    "reason": "stopped",
+                    "message": "这次联网搜索已被停止，没有搜到结果。请简短告诉用户已经停下，不要编造搜索结果。",
+                });
+                tools::send_result_to_session(&app, Some(&target), &call_id, result).await;
+                tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": cancelled_record(&query, &host) }));
+            }
         }
     }
 }
@@ -488,7 +822,7 @@ mod tests {
             .map(|i| json!({ "title": format!("T{i} {}", "t".repeat(400)), "url": format!("https://example.com/{i}/{}", "u".repeat(800)), "snippet": big }))
             .chain(std::iter::once(json!({ "title": "huge", "url": format!("https://example.com/{}", "u".repeat(3000)), "snippet": "huge" })))
             .collect();
-        let rec = ok_record("query", "api.search.brave.com", &format!("1. title\n   https://example.com/1\n   {big}"), &sources);
+        let rec = ok_record("query", "api.search.brave.com", &format!("1. title\n   https://example.com/1\n   {big}"), &sources, &[]);
         let text = rec.to_string();
         assert!(text.len() < 60_000, "stored record must stay under the Live 64 KB limit: {}", text.len());
         let parsed: Value = serde_json::from_str(&text).expect("stored record stays valid JSON");
@@ -499,6 +833,36 @@ mod tests {
         assert!(url0.chars().count() > 500 && url0.ends_with(&"u".repeat(800)), "a valid long URL is never cut: {url0}");
         assert_eq!(url0.chars().count(), format!("https://example.com/0/{}", "u".repeat(800)).chars().count());
         assert!(!kept.iter().any(|s| s["title"] == "huge"), "an absurdly long URL drops the source instead of truncating it");
+    }
+
+    #[test]
+    fn model_search_result_stays_valid_json_and_keeps_every_note_when_text_is_huge() {
+        let notes: Vec<String> = (0..8).map(|i| format!("note {i} {}", "长".repeat(290))).collect();
+        assert!(notes.iter().all(|n| n.chars().count() <= MAX_NOTE_CHARS));
+        let text = "\"quoted\"\
+".repeat(1500);
+        let v = model_result("query", "api.search.brave.com", &text, &notes);
+        let s = v.to_string();
+        assert!(s.chars().count() <= tools::MAX_TOOL_RESULT_CHARS, "complete JSON fits the tool-result cap: {}", s.chars().count());
+        let parsed: Value = serde_json::from_str(&s).expect("tool result is still valid JSON");
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["notes"].as_array().unwrap().len(), 8, "all accepted notes stay whole");
+        assert_eq!(parsed["notes"][7], notes[7]);
+        assert!(parsed["text"].as_str().unwrap().chars().count() < MAX_MODEL_TEXT, "the text is shortened to fit the whole JSON response");
+    }
+
+    #[test]
+    fn keep_flag_is_rechecked_after_observing_session_closure() {
+        // Stale pre-await keep=false, session closed, but let-finish set keep=true before removing the session:
+        // the waiter must not cancel.
+        assert!(!search_should_stop(false, false, false, true), "a kept search survives a stale pre-read");
+        assert!(search_should_stop(false, false, false, false), "a genuinely stopped search cancels");
+        assert!(search_should_stop(true, true, true, true), "cancel always wins");
+        assert!(!search_should_stop(false, true, false, true), "kept already true");
+        assert!(!search_should_stop(false, false, true, false), "live session keeps running");
+        assert!(!finish_is_cancelled(false, true), "kept completion is not recorded cancelled");
+        assert!(finish_is_cancelled(false, false), "ended session without keep records cancelled");
+        assert!(!finish_is_cancelled(true, false), "live session is not cancelled");
     }
 
     #[test]

@@ -68,9 +68,12 @@ function cardHtml(card, draft) {
         <button type="button" class="btn btn-primary sm" data-action="live-agent-send" data-id="${id}">${esc(t('live.agent_send'))}</button>
       </div>`;
   }
+  const title = String(card.title || '').trim();
+  const detail = String(card.detail || '').slice(0, 4000);
+  const showDetail = detail.trim() !== '' && detail.trim() !== title;
   return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_perm_title', { name, action: actionText(card.action) }))}</h2>${infoButton([{ icon: 'check', text: t('live.agent_perm_once') }, { icon: 'clock', text: t('live.agent_perm_wait', { minutes }) }], 'live.info', card.id)}</header>
-    <p class="t-item live-agent-plain">${esc(card.title || '')}</p>
-    <pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(String(card.detail || '').slice(0, 4000))}</pre>
+    ${title ? `<p class="t-item live-agent-plain">${esc(title)}</p>` : ''}
+    ${showDetail ? `<pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(detail)}</pre>` : ''}
     <p class="t-meta live-hint">${ico(card.can_allow && call.typing ? 'send' : 'mic', true)}<span>${esc(t(!card.can_allow ? 'live.agent_perm_only_reject' : call.typing ? 'live.agent_perm_type' : 'live.agent_perm_speak'))}</span></p>
     <div class="live-confirm-actions">
       <button type="button" class="btn ${card.can_allow ? 'btn-ghost' : 'btn-primary'} sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('live.agent_reject'))}</button>
@@ -92,6 +95,7 @@ export function syncAgentCards(box, cards, drafts) {
     const node = document.createElement('article');
     node.className = 'card live-confirm-card live-agent-card';
     node.dataset.confirmId = String(card.id);
+    node.dataset.deckCard = `confirm:${card.id}`;
     node.tabIndex = -1;
     node.innerHTML = cardHtml(card, drafts.get(card.id));
     box.append(node);
@@ -100,10 +104,135 @@ export function syncAgentCards(box, cards, drafts) {
   return fresh;
 }
 
+function activeState(state) {
+  return !['done', 'failed', 'stopped', 'cancelled'].includes(state);
+}
+
 export function elapsedText(run, now = Date.now()) {
-  if (!run?.started_ms || TERMINAL.includes(run.state)) return '';
+  if (!run?.started_ms || !activeState(run.state)) return '';
   const s = Math.max(0, Math.floor((now - run.started_ms) / 1000));
   return s < 60 ? t('live.agent_elapsed_s', { s: raw(String(s)) }) : t('live.agent_elapsed_m', { m: raw(String(Math.floor(s / 60))), s: raw(String(s % 60)) });
+}
+
+export function stepsText(steps) {
+  const n = Math.max(0, Math.floor(Number(steps) || 0));
+  return t('live.task_steps', { n: raw(String(n)) });
+}
+
+function taskLinesHtml(lines) {
+  if (!Array.isArray(lines) || !lines.length) return '';
+  return `<div class="live-task-lines"><p class="t-meta">${esc(t('live.task_line_added'))}</p><ul>${lines.map((line) => `<li>${esc(String(line))}</li>`).join('')}</ul></div>`;
+}
+
+function addLineHtml(id, draft) {
+  const value = draft ? ` value="${esc(String(draft))}"` : '';
+  const sending = call.taskLineSending?.has(String(id)) ? ' disabled' : '';
+  return `<div class="live-task-add"><input class="input live-task-add-input" type="text" maxlength="2000" autocomplete="off" data-task-line-input="${esc(String(id))}" placeholder="${esc(t('live.task_line_placeholder'))}" aria-label="${esc(t('live.task_line_label'))}"${value}><button type="button" class="btn btn-outline sm" data-action="live-task-line" data-id="${esc(String(id))}"${sending}>${esc(t('live.task_line_send'))}</button></div>`;
+}
+
+export function webStateText(state) {
+  if (state === 'running') return t('live.web_state_running');
+  if (state === 'done') return t('live.web_state_done');
+  if (state === 'failed') return t('live.web_state_failed');
+  if (state === 'cancelled') return t('live.web_state_cancelled');
+  return String(state || '');
+}
+
+/** A pending confirmation's short chip name: the tool it guards, or a generic label for an unknown kind. */
+function confirmChipName(card) {
+  const kind = card?.kind || '';
+  const key = {
+    download_model: 'live.tool_name_download_model',
+    start_engine: 'live.tool_name_start_engine',
+    stop_engine: 'live.tool_name_stop_engine',
+    deploy: 'live.tool_name_deploy_model',
+    web_search: 'live.tool_name_web_search',
+  }[kind];
+  return key && hasKey(key) ? t(key) : t('live.confirm_needed');
+}
+
+/** The command, query or task line that tells otherwise identical chips apart (truncated in CSS). */
+function chipDetailText(entry) {
+  if (entry?.type === 'run') {
+    const run = entry.task || {};
+    return lineText(run) || String(run.line || run.folder || '').replace(/\s+/g, ' ').trim();
+  }
+  if (entry?.type === 'web') return String(entry.task?.query || '').replace(/\s+/g, ' ').trim();
+  const card = entry?.card || {};
+  if (card.kind === 'agent_permission') return String(card.title || card.detail || '').split('\n')[0].replace(/\s+/g, ' ').trim();
+  if (card.kind === 'agent_task') return String(card.task || '').replace(/\s+/g, ' ').trim();
+  if (card.kind === 'web_search') return String(card.query || '').replace(/\s+/g, ' ').trim();
+  if (card.model) return String(card.model.name || card.model.file || '').replace(/\s+/g, ' ').trim();
+  if (card.kind === 'stop_engine') return String(card.target || '').replace(/\s+/g, ' ').trim();
+  return String(card.title || card.query || '').replace(/\s+/g, ' ').trim();
+}
+
+/** One chip's icon, short name, distinguishing detail, status, elapsed and pending-approval flag. */
+export function taskChipView(entry, now = Date.now()) {
+  const pending = !!entry?.pendingApproval;
+  const detail = chipDetailText(entry);
+  if (entry?.type === 'run') {
+    const run = entry.task || {};
+    return {
+      icon: 'terminal', name: run.agent?.name || run.agent?.id || '', detail, status: stateText(run.state),
+      elapsed: elapsedText(run, now), pending: false,
+    };
+  }
+  if (entry?.type === 'web') {
+    const task = entry.task || {};
+    return {
+      icon: 'search', name: t('live.tool_name_web_search'), detail, status: webStateText(task.state),
+      elapsed: elapsedText(task, now), pending: false,
+    };
+  }
+  const card = entry?.card || {};
+  const agent = card.agent?.name || card.agent?.id || '';
+  let name = agent;
+  if (entry?.type === 'confirm') name = confirmChipName(card);
+  else if (entry?.type === 'agent-card') {
+    name = card.kind === 'agent_permission' && agent
+      ? `${agent} · ${actionText(card.action)}`
+      : (agent || t('live.confirm_needed'));
+  }
+  return { icon: 'warning', name, detail, status: t('live.task_chip_approval'), elapsed: '', pending };
+}
+
+/** The small framed chip row above the message box. Empty with one shown card (no row with one task). */
+export function taskChipsHtml(entries, selectedKey, now = Date.now()) {
+  if (!Array.isArray(entries) || !entries.length) return '';
+  if (entries.length === 1 && entries[0].key === selectedKey) return '';
+  return entries.map((entry) => {
+    const chip = taskChipView(entry, now);
+    const cls = Number(entry.cls) || (entry.pendingApproval ? 1 : 0);
+    const pressed = entry.key === selectedKey ? 'true' : 'false';
+    const pending = chip.pending ? ' data-pending="true"' : '';
+    const attention = (cls === 1 || cls === 2) ? ' data-attention="true"' : '';
+    const failed = cls === 2 ? ' data-failed="true"' : '';
+    const label = [chip.name, chip.detail, chip.status, chip.elapsed].filter(Boolean).join(' ');
+    return `<button type="button" class="live-task-chip" data-action="live-task-select" data-task-key="${esc(entry.key)}" aria-pressed="${pressed}"${pending}${attention}${failed} title="${esc(label)}">${ico(chip.icon, true)}<span class="live-task-chip-name">${esc(chip.name)}</span>${chip.detail ? `<span class="live-task-chip-detail">${esc(chip.detail)}</span>` : ''}<span class="live-task-chip-status">${esc(chip.status)}</span><span class="live-task-chip-elapsed" data-chip-elapsed="${esc(entry.key)}">${esc(chip.elapsed)}</span></button>`;
+  }).join('');
+}
+
+/** A running or finished web_search task card: query, elapsed time, step count, added lines and stop/close. */
+export function webTaskHtml(task, draft = '') {
+  if (!task) return '';
+  const live = task.state === 'running';
+  const query = String(task.query || '');
+  const host = task.host ? ` · ${task.host}` : '';
+  const lines = taskLinesHtml(task.notes);
+  const add = live ? addLineHtml(task.id, draft) : '';
+  return `<article class="card live-agent-run live-web-task" data-state="${esc(task.state)}" data-task-id="${esc(task.id)}" data-deck-card="web:${esc(task.id)}">
+    <header>${ico('search', true)}<span class="t-item">${esc(t('live.tool_name_web_search'))}</span><span class="chip sm">${esc(webStateText(task.state))}</span><span class="t-meta" data-web-elapsed></span><span class="t-meta" data-web-steps>${esc(stepsText(task.steps))}</span></header>
+    <p class="live-agent-line">${esc(query)}${host ? `<span class="t-meta">${esc(host)}</span>` : ''}</p>
+    ${lines}${add}
+    <div class="live-confirm-actions">${live
+    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop" data-id="${esc(task.id)}">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
+    : `<button type="button" class="btn btn-ghost sm" data-action="live-web-dismiss" data-id="${esc(task.id)}">${esc(t('common.close'))}</button>`}</div>
+  </article>`;
+}
+
+export function webTasksHtml(tasks, drafts = new Map()) {
+  return (Array.isArray(tasks) ? tasks : []).map((task) => webTaskHtml(task, drafts?.get?.(task.id) || '')).join('');
 }
 
 function planMark(status) {
@@ -113,11 +242,13 @@ function planMark(status) {
 }
 
 /** The panel of the running or just finished task. The elapsed time is filled in by the caller. */
-export function runHtml(run) {
+export function runHtml(run, draft = '') {
   if (!run) return '';
   const name = run.agent?.name || '';
-  const live = !TERMINAL.includes(run.state);
+  const live = activeState(run.state);
   const line = lineText(run);
+  const lines = taskLinesHtml(run.lines);
+  const add = live ? addLineHtml(run.run_id, draft) : '';
   const plan = Array.isArray(run.plan) && run.plan.length
     ? `<ul class="live-agent-plan">${run.plan.map((item) => {
       const [label, mark] = planMark(item.status);
@@ -127,12 +258,12 @@ export function runHtml(run) {
     ? `<div class="live-agent-reply-box"><p class="t-meta">${esc(t('live.agent_reply', { name }))}</p><div class="live-agent-reply" tabindex="0">${esc(run.reply)}</div></div>` : '';
   const error = run.state === 'failed'
     ? `<p class="live-row-line live-agent-fail" role="status">${ico('warning', true)}<span>${esc(t('live.agent_failed_next'))}</span>${run.error ? infoButton([{ icon: 'terminal', text: String(run.error).slice(0, 400) }], 'live.agent_error_detail', run.run_id) : ''}</p>` : '';
-  return `<article class="card live-agent-run" data-state="${esc(run.state)}" data-run="${esc(run.run_id)}">
-    <header>${ico('terminal', true)}<span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span></header>
+  return `<article class="card live-agent-run" data-state="${esc(run.state)}" data-run="${esc(run.run_id)}" data-deck-card="run:${esc(run.run_id)}">
+    <header>${ico('terminal', true)}<span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span><span class="t-meta" data-agent-steps>${esc(stepsText(run.steps))}</span></header>
     <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: run.folder || '' }))}</p>
-    ${run.access_fallback ? `<p class="t-meta">${esc(t('live.agent_line_no_full'))}</p>` : ''}${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${reply}${error}
+    ${run.access_fallback ? `<p class="t-meta">${esc(t('live.agent_line_no_full'))}</p>` : ''}${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${lines}${add}${reply}${error}
     <div class="live-confirm-actions">${live
-    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
+    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop" data-id="${esc(run.run_id)}">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
     : `<button type="button" class="btn btn-ghost sm" data-action="live-agent-dismiss">${esc(t('common.close'))}</button>`}</div>
   </article>`;
 }

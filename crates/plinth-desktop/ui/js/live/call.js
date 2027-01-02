@@ -101,6 +101,22 @@ export const call = {
   agentDrafts: new Map(),
   /** Latest `live.agent.status`. */
   agentRun: null,
+  /** Running and recent web_search tasks (`live.web.status`). */
+  webTasks: [],
+  /** Finished search cards the user closed; restore snapshots and late events must not bring them back. */
+  dismissedWebTasks: new Set(),
+  /** Unsent text typed into a task card's add-line field, by task id, kept across status redraws. */
+  taskLineDrafts: new Map(),
+  /** When each pending approval card first arrived (epoch ms), for priority ordering. */
+  approvalSeen: new Map(),
+  /** Finished task-card keys whose result the user has seen (run:<id>, web:<id>). */
+  resultSeen: new Set(),
+  /** Card key requested from the pet attention badge; the Live screen shows it and clears it. */
+  focusCard: null,
+  /** Token of the shown approval card; audio/typed input is tagged with it so pre-switch input never counts. */
+  shownToken: Math.floor(Math.random() * 0xffffffffffff) + 1,
+  /** Task ids with an add-line request currently in flight, so Enter/click cannot submit twice. */
+  taskLineSending: new Set(),
   /** Run the user closed, and the finished run already seen on the Live page. */
   agentDismissed: null,
   agentSeen: null,
@@ -135,8 +151,81 @@ export function dismissRun() {
   changed();
 }
 
+/** Shows a specific task/approval card when its pet attention badge is clicked. */
+export function focusTaskCard(key) {
+  call.focusCard = key ? String(key) : null;
+  changed('focus-card');
+}
+
+/** New shown-card epoch: audio/typed input captured before it cannot count for the newly shown card. */
+export function newShownToken() {
+  call.shownToken = (call.shownToken % 0xffffffffffff) + 1;
+  return call.shownToken;
+}
+
+/** Drops microphone samples still buffered for the previous shown card so they are never sent under the new token. */
+export function clearPendingAudio() {
+  try { call.capture?.acc?.reset?.(); } catch { /* no capture */ }
+  // Drop partial packed/gated audio captured under the previous shown card too.
+  gatedHistory = [];
+  uplinkPacker.reset();
+}
+
+const webTaskFinished = (state) => state === 'done' || state === 'failed' || state === 'cancelled';
+
+function upsertWebTask(ev) {
+  const id = String(ev?.id || '');
+  if (!id || call.dismissedWebTasks.has(id)) return;
+  const prev = call.webTasks.find((t) => t.id === id);
+  // A late add-line event cloned before finish must not revive a terminal card as running.
+  if (prev && webTaskFinished(prev.state) && !webTaskFinished(ev.state)) return;
+  const task = { ...(prev || {}), ...ev, id, notes: Array.isArray(ev.notes) ? ev.notes : (prev?.notes || []) };
+  const i = call.webTasks.findIndex((t) => t.id === id);
+  if (i >= 0) call.webTasks[i] = task;
+  else call.webTasks.push(task);
+  // Prune only finished history: a running search keeps its card, Stop and add-line controls even
+  // when more than eight searches are active at once.
+  while (call.webTasks.length > 8) {
+    const drop = call.webTasks.findIndex((t) => t.state !== 'running');
+    if (drop < 0) break;
+    call.webTasks.splice(drop, 1);
+  }
+}
+
+export function dismissWebTask(id) {
+  const key = String(id || '');
+  if (!key) return;
+  call.dismissedWebTasks.add(key);
+  call.webTasks = call.webTasks.filter((t) => t.id !== key);
+  call.taskLineDrafts.delete(key);
+  changed();
+}
+
+export function activeAgentRun() {
+  const run = call.agentRun;
+  return run && !['done', 'failed', 'stopped'].includes(run.state) ? run : null;
+}
+
+export function runningTaskCount() {
+  return (activeAgentRun() ? 1 : 0) + call.webTasks.filter((t) => t.state === 'running').length;
+}
+
+export function hasRunningTasks() {
+  return runningTaskCount() > 0;
+}
+
+/** Adds a typed line to the running task card (Pi/ACP task or web search). */
+export async function addTaskLine(id, text) {
+  const line = String(text ?? '').trim();
+  if (!line) return false;
+  const res = await api.liveTaskLine(id || null, line);
+  changed('task-line', res);
+  return res;
+}
+
 function addAgentCard(card) {
   if (!card?.id || resolvedAgentCards.has(card.id) || call.agentCards.some((c) => c.id === card.id)) return;
+  if (!call.approvalSeen.has(card.id)) call.approvalSeen.set(card.id, Date.now());
   call.agentCards.push(card);
 }
 
@@ -144,6 +233,7 @@ function dropAgentCard(id) {
   resolvedAgentCards.add(id);
   call.agentCards = call.agentCards.filter((c) => c.id !== id);
   call.agentDrafts.delete(id);
+  call.approvalSeen.delete(id);
 }
 
 function applyAgents(snapshot, since = agentRunEvents) {
@@ -184,8 +274,8 @@ export async function setAgentAccess(mode) {
   applyAgents(await api.liveAgentAccess(mode));
 }
 
-export async function stopAgent() {
-  await api.liveAgentStop();
+export async function stopAgent(id = null) {
+  await api.liveAgentStop(id);
 }
 
 function onAgentEvent(ev) {
@@ -198,6 +288,8 @@ function onAgentEvent(ev) {
   } else if (ev.type === 'live.agent.status') {
     agentRunEvents += 1;
     call.agentRun = ev;
+  } else if (ev.type === 'live.web.status') {
+    upsertWebTask(ev);
   } else return false;
   changed(ev.type, ev);
   return true;
@@ -232,7 +324,7 @@ export function isActive() {
 
 /** True while a session exists or an engine may hold memory, so there is something to end. */
 export function canStop() {
-  return isActive() || call.starting || !!call.state.session || call.activeRequest || call.engineHeld || !!call.statusInfo?.engine?.running;
+  return isActive() || call.starting || !!call.state.session || call.activeRequest || call.engineHeld || !!call.statusInfo?.engine?.running || hasRunningTasks();
 }
 
 export function videoMode() {
@@ -818,7 +910,7 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   changed();
 }
 
-export async function stop() {
+export async function stop(keepTasks = false) {
   call.token += 1;
   call.starting = false;
   call.activeRequest = false;
@@ -829,7 +921,7 @@ export async function stop() {
   changed();
   let next = null;
   let failure = null;
-  try { next = await api.liveStop(); } catch (e) { failure = e?.message || String(e); }
+  try { next = await api.liveStopChoice(!!keepTasks); } catch (e) { failure = e?.message || String(e); }
   const downloads = call.state.downloadProgress;
   const transcript = call.state.transcript;
   call.state = { ...initialState(), downloadProgress: downloads, transcript };
@@ -861,7 +953,7 @@ export async function confirm(id, allow, offlinePilot = false, text = null) {
 
 /** Sends a typed user turn. Works with the microphone off (typing mode) and with it on; sending while the model is speaking
  *  barges in first, like speaking over it. In typing mode the backend sends one on-demand unit so the model answers now. */
-export async function sendText(text) {
+export async function sendText(text, shownToken = call.shownToken) {
   const value = String(text ?? '').trim();
   if (!value) return false;
   if (!isActive() || call.state.status !== 'listening') {
@@ -880,7 +972,7 @@ export async function sendText(text) {
   noteTypedInput(call.state, value, performance.now());
   const typedId = call.state.currentId;
   try {
-    await api.liveSendText(value, frame, !!call.typing);
+    await api.liveSendText(value, frame, !!call.typing, shownToken);
     changed('typed');
     return true;
   } catch (e) {
@@ -899,6 +991,8 @@ async function onAudioUnit(unit, token, unitEndMs) {
   // No microphone ready (typing mode / device lost): never upload periodic units or touch the
   // backend's typing flag until a replacement microphone is open.
   if (!capture.micReady || call.typing) return;
+  // Bind this unit to the card shown when it was captured, before any await can lose the race to a switch.
+  const shownToken = call.shownToken;
   // Muted uplink stays exactly zero even if a transform produced anything; discard any retained speech.
   if (call.muted) {
     unit = new Float32Array(unit.length);
@@ -921,6 +1015,8 @@ async function onAudioUnit(unit, token, unitEndMs) {
     silent: call.muted,
   });
   const level = decision.level ?? rms(unit);
+  // Page-established quiet: the echo-cancelled residual before any speaker gating is below speech level.
+  const voiceQuiet = !call.muted && level <= SPEECH_RMS;
   call.audioDiag = {
     at: Math.round(now),
     level: Number(level.toFixed(4)),
@@ -995,7 +1091,7 @@ async function onAudioUnit(unit, token, unitEndMs) {
     if (call.token !== token) return;
     const audio = float32ToBase64(chunks[i]);
     try {
-      await api.liveAppendAudio(audio, i === 0 ? frame : null, modelSpeaking, headphones);
+      await api.liveAppendAudio(audio, i === 0 ? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet);
     } catch (e) {
       if (call.token !== token || e?.code === 'live_no_session') return;
       call.lastError = null;
@@ -1150,6 +1246,14 @@ export function restoreFromStatus(status) {
     if (keep && (!same || (Number(call.setup?.updated_ms) || 0) <= (Number(setupTask.updated_ms) || 0))) call.setup = setupTask;
     else if (!keep && same && call.setup?.state === 'running') call.setup = null;
   }
+  for (const t of status.web_tasks || []) {
+    if (call.dismissedWebTasks.has(String(t.id || ''))) continue;
+    const existing = call.webTasks.find((x) => x.id === t.id);
+    // A task id is unique per backend search: once terminal it can never run again, and a live event
+    // already received is newer than this snapshot, so a stale running snapshot never revives/overwrites it.
+    if (existing && (existing.state !== 'running' || t.state === 'running')) continue;
+    upsertWebTask(t);
+  }
   const s = status.session;
   call.detached = s?.active && !isActive() && !call.starting ? { input_mode: s.input_mode, conversation_id: s.conversation_id || null } : null;
   changed('restore');
@@ -1261,6 +1365,8 @@ function rememberName(ev) {
 }
 
 function onLiveEvent(ev) {
+  if (ev.type === 'live.confirm.request' && ev.card?.id && !call.approvalSeen.has(ev.card.id)) call.approvalSeen.set(ev.card.id, Date.now());
+  if (ev.type === 'live.confirm.resolved') call.approvalSeen.delete(ev.id);
   // Agent cards stay out of the call state: barge-in and call end must not clear them.
   if (onAgentEvent(ev)) return;
   rememberName(ev);
@@ -1314,8 +1420,11 @@ function onLiveEvent(ev) {
     clearPlayback();
     call.starting = false;
     call.activeRequest = false;
-    call.engineHeld = false;
-    if (call.statusInfo?.engine) call.statusInfo.engine.running = false;
+    // A kept Pi task can still hold the engine after the call ended; the stop response sets the exact state.
+    if (!activeAgentRun()) {
+      call.engineHeld = false;
+      if (call.statusInfo?.engine) call.statusInfo.engine.running = false;
+    }
   }
   if (ev.type === 'live.barge_in') clearPlayback();
   changed(ev.type);

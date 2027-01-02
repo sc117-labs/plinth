@@ -19,7 +19,7 @@ test('desktop pet labels exist in both languages and the default labels match th
   const keys = [
     'tray.pet_show', 'tray.pet_hide', 'pet.title', 'pet.start_call', 'pet.end_call', 'pet.mute', 'pet.unmute',
     'pet.size', 'pet.size_small', 'pet.size_medium', 'pet.size_large', 'pet.show_plinth', 'pet.hide',
-    'live.pet_toggle', 'live.pet_show', 'live.pet_hide',
+    'live.pet_toggle', 'live.pet_show', 'live.pet_hide', 'pet.attention',
   ];
   for (const key of keys) assert.ok(en[key] && zh[key], `${key} in both catalogs`);
   assert.equal(en['live.avatar_orb'], 'Orb');
@@ -30,6 +30,8 @@ test('desktop pet labels exist in both languages and the default labels match th
   assert.equal(en['pet.end_call'], 'End call');
   assert.equal(en['pet.hide'], 'Hide pet');
   assert.equal(zh['pet.hide'], '隐藏桌宠');
+  assert.equal(en['pet.attention'], 'Needs attention');
+  assert.equal(zh['pet.attention'], '需要处理');
   for (const v of Object.values(zh)) if (typeof v === 'string') assert.doesNotMatch(v, /\u3002/, 'zh text has no full stop');
 });
 
@@ -178,3 +180,66 @@ test('Rust backend: default off, persisted prefs/position, lazy window, tray tog
   assert.match(lib, /tray\.pet_show/);
   assert.match(real, /crate::build_tray/);
 });
+
+test('ending a call from the pet uses the safe default and stops running tasks with no choice dialog', () => {
+  const sync = readUi('js/pet-sync.js');
+  const pet = readUi('js/pet.js');
+  const call = readUi('js/live/call.js');
+  const api = readUi('js/api.js');
+  const onCommand = sync.slice(sync.indexOf('function onCommand'), sync.indexOf('/** Called once at boot'));
+  assert.match(onCommand, /action === 'stop'[\s\S]*?if \(session\.canStop\(\)\) void session\.stop\(\)\.catch/, 'the pet ends the call with the default stop choice');
+  assert.doesNotMatch(onCommand, /session\.stop\(true\)|keepTasks|liveStopChoice/, 'the pet never keeps tasks or opens the page choice');
+  assert.doesNotMatch(sync + pet, /confirmDialog|end_tasks_title|end_tasks_keep/, 'the pet has no keep/stop choice dialog');
+  assert.match(call, /export async function stop\(keepTasks = false\)/);
+  assert.match(call, /api\.liveStopChoice\(!!keepTasks\)/, 'default false asks the backend to stop running tasks');
+  assert.match(api, /liveStopChoice: \(keep_tasks\) => call\('live_stop_choice', \{ keep_tasks: !!keep_tasks \}\)/);
+  const cmds = read('src/real/live/cmds.rs');
+  assert.match(cmds, /pub async fn live_stop_choice[\s\S]*?stop_with_choice\(app\.inner\(\), &handle, req\.keep_tasks\)/);
+  assert.match(read('src/pet.rs'), /pub fn pet_command[\s\S]*?!\["start", "stop", "mute", "interrupt"\]\.contains\(&action\)/);
+  assert.doesNotMatch(sync + pet, /liveConfirm|live_confirm|answer_confirm/, 'nothing can be approved from the pet');
+});
+
+test('pet attention badge opens Plinth on the top-priority approval or failed task, and hidden main windows show no card', () => {
+  const html = readUi('pet.html');
+  const css = readUi('css/pet.css');
+  const pet = readUi('js/pet.js');
+  const sync = readUi('js/pet-sync.js');
+  const live = readUi('js/screens/live.js');
+  const call = readUi('js/live/call.js');
+  const api = readUi('js/api.js');
+  assert.match(html, /<button[^>]*id="pet-attention"[^>]*hidden/, 'small badge starts hidden');
+  assert.match(css, /\.pet-attention\s*\{[^}]*position: fixed[^}]*border-radius: 999px/);
+  assert.match(css, /\.pet-attention\[hidden\] \{ display: none; \}/);
+  assert.match(css, /\.pet-attention\[data-kind="failed"\]/);
+  assert.match(pet, /snap\.needsAttention/);
+  assert.match(pet, /attentionEl\.hidden = !needsAttention/);
+  assert.match(pet, /api\.petShowMain\(snap\.attentionKey \|\| null\)/);
+  assert.match(pet, /attentionEl\?\.addEventListener\('click'[\s\S]*?openAttention\(\)/);
+  assert.match(pet, /if \(snap\.needsAttention\) \{ openAttention\(\); return; \}/, 'clicking the pet while attention is needed opens the card instead of starting/interrupting');
+  assert.match(sync, /import \{ taskDeckEntries, orderTaskDeck \} from '\.\/live\/taskdeck\.js'/);
+  const attention = sync.slice(sync.indexOf('function attentionTarget'), sync.indexOf('function computeSnapshot'));
+  assert.match(attention, /taskDeckEntries\(/);
+  assert.match(attention, /orderTaskDeck\(entries, \{ resultSeen: call\.resultSeen \}\)\.find\(\(e\) => e\.cls === 1 \|\| e\.cls === 2\)/, 'badge follows deck priority: waiting approval before failed task');
+  assert.match(sync, /needsAttention: !!attention/);
+  assert.match(sync, /attentionKey: attention\?\.key \|\| ''/);
+  assert.match(sync, /attentionKind: attention\?\.kind \|\| ''/);
+  assert.match(sync, /listen\('pet:\/\/show-card'[\s\S]*?session\.focusTaskCard\(String\(card\)\)[\s\S]*?location\.hash = '#\/live'/);
+  assert.match(call, /focusCard: null/);
+  assert.match(call, /export function focusTaskCard\(key\)/);
+  assert.match(live, /const focusKey = call\.focusCard \|\| null;/);
+  assert.match(live, /selected: focusEntry \? focusEntry\.key : prevSelected/);
+  assert.match(api, /petShowMain: \(card = null\) => call\('pet_show_main', card \? \{ card \} : undefined\)/);
+  assert.match(read('src/pet.rs'), /pub async fn pet_show_main\(app: AppHandle, req: Option<Value>\)[\s\S]*?app\.emit\("pet:\/\/show-card", json!\(\{ "card": card \}\)\)/);
+  assert.doesNotMatch(pet + sync, /liveConfirm|live_confirm|answer_confirm/, 'the pet only shows the card, it can never answer it');
+  // Hidden/minimized main window counts as no card shown for the voice rule.
+  assert.match(live, /if \(view\.deckHidden \|\| modalCoversCard\(\)\) \{ clearShownReport\(\); return; \}/, 'no shown id is reported while hidden or covered by a modal');
+  assert.match(live, /w\.isMinimized\(\)\) \|\| !\(await w\.isVisible\(\)\)/, 'minimized or hidden main window clears the shown report');
+  assert.match(live, /appWin\.onResized\(onWindowMaybeHidden\)/);
+  assert.match(live, /appWin\.onFocusChanged\(onWindowMaybeHidden\)/);
+  assert.match(live, /if \(globalThis\.document\?\.hidden\) \{\s*view\.deckHidden = true;[\s\S]*?clearShownReport\(\);/);
+  const cmds = read('src/real/live/cmds.rs');
+  assert.match(cmds, /pub async fn live_confirm_shown\(handle: AppHandle[\s\S]*?w\.is_visible\(\)\.unwrap_or\(false\) && !w\.is_minimized\(\)\.unwrap_or\(false\)[\s\S]*?let shown = if visible \{ id \} else \{ None \};/);
+  assert.match(read('src/real/live/mod.rs'), /stop_for_window_hide[\s\S]*?app\.live\.voice\.page_hidden\(\)/);
+  assert.match(read('src/real/mod.rs'), /WindowEvent::Resized\(_\)[\s\S]*?w\.is_minimized\(\)\.unwrap_or\(false\) \|\| !w\.is_visible\(\)\.unwrap_or\(false\)[\s\S]*?page_hidden\(\)/);
+});
+

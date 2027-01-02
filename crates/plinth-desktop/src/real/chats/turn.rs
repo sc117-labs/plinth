@@ -257,7 +257,7 @@ impl Turn {
             return Err(Coded::new(if t.compacting { Code::ChatCompacting } else { Code::ChatBusy }));
         }
         let (request, (stop, asked)) = (app.next_id("turn"), watch::channel(false));
-        turns.running.insert(request.clone(), Running { conversation, reply: None, compacting, stop });
+        turns.running.insert(request.clone(), Running { conversation, reply: None, compacting, stop, steer: None });
         app.chats.count.send_modify(|n| *n += 1);
         Ok(Turn { app: app.clone(), request, stop: asked, released: false })
     }
@@ -276,6 +276,21 @@ impl Turn {
     pub(super) fn saved_as(&self, reply: MessageId) {
         if let Some(t) = self.app.chats.turns.lock().unwrap().running.get_mut(&self.request) {
             t.reply = Some(reply);
+        }
+    }
+
+    /// Registers the Pi steer channel for this turn so a running Pi task can receive an added line.
+    pub(super) fn set_steer(&self, tx: tokio::sync::mpsc::UnboundedSender<String>) {
+        if let Some(t) = self.app.chats.turns.lock().unwrap_or_else(|p| p.into_inner()).running.get_mut(&self.request) {
+            t.steer = Some(tx);
+        }
+    }
+
+    /// Closes steering once Pi's receive loop ends: cleanup/saving still keeps the running entry, but
+    /// an addition during finalization must not be accepted into a channel nobody reads anymore.
+    pub(super) fn close_steer(&self) {
+        if let Some(t) = self.app.chats.turns.lock().unwrap_or_else(|p| p.into_inner()).running.get_mut(&self.request) {
+            t.steer = None;
         }
     }
 }

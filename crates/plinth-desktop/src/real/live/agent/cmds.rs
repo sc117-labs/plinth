@@ -77,9 +77,13 @@ pub async fn live_agent_draft(app: A<'_>, req: AgentDraftReq) -> R<Value> {
 }
 
 #[tauri::command]
-pub async fn live_agent_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
+pub async fn live_agent_stop(handle: AppHandle, app: A<'_>, req: Option<Value>) -> R<Value> {
     super::bind(app.inner(), &handle);
-    let stopped = app.live.agent.stop().await;
+    let id = req.as_ref().and_then(|r| r.get("id")).and_then(Value::as_str).filter(|s| !s.is_empty());
+    if id.is_some_and(|id| id.chars().count() > 160 || id.chars().any(|c| c.is_control())) {
+        return Err(json!({ "code": "live_agent_stop_invalid", "params": { "detail": "bad task id" } }).to_string());
+    }
+    let stopped = super::super::stop_task(app.inner(), Some(&handle), id).await;
     Ok(json!({ "ok": true, "stopped": stopped }))
 }
 

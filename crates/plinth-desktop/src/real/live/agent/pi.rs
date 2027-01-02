@@ -259,6 +259,15 @@ fn plain(c: Coded) -> String {
 }
 
 impl PiDriver for LivePi {
+    fn add_line(&self, conversation: i64, request: &str, line: String) -> Result<(), String> {
+        let app = self.app.upgrade().ok_or("Plinth is closing")?;
+        if live_pi::steer(&app, conversation, request, line) {
+            Ok(())
+        } else {
+            Err("the Pi turn is not running".to_string())
+        }
+    }
+
     fn ready(&self) -> BoxFut<Result<(), (String, String)>> {
         let app = self.app.clone();
         Box::pin(async move {

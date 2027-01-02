@@ -874,3 +874,101 @@ async fn pi_custom_prompt_applies_from_the_next_turn_while_fixed_rules_and_tool_
     assert_eq!(done3["status"], "done", "{done3}");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+#[tokio::test]
+async fn steer_sends_a_line_to_the_running_pi_turn_and_the_reply_uses_it() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-steer");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let t = rig.send(id, None, version, "WAITSTEER now").await;
+    let request = t["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.steer_pi(id, &request, "请用中文回答".into()), "the running Pi turn accepts a steering line immediately, even while Pi is still preparing");
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let thread = rig.thread(id).await;
+    assert!(thread[1]["content"].as_str().unwrap().contains("steered:请用中文回答"), "{thread:?}");
+    assert_eq!(thread.len(), 3, "the accepted steering line is saved in the ordinary conversation record: {thread:?}");
+    assert_eq!((thread[2]["role"].as_str(), thread[2]["content"].as_str()), (Some("user"), Some("请用中文回答")), "{thread:?}");
+    let log = rpc_log(&ws);
+    assert!(log.iter().any(|c| c["type"] == "steer" && c["message"] == "请用中文回答"), "the host sent the documented steer RPC: {log:?}");
+    assert!(!rig.app.chats.steer_pi(id, &request, "late".into()), "a finished turn no longer accepts steering lines");
+
+    // Steering invalidates Pi process reuse: a turn branching from the reply (whose history key would
+    // otherwise match the pre-steering path) must rebuild its process instead of keeping old instructions.
+    let reply_id = thread[1]["id"].as_i64().unwrap();
+    let pid_before = info(&ws)["pid"].as_u64().unwrap_or(0);
+    let t2 = rig.send(id, Some(reply_id), done["version"].as_i64().unwrap(), "history:").await;
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    let pid_after = info(&ws)["pid"].as_u64().unwrap_or(0);
+    assert_ne!(pid_after, pid_before, "a steering addition invalidates Pi process reuse");
+
+    // A later turn from the steering branch rebuilds Pi's session from the store; the saved steering line is replayed.
+    let steering_id = thread[2]["id"].as_i64().unwrap();
+    let t3 = rig.send(id, Some(steering_id), done2["version"].as_i64().unwrap(), "history:").await;
+    let done3 = rig.done(&t3["request"]).await;
+    assert_eq!(done3["status"], "done", "{done3}");
+    let thread3 = rig.thread(id).await;
+    let last = thread3.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.contains("请用中文回答"), "rebuilding the Pi session replays the saved steering message: {last}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+
+#[tokio::test]
+async fn steering_invalidates_an_already_reused_process_key() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-steer-reused");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    // Turn 1 finishes healthy and records the process as reusable for its reply path.
+    let t1 = rig.send(id, None, version, "first").await;
+    let done1 = rig.done(&t1["request"]).await;
+    assert_eq!(done1["status"], "done");
+    let pid = info(&ws)["pid"].as_u64().unwrap_or(0);
+    let reply1 = t1["reply"].as_i64().unwrap();
+
+    // Turn 2 continues from that reply and reuses the same process; steering during it must clear the old key.
+    let t2 = rig.send(id, Some(reply1), done1["version"].as_i64().unwrap(), "WAITSTEER now").await;
+    let request = t2["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.steer_pi(id, &request, "steer on reused process".into()), "steering works on a reused turn");
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    assert_eq!(info(&ws)["pid"].as_u64().unwrap_or(0), pid, "turn 2 reused the first turn's live process");
+
+    // Branching again from reply1 has the turn-1 history key; it must rebuild instead of reusing the steered process.
+    let t3 = rig.send(id, Some(reply1), done2["version"].as_i64().unwrap(), "history:").await;
+    let done3 = rig.done(&t3["request"]).await;
+    assert_eq!(done3["status"], "done", "{done3}");
+    assert_ne!(info(&ws)["pid"].as_u64().unwrap_or(0), pid, "steering cleared the earlier reuse key so the branch rebuilds");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn a_line_accepted_just_before_close_steer_is_saved_and_forwarded() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-steer-race");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let gate = rig.app.test_gate("pi.after_loop");
+    let t = rig.send(id, None, version, "plain reply").await;
+    gate.reached().await;
+    let request = t["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.steer_pi(id, &request, "race line".into()), "steering is accepted while the receive loop has ended but before close_steer");
+    gate.open();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let log = rpc_log(&ws);
+    assert!(log.iter().any(|c| c["type"] == "steer" && c["message"] == "race line"), "the raced line is forwarded to Pi: {log:?}");
+    let thread = rig.thread(id).await;
+    assert!(thread.iter().any(|m| m["role"] == "user" && m["content"] == "race line"), "the raced line is saved in the conversation: {thread:?}");
+    assert!(!rig.app.chats.steer_pi(id, &request, "too late".into()), "steering is rejected after close_steer");
+    rig.app.chats.close(Leaving::Quit).await;
+}

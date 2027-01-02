@@ -952,8 +952,9 @@ test('local user speech captions show partial text, then a final user transcript
   const protocol = readFileSync(path.join(ui, 'js/live/protocol.js'), 'utf8');
   assert.match(protocol, /live\.transcript/);
   const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
-  assert.match(controller, /api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones\)/);
+  assert.match(controller, /api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet\)/);
   assert.match(controller, /uplinkPacker\.push\(outUnit\)/);
+  assert.match(controller, /const shownToken = call\.shownToken;[\s\S]*?const voiceQuiet = !call\.muted && level <= SPEECH_RMS;/);
   const rust = readFileSync(path.join(desktop, 'src/real/live/speech.rs'), 'utf8');
   assert.match(rust, /response\.spoken\.delta/);
   assert.match(rust, /is_audible/);
@@ -1045,14 +1046,18 @@ test('typing mode: call without a microphone, keep camera, typed turns enter the
   assert.match(screen, /const typeRow = \$\('#live-type-row', root\);\s*if \(typeRow\) typeRow\.hidden = state\.status !== 'listening';/);
   assert.match(controller, /call\.typing = !capture\.micReady/);
   assert.match(controller, /if \(call\.typing\) extra\.typing = true/);
-  assert.match(controller, /export async function sendText\(text\) \{[\s\S]*?await bargeIn\(\)[\s\S]*?noteTypedInput\(call\.state, value, performance\.now\(\)\)[\s\S]*?api\.liveSendText\(value, frame, !!call\.typing\)/);
-  assert.match(api, /liveSendText: \(text, video_frame = null, typing = false\) => call\('live_send_text'/);
+  assert.match(controller, /export async function sendText\(text, shownToken = call\.shownToken\) \{[\s\S]*?await bargeIn\(\)[\s\S]*?noteTypedInput\(call\.state, value, performance\.now\(\)\)[\s\S]*?api\.liveSendText\(value, frame, !!call\.typing, shownToken\)/);
+  assert.match(screen, /view\.typeStartedToken/);
+  assert.match(screen, /if \(e\.target\.id === 'live-type-input'\) \{[\s\S]*?if \(e\.target\.value\) \{[\s\S]*?if \(view\.typeStartedToken == null\) view\.typeStartedToken = call\.shownToken;/);
+  assert.match(screen, /const startedToken = mine\.typeStartedToken \?\? call\.shownToken;[\s\S]*?await session\.sendText\(text, startedToken\)/);
+  assert.match(api, /liveSendText: \(text, video_frame = null, typing = false, shown_token = null\) => call\('live_send_text'/);
   assert.match(api, /liveSetTyping: \(typing\) => call\('live_set_typing'/);
   assert.match(css, /\.live-type \{[^}]*display: flex/);
   assert.match(css, /\.live-room \.live-type-send\.btn \{[^}]*border:/);
   assert.doesNotMatch(css, /\.live-mic-off/);
   const backend = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
   assert.match(backend, /pub async fn send_text\(app: &Arc<App>, text: &str/);
+  assert.match(backend, /pub async fn send_text_for_shown\(app: &Arc<App>, text: &str/);
   assert.match(backend, /\"type\": \"input\.standalone_event\"/);
   assert.match(backend, /pub fn pump_typing_unit/);
   assert.match(backend, /pub fn silent_audio_b64/);
@@ -1489,4 +1494,449 @@ test('one-click setup: one primary button, one size line, one progress view, can
     if (!hadWindow) delete globalThis.window; else globalThis.window = oldWindow;
     if (!hadDocument) delete globalThis.document; else globalThis.document = oldDocument;
   }
+});
+
+test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang-up keep/stop choice', () => {
+  const read = (f) => readFileSync(path.join(ui, f), 'utf8');
+  const view = read('js/live/agentview.js');
+  const call = read('js/live/call.js');
+  const screen = read('js/screens/live.js');
+  const api = read('js/api.js');
+  const util = read('js/util.js');
+  const css = read('css/live.css');
+  const desktopCss = read('css/desktop.css');
+  const hub = readFileSync(path.join(desktop, 'src/real/live/agent/hub.rs'), 'utf8');
+  const websearch = readFileSync(path.join(desktop, 'src/real/live/websearch.rs'), 'utf8');
+  const liveMod = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
+  const tool = readFileSync(path.join(desktop, 'src/real/live/agent/tool.rs'), 'utf8');
+  const piTurn = readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8');
+  const fakePi = readFileSync(path.join(desktop, 'src/real/chats/tests/fixtures/fake_pi.mjs'), 'utf8');
+
+  // Cards show elapsed time and step count for running tasks (Pi/ACP and web search).
+  assert.match(view, /export function stepsText\(steps\)/);
+  assert.match(view, /data-agent-steps/);
+  assert.match(view, /data-web-steps/);
+  assert.match(view, /data-web-elapsed/);
+  assert.match(view, /live\.task_steps/);
+  assert.match(view, /export function webTaskHtml\(task/);
+  assert.match(view, /export function webTasksHtml\(tasks/);
+  assert.match(view, /live\.web_state_running/);
+  assert.match(hub, /"steps": g\.steps/);
+  assert.match(hub, /step_seqs: HashSet<i64>/);
+  assert.match(hub, /step_ids: HashSet<String>/);
+  assert.match(websearch, /steps: 1/);
+  assert.match(websearch, /"steps": t\.steps/);
+
+  // Add a line by typing on the card or by voice (task_add_line).
+  assert.match(view, /data-task-line-input="\$\{esc\(String\(id\)\)\}"/);
+  assert.match(view, /data-action="live-task-line"/);
+  assert.match(view, /live\.task_line_placeholder/);
+  assert.match(view, /taskLinesHtml\(run\.lines\)/);
+  assert.match(view, /taskLinesHtml\(task\.notes\)/);
+  assert.match(screen, /'live-task-line': \(b\) => \{ void sendTaskLine\(b\.dataset\.id\); \}/);
+  assert.match(screen, /async function sendTaskLine\(id\)/);
+  assert.match(screen, /session\.addTaskLine\(id, text\)/);
+  assert.match(screen, /const raw = input\?\.value \?\? call\.taskLineDrafts\.get\(id\) \?\? '';/);
+  assert.match(screen, /const text = raw\.trim\(\);/);
+  assert.match(screen, /const latest = call\.taskLineDrafts\.get\(key\);[\s\S]*?if \(latest === undefined \|\| latest === raw\) call\.taskLineDrafts\.delete\(id\);/);
+  assert.match(screen, /current\.value = call\.taskLineDrafts\.get\(key\) \?\? '';[\s\S]*?refresh\(el\(\)\)/);
+  assert.match(screen, /if \(call\.taskLineSending\.has\(key\)\) return;/);
+  assert.match(view, /call\.taskLineSending\?\.has\(String\(id\)\) \? ' disabled' : ''/);
+  assert.match(screen, /const lost = focused && \(!focused\.isConnected \|\| !focused\.getClientRects\(\)\.length\);/);
+  assert.match(screen, /const kept = document\.activeElement && document\.activeElement !== document\.body/);
+  assert.match(screen, /data-task-line-input/);
+  assert.match(screen, /call\.taskLineDrafts\.set/);
+  assert.match(call, /export async function addTaskLine\(id, text\)/);
+  assert.match(call, /api\.liveTaskLine\(id \|\| null, line\)/);
+  assert.match(api, /liveTaskLine: \(id, text\) => call\('live_task_line'/);
+  assert.match(api, /liveAgentStop: \(id = null\) => call\('live_agent_stop'/);
+  assert.match(tool, /TASK_LINE_TOOL/);
+  assert.match(tool, /"task_add_line"/);
+  assert.match(tool, /super::super::add_task_line\(app, handle, Some\(task_id\), &line\)/);
+  assert.match(tool, /"task_target_required"["\s\S]*?agent_status/);
+  assert.match(tool, /"task_not_found"/);
+  assert.match(tool, /"required": \["task", "line"\]/);
+  assert.match(tool, /status\["web_tasks"\] = json!\(super::super::websearch::model_tasks\(app\)\)/);
+  assert.match(websearch, /pub fn model_tasks\(app: &Arc<App>\) -> Vec<Value>/);
+  assert.match(hub, /"id": r\.id,/);
+  assert.match(liveMod, /pub async fn add_task_line/);
+  assert.match(websearch, /pub async fn add_line/);
+  assert.match(hub, /pub fn add_line\(&self, task_id: Option<&str>, line: &str\)/);
+  assert.match(piTurn, /"type": "steer"/);
+  assert.match(fakePi, /cmd\.type === "steer"/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8'), /pub async fn live_task_line/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_task_line/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_task_line/);
+  assert.match(css, /\.live-task-add/);
+  assert.match(css, /\.live-task-lines/);
+  // One compact shown task card keeps the normal card gap; the orb module is never hidden by a card.
+  assert.match(css, /\.live-agent-panel \{[^}]*gap: var\(--layout-card-gap\)/);
+  assert.doesNotMatch(css, /^[ \t]*\.live-orb-module \{ display: none; \}/m, 'no global orb-module hide rule (the 400px setup rule is scoped to data-setup)');
+  assert.match(css, /\.live-room:not\(\[data-avatar="chan"\]\):has\(:where\(\.live-agent-run:not\(\[hidden\]\)\)\) \.live-orb \{[^}]*width: 6rem/);
+  assert.match(css, /\.live-agent-panel \.live-agent-run \{[^}]*padding: var\(--space-12\);[^}]*gap: var\(--space-4\)/);
+  // The deck shows one card at a time, with a chip row above the message box and a flagged approval chip.
+  assert.match(view, /export function taskChipsHtml\(entries, selectedKey/);
+  assert.match(view, /data-action="live-task-select" data-task-key=/);
+  assert.match(view, /aria-pressed="\$\{pressed\}"/);
+  assert.match(view, /data-pending="true"/);
+  assert.match(view, /data-attention="true"/);
+  assert.match(view, /data-failed="true"/);
+  assert.match(view, /data-chip-elapsed=/);
+  assert.match(view, /live\.task_chip_approval/);
+  assert.match(view, /live-task-chip-detail/);
+  assert.match(view, /function chipDetailText\(entry\)/);
+  assert.match(view, /detail\.trim\(\) !== title/, 'an approval card whose detail repeats its title shows it once');
+  assert.match(view, /card\.kind === 'agent_permission'\) return String\(card\.title \|\| card\.detail/, 'approval chip carries its command');
+  assert.match(view, /if \(entry\?\.type === 'run'\) \{[\s\S]*?return lineText\(run\) \|\| String\(run\.line \|\| run\.folder/, 'running-task chip detail uses the translated progress text');
+  assert.match(view, /data-deck-card="run:\$\{esc\(run\.run_id\)\}"/);
+  assert.match(view, /data-deck-card="web:\$\{esc\(task\.id\)\}"/);
+  assert.match(screen, /taskDeckEntries\(\{[\s\S]*?confirms: state\.confirms,[\s\S]*?agentCards: call\.agentCards,[\s\S]*?run,[\s\S]*?webTasks: call\.webTasks,[\s\S]*?approvalSeen: call\.approvalSeen/);
+  assert.match(screen, /orderTaskDeck\(rawEntries, \{ resultSeen: call\.resultSeen \}\)/);
+  assert.match(screen, /resolveTaskDeck\(\{/);
+  assert.match(screen, /retainDeckOrder\(ordered, view\.deckOrder\)/);
+  assert.match(screen, /entry\.cls === 1 \|\| entry\.cls === 2/);
+  assert.match(screen, /deckInteractionBlocked\(root\)/);
+  assert.match(screen, /const card = view\.deckSelected\s*\?\s*root\.querySelector/);
+  assert.match(screen, /const chips = root\.querySelector\('#live-task-chips:not\(\[hidden\]\)'\);/);
+  assert.match(screen, /const hovering = zones\.some\(\(zone\) => zone\.matches\?\.\(':hover'\)\);/);
+  assert.match(screen, /const pointerDown = !!\(view\.deckPointerDown && view\.deckPointerDownInDeck\);/);
+  assert.match(screen, /card\.hidden = card\.dataset\.deckCard !== view\.deckSelected/);
+  assert.match(screen, /const showChips = displayOrder\.length > 1 \|\| \(displayOrder\.length === 1 && view\.deckSelected !== displayOrder\[0\]\.key\);/);
+  assert.match(screen, /const panelScroll = \[\];/);
+  assert.match(screen, /panelScroll\.push\(\{ key: node\.dataset\.deckCard, top: node\.scrollTop, replyTop: reply\?\.scrollTop \|\| 0 \}\);/);
+  assert.match(screen, /if \(node\.scrollTop !== saved\.top\) node\.scrollTop = saved\.top;/);
+  assert.match(screen, /if \(reply && reply\.scrollTop !== saved\.replyTop\) reply\.scrollTop = saved\.replyTop;/);
+  assert.match(screen, /if \(activeNow\.dataset\?\.action\) selector = `\[data-action=/);
+  assert.match(screen, /if \(panelFocus\) \{[\s\S]*?const target = node\?\.querySelector\(panelFocus\.selector\);[\s\S]*?target\.focus\(\{ preventScroll: true \}\)/, 'task card scroll and focus survive unrelated redraws');
+  assert.match(screen, /chips\.hidden = !showChips;/);
+  // The page reports only the shown approval id, clears it on hide/leave/reload, and arms swapped buttons briefly.
+  assert.match(screen, /reportShownCard\(deckApprovalId\(selectedEntry\)\)/);
+  assert.match(screen, /api\.liveConfirmShown/);
+  assert.match(screen, /clearShownReport\(\)/);
+  assert.match(screen, /await clearReports;/);
+  assert.match(screen, /const DECK_ARM_MS = 180;/);
+  assert.match(screen, /const DECK_AUTO_ARM_MS = 600;/);
+  assert.match(screen, /card\.dataset\.deckArmed = armed \? 'true' : 'false';/);
+  assert.match(screen, /actions\.inert = true;/);
+  assert.match(screen, /actions\.removeAttribute\('inert'\)/);
+  assert.match(screen, /if \(selectedKey && selectedKey !== prevSelected\) \{[\s\S]*?view\.deckArmedUntil = now \+ \(focusEntry \? DECK_ARM_MS : DECK_AUTO_ARM_MS\);/);
+  assert.match(css, /\[data-deck-armed="false"\] \.live-confirm-actions \{ pointer-events: none; \}/);
+  assert.match(css, /\.live-task-chip\[data-failed="true"\]/);
+  assert.match(css, /\.live-task-chip\[data-failed="true"\]\[aria-pressed="true"\]/);
+  assert.match(api, /liveConfirmShown: \(id = null, shown_token = null\) => call\('live_confirm_shown', \{ id: id \|\| null, \.\.\.\(shown_token != null \? \{ shown_token \} : \{\}\) \}\)/);
+  assert.match(screen, /const token = session\.newShownToken\(\);[\s\S]*?session\.clearPendingAudio\(\);[\s\S]*?api\.liveConfirmShown\(next, token\)/, 'a shown-card switch drops buffered audio and reports a new token');
+  assert.match(screen, /function clearShownReport\(\)[\s\S]*?const token = session\.newShownToken\(\);[\s\S]*?session\.clearPendingAudio\(\);[\s\S]*?queueShownReport\(null, token\)/);
+  assert.match(screen, /function modalCoversCard\(\) \{\s*return !!globalThis\.document\?\.querySelector\?\.\('dialog\[open\]'\);\s*\}/);
+  assert.match(screen, /if \(view\.deckHidden \|\| modalCoversCard\(\)\) \{ clearShownReport\(\); return; \}/, 'a modal covering the approval clears its shown report');
+  assert.match(screen, /const onDialogToggle = \(\) => \{ if \(view\) refresh\(el\(\)\); \};/);
+  assert.match(screen, /document\.addEventListener\('toggle', onDialogToggle, true\);/);
+  assert.match(screen, /document\.addEventListener\('close', onDialogToggle, true\);/);
+  assert.match(screen, /document\.removeEventListener\('toggle', onDialogToggle, true\);/);
+  assert.match(screen, /document\.removeEventListener\('close', onDialogToggle, true\);/);
+  assert.match(screen, /if \(what === 'live\.context_renewed' && view && view\.deckReportedShown\) view\.deckReportedShown = undefined;/, 'a renewed session re-reports the still-shown card with a fresh token');
+  assert.match(call, /shownToken: Math\.floor\(Math\.random\(\) \* 0xffffffffffff\) \+ 1/);
+  assert.match(call, /export function newShownToken\(\)/);
+  assert.match(call, /export function clearPendingAudio\(\)[\s\S]*?call\.capture\?\.acc\?\.reset\?\.\(\)/);
+  assert.match(call, /async function onAudioUnit\(unit, token, unitEndMs\)[\s\S]*?const shownToken = call\.shownToken;[\s\S]*?const voiceQuiet = !call\.muted && level <= SPEECH_RMS;[\s\S]*?await api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet\)/, 'audio is tagged with the shown token and page quiet captured at unit start');
+  assert.match(call, /export async function sendText\(text, shownToken = call\.shownToken\)/);
+  const cmds = readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8');
+  assert.match(cmds, /pub struct LiveAudioReq[\s\S]*?shown_token: Option<u64>/);
+  assert.match(cmds, /pub struct LiveTextReq[\s\S]*?shown_token: Option<u64>/);
+  assert.match(cmds, /pub struct LiveConfirmShownReq[\s\S]*?shown_token: Option<u64>/);
+  assert.match(cmds, /append_audio_for_shown\(app\.inner\(\), &req\.audio_base64, req\.video_frame\.as_deref\(\), req\.model_speaking, req\.headphones, req\.voice_quiet, req\.shown_token\)/);
+  assert.match(cmds, /voice_quiet: bool/);
+  assert.match(cmds, /send_text_for_shown\(app\.inner\(\), &req\.text, req\.video_frame\.as_deref\(\), req\.typing, req\.shown_token\)/);
+  assert.match(cmds, /report_shown_with_token\(app\.inner\(\), shown, req\.shown_token\)/);
+  const voice = readFileSync(path.join(desktop, 'src/real/live/vconfirm.rs'), 'utf8');
+  assert.match(voice, /pub fn page_shown_with_token\(&self, id: Option<&str>, token: Option<u64>\) -> bool/);
+  assert.match(voice, /pub fn note_level_for\(&self, level: f32, shown_token: Option<u64>\)/);
+  assert.match(voice, /pub fn note_text_with_token\(&self, shown_token: Option<u64>\)/);
+  assert.match(voice, /if !shown_token_matches\(&g\.shown, shown_token\) \{\s*return;\s*\}/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn append_audio_for_shown\([\s\S]*?let level = vconfirm::rms_of\(&audio\);\s*gated = !headphones && \(model_speaking \|\| app\.live\.speech\.is_audible\(\)\);\s*if gated \{\s*if voice_quiet \{\s*app\.live\.voice\.note_level_for\(0\.0, shown_token\);[\s\S]*?\} else \{[\s\S]*?note_level_for\(level, shown_token\);/, 'playback-gated loud audio is unknown; only page-established quiet may count, and headphones bypass gating');
+  assert.match(voice, /quiet_since_shown: bool/);
+  assert.match(voice, /if g\.shown\.is_some\(\) && !g\.quiet_since_shown \{[\s\S]*?return;/);
+  assert.match(voice, /g\.quiet_since_shown = false;\s*g\.shown = next\.map/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn send_text_for_shown\([\s\S]*?app\.live\.voice\.note_text_with_token\(shown_token\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8'), /pub async fn live_confirm_shown/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_confirm_shown/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_confirm_shown/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/vconfirm.rs'), 'utf8'), /pub fn page_shown\(&self, id: Option<&str>\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/vconfirm.rs'), 'utf8'), /pub fn shown_open\(&self, is_open: impl Fn\(&str\) -> bool\)/);
+  assert.match(voice, /pub fn shown_open_for_answer\(&self, is_open: impl Fn\(&str\) -> bool\) -> Option<\(String, bool, bool\)>/);
+  assert.match(voice, /"card": \{ "type": "string", "description": "屏幕上当前显示的确认卡 id/);
+  assert.match(voice, /"required": \["allow", "card"\]/);
+  assert.match(voice, /let prompt = format!\("屏幕确认卡 id：\{id\}（调用 answer_confirm 时必须把 card 参数原样填成这个 id/);
+  assert.match(voice, /if card != id \{[\s\S]*?waiting_for_user/, 'an answer naming another card never settles the shown card');
+  assert.match(voice, /if requires_card && card\.is_none\(\) \{[\s\S]*?waiting_for_user/, 'a tokenized shown card requires the card id');
+  assert.doesNotMatch(readFileSync(path.join(desktop, 'src/real/live/vconfirm.rs'), 'utf8'), /newest_open/);
+  assert.match(view, /entries\.length === 1 && entries\[0\]\.key === selectedKey/);
+  assert.match(screen, /'live-task-select': \(b\) => \{/);
+  assert.match(screen, /view\.deckSelected = key;/);
+  assert.match(screen, /'live-task-select': \(b\) => \{[\s\S]*?if \(view\.deckSelected !== key\) \{[\s\S]*?view\.deckArmedUntil = Date\.now\(\) \+ DECK_ARM_MS;/, 'manual chip switches also start the arm delay');
+  assert.match(screen, /class="live-task-chips" id="live-task-chips"/);
+  assert.match(screen, /role="group" aria-label="\$\{ta\('live\.task_chip_group'\)\}"/);
+  assert.match(screen, /data-deck-card="confirm:\$\{esc\(id\)\}"/);
+  assert.match(css, /\.live-task-chips \{[^}]*flex-wrap: wrap[^}]*max-height: calc\(var\(--layout-control-h-sm\) \* 2 \+ var\(--space-12\)\)[^}]*overflow-y: auto/, 'chip list wraps, is height-bounded and scrolls instead of hiding controls');
+  assert.match(css, /\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-task-chips \{[^}]*max-height: var\(--layout-control-h-sm\)/, '400px chip list is bounded to one row so card and controls stay visible');
+  assert.match(css, /\.live-task-chip-detail \{[^}]*text-overflow: ellipsis/);
+  assert.match(css, /\.live-task-chip\[aria-pressed="true"\]/);
+  assert.match(css, /\.live-task-chip\[data-pending="true"\]/);
+  assert.match(css, /\.live-task-chip\[aria-pressed="true"\], \.live-task-chip\[data-pending="true"\]\[aria-pressed="true"\][^}]*background: var\(--color-slab-button\)/, 'selected approval chip uses the selected fill');
+  assert.match(css, /@media \(max-width: 860px\) \{[\s\S]*?\.live-task-chip-elapsed \{ display: none; \}/);
+  assert.match(css, /\.live-room:not\(\[data-avatar="chan"\]\):has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-orb-module \{[^}]*calc\(6rem \* 1\.32\)[^}]*calc\(6rem \* 1\.32\)/, 'orb module stays square with a card so rings stay circles');
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-top \{ grid-area: top; display: flex;/, 'compact 400px layout keeps the header visible');
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-stage-status \{ display: block; margin: 0; font: var\(--type-section-head\)/, 'compact 400px layout keeps the status beside the small avatar');
+  assert.match(css, /\.live-room:not\(\[data-avatar="chan"\]\):has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-orb \{ display: block; width: 2\.625rem; margin-block: 0; \}/, 'compact 400px layout keeps a small orb visible');
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-type:not\(\[hidden\]\) \{ display: flex;/, 'compact 400px layout keeps the one-line message input');
+  // A running task shows the 117 work pose, and switching chips only hides cards, never clearing drafts.
+  assert.match(screen, /tasksActive: session\.hasRunningTasks\(\)/);
+  assert.match(readFileSync(path.join(ui, 'js/live/avatar-stage.js'), 'utf8'), /snapshot\.tasksActive === true/);
+  const selectAction = screen.slice(screen.indexOf("'live-task-select':"), screen.indexOf("'live-task-line':"));
+  assert.doesNotMatch(selectAction, /taskLineDrafts|agentDrafts/);
+  assert.match(screen, /call\.taskLineDrafts\.set\(e\.target\.dataset\.taskLineInput, e\.target\.value\)/);
+  assert.match(screen, /const draftOf = \(id\) => call\.taskLineDrafts\.get\(id\) \|\| ''/);
+  assert.match(view, /draft \? ` value="\$\{esc\(String\(draft\)\)\}"` : ''/);
+
+  // Web task cards live outside the call state and update from live.web.status.
+  assert.match(call, /webTasks: \[\]/);
+  assert.match(call, /dismissedWebTasks: new Set\(\)/);
+  assert.match(call, /if \(!id \|\| call\.dismissedWebTasks\.has\(id\)\) return;/);
+  assert.match(call, /export function dismissWebTask\(id\)[\s\S]*?call\.dismissedWebTasks\.add\(key\)/);
+  assert.match(call, /if \(call\.dismissedWebTasks\.has\(String\(t\.id \|\| ''\)\)\) continue;/, 'dismissed search cards stay closed across restore snapshots');
+  assert.match(call, /ev\.type === 'live\.web\.status'/);
+  assert.match(call, /upsertWebTask\(ev\)/);
+  assert.match(call, /const webTaskFinished = \(state\) => state === 'done' \|\| state === 'failed' \|\| state === 'cancelled';/);
+  assert.match(call, /if \(prev && webTaskFinished\(prev\.state\) && !webTaskFinished\(ev\.state\)\) return;/, 'a late running event cannot revive a finished search card');
+  assert.match(call, /export function hasRunningTasks\(\)/);
+  assert.match(screen, /webTasksHtml\(call\.webTasks, call\.taskLineDrafts\)/);
+  assert.match(screen, /'live-web-dismiss': \(b\) => \{ session\.dismissWebTask\(b\.dataset\.id\); \}/);
+  assert.match(view, /live\.web_state_/);
+  assert.match(call, /status\.web_tasks/);
+  assert.match(call, /existing\.state !== 'running' \|\| t\.state === 'running'/);
+  assert.match(call, /while \(call\.webTasks\.length > 8\) \{[\s\S]*?const drop = call\.webTasks\.findIndex\(\(t\) => t\.state !== 'running'\);/);
+  assert.match(call, /if \(drop < 0\) break;/);
+
+  // Ending a call while tasks run asks Let it finish / Stop, with Stop focused (default).
+  const stopFlow = screen.slice(screen.indexOf('async function stopFlow()'), screen.indexOf('async function sendTaskLine('));
+  assert.match(stopFlow, /session\.hasRunningTasks\(\)/);
+  assert.match(stopFlow, /confirmDialog\(\{/);
+  assert.match(stopFlow, /ok: t\('live\.end_tasks_keep'\)/);
+  assert.match(stopFlow, /cancel: t\('live\.end_tasks_stop'\)/);
+  assert.match(stopFlow, /cancelPrimary: true/);
+  assert.match(stopFlow, /session\.stop\(keep\)/);
+  assert.match(util, /cancelPrimary = false/);
+  assert.match(util, /cancelPrimary \? 'btn-outline' : danger \? 'btn-danger' : 'btn-primary'/);
+  assert.match(util, /cancelPrimary \? 'btn-primary' : 'btn-ghost'/);
+  assert.match(util, /cancelb\.focus\(\)/);
+  assert.match(desktopCss, /#dlg-confirm #dc-cancel\.btn-primary:focus \{[^}]*outline: var\(--layout-focus-w\) solid var\(--color-focus\)/);
+  assert.ok(stopFlow.indexOf("ok: t('live.end_tasks_keep')") < stopFlow.indexOf("cancel: t('live.end_tasks_stop')"));
+  assert.match(screen, /live\.end_tasks_title/);
+  assert.match(screen, /live\.end_tasks_body/);
+  assert.match(call, /export async function stop\(keepTasks = false\)/);
+  assert.match(call, /api\.liveStopChoice\(!!keepTasks\)/);
+  assert.match(api, /liveStopChoice: \(keep_tasks\) => call\('live_stop_choice'/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8'), /pub async fn live_stop_choice/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_stop_choice/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_stop_choice/);
+  assert.match(liveMod, /pub async fn stop_with_choice/);
+
+  assert.match(view, /data-action="live-agent-stop" data-id="\$\{esc\(run\.run_id\)\}"/);
+  assert.match(view, /data-action="live-agent-stop" data-id="\$\{esc\(task\.id\)\}"/);
+  assert.match(call, /export async function stopAgent\(id = null\)/);
+  assert.match(screen, /session\.stopAgent\(b\?\.dataset\?\.id \|\| null\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn stop_task/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/agent/cmds.rs'), 'utf8'), /req: Option<Value>/);
+  assert.match(hub, /pub async fn stop_run/);
+  assert.match(hub, /r\.tool == super::tool::WORK_TOOL && g\.pi\.is_none\(\) && !g\.stop_requested && !g\.call_ended/);
+  assert.match(websearch, /"status": "cancelled",\s*"reason": "stopped"/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /s\.add_steering\(reply, &line\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /let mut had_steer = false;/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /if status == Status::Done && !had_steer/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /runtime\.forget_reusable\(generation\);/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/mod.rs'), 'utf8'), /pub\(super\) fn forget_reusable\(&self, generation: u64\)/);
+  assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /pub fn add_steering\(&self, reply: MessageId, content: &str\)/);
+  assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /Anchor to the generating reply and its existing steering messages/);
+  assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /parent_id = \?2 AND role = 'user'/);
+  assert.match(hub, /conn\.client\.start_request\("session\/prompt"/);
+  assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /live_conversation\(tx, conversation\)\?;[\s\S]*?live_message\(tx, conversation, reply\)\?\.role != Role::Assistant/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/agent/acp.rs'), 'utf8'), /pub\(crate\) fn start_request/);
+  assert.match(hub, /if g\.stop_requested \|\| g\.call_ended \{\s*AcpNext::Cancelled/);
+  assert.match(hub, /AcpNext::Cancelled => self\.finish\(&run, "stopped", "已停止", None\)/);
+
+  assert.match(websearch, /if alive \{\s*tools::emit_live\(handle, json!\(\{ "type": "live\.tool\.result"/);
+  assert.match(hub, /const MAX_PENDING_LINES: usize = 8;/);
+  assert.match(hub, /if g\.follow_ups\.len\(\) >= MAX_PENDING_LINES \{\s*return Err\("too_many_lines"\.into\(\)\);/);
+  assert.match(hub, /const MAX_TASK_LINES: usize = 8;/);
+  assert.match(websearch, /if line\.chars\(\)\.count\(\) > MAX_NOTE_CHARS \{\s*return Err\("note_too_long"\.into\(\)\);/);
+  assert.match(websearch, /fn bounded_notes\(notes: &\[String\]\) -> Vec<String> \{\s*\/\/ add_line rejects anything over MAX_NOTE_CHARS, so accepted lines are delivered whole here\.\s*notes\.to_vec\(\)/);
+  assert.match(websearch, /let id = format!\("web-\{\}", app\.seq\.fetch_add\(1, Ordering::SeqCst\)\);/);
+  assert.match(websearch, /pub call_id: String/);
+  assert.match(hub, /let kept = run\.inner\.lock\(\)[\s\S]*?kept_after_call;[\s\S]*?if !kept \{\s*self\.cancel_run_with/);
+  assert.match(websearch, /pub fn cancel_task/);
+  assert.match(websearch, /pub fn cancel_running\(app: &Arc<App>, _handle: Option<&AppHandle>, include_kept: bool\)/);
+  assert.match(websearch, /if !include_kept && t\.keep\.load/);
+  assert.match(liveMod, /websearch::keep_running\(app\);\s*\} else \{\s*websearch::cancel_running\(app, Some\(h\), true\)/);
+  assert.match(liveMod, /websearch::cancel_running\(app, Some\(handle\), false\)/);
+  assert.match(hub, /let suppress_delivery = \{/);
+  assert.match(hub, /g\.kept_after_call \|\| g\.call_ended \|\| g\.stop_requested/);
+  assert.match(hub, /perm_gate: Mutex<\(\)>/);
+  assert.match(hub, /is_terminal\(g\.state\)/);
+  // Safety: unanswered cards are denied at hang-up; kept tasks never get a new approval after hang-up.
+  assert.match(hub, /pub fn on_call_end_choice\(&self, keep: bool\)/);
+  assert.match(hub, /kept_after_call/);
+  assert.match(hub, /a_line_added_while_pi_is_starting_is_delivered_once_pi_is_ready|follow_ups\.drain/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /held\.set_steer\(steer_tx\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/turn.rs'), 'utf8'), /pub\(super\) fn close_steer\(&self\)/);
+  assert.match(piTurn, /held\.close_steer\(\);\s*while let Ok\(line\) = steer_rx\.try_recv\(\)[\s\S]*?let stopped = stopping/);
+  assert.match(piTurn, /line = steer_rx\.recv\(\), if !steer_closed => match line/, 'steering is forwarded while approvals and host searches wait');
+  assert.match(hub, /self\.drop_run_perms\(&run, "call_ended"\)/);
+  assert.match(hub, /kept_after_call \{/);
+  assert.match(hub, /driver\.decide\(turn\.conversation, &turn\.request, seq, false\)/);
+  assert.match(hub, /outcome.*cancelled/);
+  assert.match(websearch, /pub fn keep_running/);
+  assert.match(websearch, /pub fn cancel_running/);
+  assert.match(websearch, /fn finish_task/);
+  assert.match(liveMod, /websearch::keep_running\(app\)/);
+  assert.match(liveMod, /websearch::cancel_running\(app, Some\(h\), true\)/);
+  assert.match(liveMod, /matches!\(reason, "stopped" \| "session_replaced"\) && app\.live\.agent\.has_live_model_run\(\)/);
+  assert.match(liveMod, /A Pi task started in the tiny gap[\s\S]*?live_agent_pi_busy/);
+
+  // Kept tasks keep a visible stop button on the card and the top-bar pill.
+  assert.match(view, /data-action="live-agent-stop"/);
+  assert.match(call, /call\.engineHeld \|\| !!call\.statusInfo\?\.engine\?\.running \|\| hasRunningTasks\(\)/);
+  assert.match(screen, /session\.hasRunningTasks\(\)/);
+  assert.match(screen, /live\.pill_task_running/);
+
+  for (const key of ['live.task_steps', 'live.task_line_placeholder', 'live.task_line_label', 'live.task_line_send', 'live.task_line_added', 'live.task_line_failed', 'live.task_chip_group', 'live.task_chip_approval', 'live.web_state_running', 'live.web_state_done', 'live.web_state_failed', 'live.web_state_cancelled', 'live.end_tasks_title', 'live.end_tasks_body', 'live.end_tasks_keep', 'live.end_tasks_stop', 'live.pill_task_running', 'msg.live_task_line_no_task', 'msg.live_task_line_stopping', 'msg.live_task_line_invalid']) {
+    assert.ok(zh[key] && en[key], key);
+    assert.doesNotMatch(String(zh[key]), /\u3002/, key);
+  }
+  assert.match(zh['live.end_tasks_keep'], /做完/);
+  assert.match(zh['live.end_tasks_stop'], /停/);
+  assert.match(en['live.end_tasks_keep'], /finish/i);
+  assert.match(en['live.end_tasks_stop'], /stop/i);
+  assert.ok(zh['live.end_tasks_body'].length <= 20, 'the Chinese dialog body stays one short line');
+  assert.ok(en['live.end_tasks_body'].length <= 40, 'the English dialog body stays one short line');
+  assert.match(zh['live.end_tasks_body'], /拒绝/);
+  assert.match(en['live.end_tasks_body'], /refused/i);
+});
+
+test('task deck: priority order, approval auto-show guards, shown reports and draft preservation', async () => {
+  const {
+    taskDeckEntries, orderTaskDeck, retainDeckOrder, resolveTaskDeck, deckApprovalId, taskDeckClass,
+  } = await import(pathToFileURL(path.join(ui, 'js/live/taskdeck.js')).href);
+
+  // Priority order: 1 waiting (soonest expiry first, then longest waiting), 2 failed/stuck, 3 finished unseen,
+  // 4 running stable, 5 rest. Chips follow this order.
+  const manual = [
+    { key: 'web:cancel', type: 'web', pendingApproval: false, task: { state: 'cancelled' } },
+    { key: 'web:running', type: 'web', pendingApproval: false, task: { state: 'running' } },
+    { key: 'web:seen', type: 'web', pendingApproval: false, task: { state: 'done' } },
+    { key: 'web:unseen', type: 'web', pendingApproval: false, task: { state: 'done' } },
+    { key: 'run:failed', type: 'run', pendingApproval: false, task: { state: 'failed' } },
+    { key: 'confirm:c', type: 'confirm', pendingApproval: true, card: { id: 'c', kind: 'deploy' }, seen_ms: 10, deadline_ms: 50 },
+    { key: 'run:running', type: 'run', pendingApproval: false, task: { state: 'running' } },
+  ];
+  const ordered = orderTaskDeck(manual, { resultSeen: new Set(['web:seen']) });
+  assert.deepEqual(ordered.map((e) => e.key), ['confirm:c', 'run:failed', 'web:unseen', 'web:running', 'run:running', 'web:cancel', 'web:seen']);
+  assert.deepEqual(ordered.map((e) => e.cls), [1, 2, 3, 4, 4, 5, 5]);
+  assert.equal(taskDeckClass(manual[2], { resultSeen: new Set() }), 3);
+  assert.equal(taskDeckClass(manual[2], { resultSeen: new Set(['web:seen']) }), 5);
+
+  // Two waiting approvals: one that expires sooner goes first even if it arrived later; ties/longest waiting first.
+  const approvalSeen = new Map([['conf-old', 100], ['conf-new', 300], ['agent-ext', 200], ['agent-pi', 250], ['agent-task', 400]]);
+  const waitRaw = taskDeckEntries({
+    confirms: [{ id: 'conf-old', kind: 'web_search', query: 'old' }, { id: 'conf-new', kind: 'web_search', query: 'new' }],
+    agentCards: [
+      { id: 'agent-ext', kind: 'agent_permission', agent: { name: 'A' }, action: 'edit', timeout_s: 600 },
+      { id: 'agent-pi', kind: 'agent_permission', agent: { name: 'Pi' }, action: 'execute', timeout_s: 120 },
+      { id: 'agent-task', kind: 'agent_task', agent: { name: 'Pi' } },
+    ],
+    approvalSeen,
+    now: 500,
+  });
+  const waitOrdered = orderTaskDeck(waitRaw, { resultSeen: new Set() });
+  assert.deepEqual(waitOrdered.map((e) => e.key), ['confirm:agent-pi', 'confirm:agent-ext', 'confirm:conf-old', 'confirm:conf-new', 'confirm:agent-task']);
+  assert.equal(waitOrdered[0].deadline_ms, 120250);
+  assert.equal(waitOrdered[1].deadline_ms, 600200);
+  assert.equal(waitOrdered[2].deadline_ms, null);
+
+  // resolveTaskDeck: manual selection holds against existing approvals, new class 1/2 attention shows when
+  // the shown card needs nothing, blocked defers it, shown-waiting keeps itself, disappeared advances top order.
+  const baseEntries = (extra = []) => orderTaskDeck(taskDeckEntries({
+    confirms: [{ id: 'c-old', kind: 'web_search', query: 'old' }],
+    agentCards: extra,
+    run: { run_id: 'r', state: 'running', started_ms: 1 },
+    approvalSeen: new Map([['c-old', 100], ...extra.map((c, i) => [c.id, 200 + i])]),
+    now: 300,
+  }), { resultSeen: new Set() });
+  let entries = baseEntries();
+  let s = resolveTaskDeck({ entries, selected: null, attentionKeys: [], pendingAdvance: false, blocked: false });
+  assert.equal(s.selected, 'confirm:c-old', 'first show prefers the waiting approval');
+  assert.equal(s.changed, true);
+  // Manual selection of a running task holds while existing approvals remain.
+  s = resolveTaskDeck({ entries, selected: 'run:r', attentionKeys: [], pendingAdvance: false, blocked: false });
+  assert.equal(s.selected, 'run:r');
+  assert.equal(s.changed, false);
+  // A new approval appears: shown card needs nothing -> show it at once (top among newly appeared).
+  const withNew = baseEntries([{ id: 'c-new', kind: 'agent_permission', agent: { name: 'Pi' }, action: 'read', timeout_s: 60 }]);
+  s = resolveTaskDeck({ entries: withNew, selected: 'run:r', attentionKeys: ['confirm:c-new'], pendingAdvance: false, blocked: false });
+  assert.equal(s.selected, 'confirm:c-new');
+  assert.equal(s.changed, true);
+  assert.equal(s.consumeAttention, true);
+  assert.deepEqual(s.attentionKeys, []);
+  // Same arrival while typing/focused/hovering: keep shown card and pending attention; apply after the guard ends.
+  s = resolveTaskDeck({ entries: withNew, selected: 'run:r', attentionKeys: ['confirm:c-new'], pendingAdvance: false, blocked: true });
+  assert.equal(s.selected, 'run:r');
+  assert.equal(s.pendingAdvance, true);
+  assert.deepEqual(s.attentionKeys, ['confirm:c-new']);
+  s = resolveTaskDeck({ entries: withNew, selected: 'run:r', attentionKeys: s.attentionKeys, pendingAdvance: true, blocked: false });
+  assert.equal(s.selected, 'confirm:c-new', 'the deferred new card opens as soon as the interaction ends');
+  assert.equal(s.pendingAdvance, false);
+  // Shown card is itself waiting: keep it and light the other chip; attention is accounted, no steal
+  // even if the new card has an earlier deadline.
+  s = resolveTaskDeck({ entries: waitOrdered, selected: 'confirm:conf-new', attentionKeys: ['confirm:agent-pi'], pendingAdvance: false, blocked: false });
+  assert.equal(s.selected, 'confirm:conf-new', 'a shown waiting approval is never replaced by a newly arrived one');
+  assert.equal(s.changed, false);
+  assert.equal(s.consumeAttention, true);
+  // A failed task appearing (class 2) also auto-shows when the shown card needs nothing, and never when blocked.
+  const failedEntries = orderTaskDeck(taskDeckEntries({
+    confirms: [{ id: 'c-old', kind: 'web_search', query: 'old' }],
+    run: { run_id: 'r', state: 'running', started_ms: 1 },
+    webTasks: [{ id: 'w-fail', state: 'failed', started_ms: 2 }],
+    approvalSeen: new Map([['c-old', 100]]),
+    now: 300,
+  }), { resultSeen: new Set() });
+  s = resolveTaskDeck({ entries: failedEntries, selected: 'run:r', attentionKeys: ['web:w-fail'], pendingAdvance: false, blocked: false });
+  assert.equal(s.selected, 'web:w-fail', 'a newly failed task opens when the shown card needs nothing');
+  // Selected card disappeared: advance to first in priority order; blocked defers but keeps pendingAdvance.
+  s = resolveTaskDeck({ entries: withNew, selected: 'confirm:c-gone', attentionKeys: [], pendingAdvance: false, blocked: false });
+  assert.equal(s.selected, withNew[0].key, 'a vanished card advances to the top of priority order');
+  s = resolveTaskDeck({ entries: withNew, selected: 'confirm:c-gone', attentionKeys: [], pendingAdvance: false, blocked: true });
+  assert.equal(s.selected, null, 'a vanished card does not swap anything in while blocked');
+  assert.equal(s.pendingAdvance, true);
+  s = resolveTaskDeck({ entries: withNew, selected: null, attentionKeys: [], pendingAdvance: s.pendingAdvance, blocked: false });
+  assert.equal(s.selected, withNew[0].key, 'the deferred advance applies as soon as interaction ends');
+  s = resolveTaskDeck({ entries: withNew, selected: null, attentionKeys: [], pendingAdvance: false, blocked: true });
+  assert.equal(s.selected, null, 'a first card does not auto-open while typing with no shown card');
+  assert.equal(s.pendingAdvance, true);
+
+  // Order freeze while interacting keeps existing chip order and appends new entries until released.
+  const frozen = retainDeckOrder(['confirm:c-new', 'confirm:c-old', 'run:r'].map((key) => withNew.find((e) => e.key === key) || { key }), ['run:r', 'confirm:c-old']);
+  assert.deepEqual(frozen.map((e) => e.key), ['run:r', 'confirm:c-old', 'confirm:c-new']);
+  assert.equal(deckApprovalId({ pendingApproval: true, type: 'confirm', card: { id: 'c1' } }), 'c1');
+  assert.equal(deckApprovalId({ pendingApproval: true, type: 'agent-card', card: { id: 'agent-1' } }), 'agent-1');
+  assert.equal(deckApprovalId({ pendingApproval: false, type: 'run', task: { run_id: 'r' } }), null);
+
+  // Drafts live in call.taskLineDrafts/agentDrafts and are restored into markup; switching never clears them.
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  const view = readFileSync(path.join(ui, 'js/live/agentview.js'), 'utf8');
+  const selectAction = screen.slice(screen.indexOf("'live-task-select':"), screen.indexOf("'live-task-line':"));
+  assert.doesNotMatch(selectAction, /taskLineDrafts|agentDrafts/);
+  assert.match(screen, /const draftOf = \(id\) => call\.taskLineDrafts\.get\(id\) \|\| ''/);
+  assert.match(screen, /runHtml\(run, draftOf\(run\?\.run_id\)\) \+ webTasksHtml\(call\.webTasks, call\.taskLineDrafts\)/);
+  assert.match(screen, /call\.taskLineDrafts\.set\(e\.target\.dataset\.taskLineInput, e\.target\.value\)/);
+  assert.match(screen, /call\.agentDrafts\.set\(id, e\.target\.value\)/);
+  assert.match(view, /value="\$\{esc\(String\(draft\)\)\}"/);
+  assert.match(screen, /syncAgentCards\(agentCardsBox, call\.agentCards, call\.agentDrafts\)/);
 });

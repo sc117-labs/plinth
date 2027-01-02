@@ -9,7 +9,8 @@ import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText, visibleTools } from '../live/protocol.js';
 import { createCaptionView } from '../live/captions.js';
 import * as session from '../live/call.js';
-import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
+import { syncAgentCards, runHtml, webTasksHtml, taskChipsHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
+import { taskDeckEntries, orderTaskDeck, retainDeckOrder, resolveTaskDeck, deckApprovalId } from '../live/taskdeck.js';
 import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
 import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
@@ -29,6 +30,13 @@ const el = () => $('[data-view=live]');
 const HEARING_RMS = 0.02;
 /** Silence this long after listening starts, with nothing heard at all, points at the microphone. */
 const SILENT_HINT_MS = 8000;
+/** A swapped card's action buttons stay inert briefly so a click already on its way cannot hit them. */
+const DECK_ARM_MS = 180;
+/** A card the deck swaps in on its own (auto-show/advance) stays inert longer against stray clicks or words. */
+const DECK_AUTO_ARM_MS = 600;
+/** Debounce for re-checking the deck interaction guard while the pointer moves. */
+const DECK_REFRESH_MS = 45;
+let shownReportQueue = Promise.resolve();
 
 let generation = 0;
 /** What only the page on screen needs; null while another page is shown. */
@@ -85,6 +93,14 @@ function leaveView() {
   if (!old) return;
   view = null;
   if (old.raf) globalThis.cancelAnimationFrame?.(old.raf);
+  if (old.deckRefreshTimer) globalThis.clearTimeout?.(old.deckRefreshTimer);
+  if (old.deckArmTimer) globalThis.clearTimeout?.(old.deckArmTimer);
+  if (old.deckReportedShown !== null && old.deckReportedShown !== undefined) {
+    old.deckReportedShown = null;
+    const token = session.newShownToken();
+    session.clearPendingAudio();
+    queueShownReport(null, token);
+  }
   if (old.audioTimer) { try { globalThis.clearInterval?.(old.audioTimer); } catch { /* detached */ } }
   stopAudioProbe(old);
   old.avatar?.destroy?.();
@@ -95,6 +111,129 @@ function leaveView() {
 
 function prefersReducedMotion() {
   return !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+}
+
+/** Serialize shown-card reports so a clear and a following shown card cannot arrive out of order. */
+function queueShownReport(id, token = null) {
+  if (typeof api.liveConfirmShown !== 'function') return Promise.resolve();
+  const next = id || null;
+  shownReportQueue = shownReportQueue.catch(() => {}).then(() => api.liveConfirmShown(next, token)).catch(() => {});
+  return shownReportQueue;
+}
+
+/** Any modal dialog covers the approval card; speech behind it must not answer the card. */
+function modalCoversCard() {
+  return !!globalThis.document?.querySelector?.('dialog[open]');
+}
+
+/** Report the approval card currently shown to the backend (null when no approval card is shown). */
+function reportShownCard(id) {
+  if (!view || typeof api.liveConfirmShown !== 'function') return;
+  if (view.deckHidden || modalCoversCard()) { clearShownReport(); return; }
+  const next = id || null;
+  if (view.deckReportedShown === next) return;
+  const mine = view;
+  view.deckReportedShown = next;
+  // A new shown-card epoch: buffered audio from before this switch is dropped and already-captured units keep the old token.
+  const token = session.newShownToken();
+  session.clearPendingAudio();
+  shownReportQueue = shownReportQueue.catch(() => {}).then(() => api.liveConfirmShown(next, token)).then((res) => {
+    if (res && typeof res === 'object' && 'shown' in res) {
+      const actual = res.shown || null;
+      if (view === mine && mine.deckReportedShown === next && actual !== next) mine.deckReportedShown = actual;
+    }
+  }).catch(() => {
+    if (view === mine && mine.deckReportedShown === next) mine.deckReportedShown = undefined;
+  });
+}
+
+function clearShownReport() {
+  if (!view || view.deckReportedShown === null) return;
+  view.deckReportedShown = null;
+  const token = session.newShownToken();
+  session.clearPendingAudio();
+  queueShownReport(null, token);
+}
+
+/** A hidden or minimized main window counts as no card shown for the voice rule; restore re-reports the shown card. */
+async function syncMainWindowHidden(mine) {
+  if (!view || view !== mine) return;
+  let hidden = !!globalThis.document?.hidden;
+  if (!hidden) {
+    const w = (() => { try { return globalThis.__TAURI__?.window?.getCurrentWindow?.() || null; } catch { return null; } })();
+    if (w && typeof w.isMinimized === 'function' && typeof w.isVisible === 'function') {
+      try { hidden = !!(await w.isMinimized()) || !(await w.isVisible()); } catch { /* older backend */ }
+    }
+  }
+  if (!view || view !== mine) return;
+  const was = !!view.deckHidden;
+  view.deckHidden = hidden;
+  if (hidden) {
+    clearShownReport();
+    if (view.raf) { globalThis.cancelAnimationFrame?.(view.raf); view.raf = 0; }
+  } else if (was) {
+    refresh(el());
+  }
+}
+
+function scheduleDeckRefresh(delay = 0) {
+  if (!view) return;
+  if (view.deckRefreshTimer) globalThis.clearTimeout?.(view.deckRefreshTimer);
+  const mine = view;
+  view.deckRefreshTimer = globalThis.setTimeout?.(() => {
+    if (view !== mine) return;
+    view.deckRefreshTimer = 0;
+    if (el()) refresh(el());
+  }, Math.max(0, delay));
+}
+
+/** Interactions under which the deck must not swap, auto-advance or reorder. */
+function deckInteractionBlocked(root) {
+  if (!root || !view) return false;
+  const active = document.activeElement;
+  const typing = !!(active && root.contains(active) && (active.matches?.('input, textarea, select, [contenteditable="true"]') || active.isContentEditable));
+  const card = view.deckSelected
+    ? root.querySelector(`.live-overlay [data-deck-card="${CSS.escape(String(view.deckSelected))}"]:not([hidden])`)
+    : null;
+  const chips = root.querySelector('#live-task-chips:not([hidden])');
+  const zones = [card, chips].filter(Boolean);
+  const focused = !!(active && zones.some((zone) => zone.contains(active)));
+  const hovering = zones.some((zone) => zone.matches?.(':hover'));
+  const pointerDown = !!(view.deckPointerDown && view.deckPointerDownInDeck);
+  return typing || focused || hovering || pointerDown;
+}
+
+/** Hold a newly swapped card's action row inert for a short arm delay. */
+function applyDeckArm(root) {
+  if (!root || !view) return;
+  const armed = Date.now() >= (view.deckArmedUntil || 0);
+  if (armed && view.deckArmTimer) {
+    globalThis.clearTimeout?.(view.deckArmTimer);
+    view.deckArmTimer = 0;
+  }
+  const key = view.deckSelected;
+  const card = key ? root.querySelector(`.live-overlay [data-deck-card="${CSS.escape(String(key))}"]`) : null;
+  if (card) {
+    card.dataset.deckArmed = armed ? 'true' : 'false';
+    for (const actions of card.querySelectorAll('.live-confirm-actions')) {
+      if (armed) {
+        actions.inert = false;
+        actions.removeAttribute('inert');
+      } else {
+        actions.inert = true;
+        actions.setAttribute('inert', '');
+      }
+    }
+  }
+  if (!armed && !view.deckArmTimer) {
+    const mine = view;
+    const delay = Math.max(0, (view.deckArmedUntil || 0) - Date.now());
+    view.deckArmTimer = globalThis.setTimeout?.(() => {
+      if (view !== mine) return;
+      view.deckArmTimer = 0;
+      applyDeckArm(el());
+    }, delay);
+  }
 }
 
 /** Leaving the page does not end the call: only End, or hiding the window, does. */
@@ -151,6 +290,7 @@ function logSheet() {
 }
 
 function drawShell(root, status) {
+  if (view) view.typeStartedToken = null;
   root.innerHTML = `
     <div class="live-stage live-room" id="live-stage" data-active="false" data-orb="idle" data-video="none" data-avatar="${readAvatarChoice()}">
       <header class="live-top">
@@ -189,6 +329,7 @@ function drawShell(root, status) {
         <section id="live-confirms" class="live-confirms" aria-live="polite"><div id="live-cards"></div><div id="live-agent-cards"></div></section>
       </div>
       <footer class="live-dock">
+        <div class="live-task-chips" id="live-task-chips" role="group" aria-label="${ta('live.task_chip_group')}" hidden></div>
         <div class="live-type" id="live-type-row" hidden>
           <input class="live-type-input" id="live-type-input" type="text" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="${ta('live.type_placeholder')}" aria-label="${ta('live.type_label')}">
           <button type="button" class="btn btn-outline sm live-type-send" id="live-type-send" data-action="live-type-send">${ico('send', true)}<span>${esc(t('live.type_send'))}</span></button>
@@ -680,7 +821,7 @@ function confirmCardHtml(card) {
   }
   const typing = !!call.typing;
   const hintKey = typing ? 'live.confirm_type_or_click' : 'live.confirm_speak_or_click';
-  return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
+  return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" data-deck-card="confirm:${esc(id)}" tabindex="-1">
     <header>
       <span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>
       <h2 class="t-card-title">${esc(title)}</h2>${info.length ? infoButton(info, 'live.info', id) : ''}
@@ -822,23 +963,165 @@ function refreshDynamic(root) {
       + `<span>${esc(t('live.unit_count'))} <strong>${esc(String(s.unitCount))}</strong></span>`);
   }
   const confirms = $('#live-cards', root);
-  if (confirms) {
-    const fresh = state.confirms.some((c) => !confirms.querySelector(`[data-confirm-id="${CSS.escape(String(c.id))}"]`));
-    setHtml(confirms, state.confirms.map(confirmCardHtml).join(''));
-    const agentCard = syncAgentCards($('#live-agent-cards', root), call.agentCards, call.agentDrafts);
-    if (fresh || agentCard) {
-      // A new card must be seen and clicked: nothing may stay on top of it.
-      for (const id of ['#dlg-live-log', '#dlg-live-settings', '#dlg-live-personalize']) {
-        const dlg = $(id, root);
-        if (dlg?.open) closeDlg(dlg);
+  const agentCardsBox = $('#live-agent-cards', root);
+  const run = session.visibleRun();
+  const activeLine = document.activeElement?.matches?.('[data-task-line-input]')
+    ? { id: document.activeElement.dataset.taskLineInput, value: document.activeElement.value, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
+    : null;
+  const focusedChip = document.activeElement?.matches?.('.live-task-chip') ? document.activeElement.dataset.taskKey : null;
+  const now = Date.now();
+  const rawEntries = taskDeckEntries({
+    confirms: state.confirms,
+    agentCards: call.agentCards,
+    run,
+    webTasks: call.webTasks,
+    approvalSeen: call.approvalSeen,
+    now,
+  });
+  const prevSelected = view.deckSelected;
+  const focusKey = call.focusCard || null;
+  const prevShownCard = prevSelected
+    ? root.querySelector(`.live-overlay [data-deck-card="${CSS.escape(String(prevSelected))}"]:not([hidden])`)
+    : null;
+  const blocked = deckInteractionBlocked(root);
+  let ordered = orderTaskDeck(rawEntries, { resultSeen: call.resultSeen });
+  const focusEntry = focusKey ? ordered.find((entry) => entry.key === focusKey) : null;
+  if (focusEntry) call.focusCard = null;
+  const prevClasses = view.deckPrevClasses || new Map();
+  const attention = new Set(view.deckAttentionKeys || []);
+  const nextClasses = new Map();
+  for (const entry of ordered) {
+    nextClasses.set(entry.key, entry.cls);
+    const old = prevClasses.get(entry.key);
+    if ((entry.cls === 1 || entry.cls === 2) && (old === undefined || (old !== 1 && old !== 2))) attention.add(entry.key);
+  }
+  for (const key of [...attention]) {
+    const cls = nextClasses.get(key);
+    if (cls !== 1 && cls !== 2) attention.delete(key);
+  }
+  const resolved = resolveTaskDeck({
+    entries: ordered,
+    selected: focusEntry ? focusEntry.key : prevSelected,
+    attentionKeys: [...attention],
+    pendingAdvance: !!view.deckPendingAdvance,
+    blocked,
+  });
+  const selectedKey = resolved.selected;
+  let selectedEntry = selectedKey ? ordered.find((entry) => entry.key === selectedKey) : null;
+  // A finished card the user can now see is no longer an unseen result (class 3) on the next order pass.
+  if (selectedEntry && selectedEntry.cls === 3) {
+    call.resultSeen.add(selectedEntry.key);
+    ordered = orderTaskDeck(rawEntries, { resultSeen: call.resultSeen });
+    selectedEntry = ordered.find((entry) => entry.key === selectedKey) || null;
+    nextClasses.set(selectedKey, 5);
+  }
+  view.deckPrevClasses = nextClasses;
+  view.deckAttentionKeys = resolved.attentionKeys;
+  view.deckPendingAdvance = resolved.pendingAdvance;
+  view.deckSelected = selectedKey;
+  const displayOrder = blocked ? retainDeckOrder(ordered, view.deckOrder) : ordered;
+  const sortedKeys = ordered.map((entry) => entry.key).join('\u0000');
+  const displayKeys = displayOrder.map((entry) => entry.key).join('\u0000');
+  if (blocked) {
+    if (!Array.isArray(view.deckOrder) || !view.deckOrder.length) view.deckOrder = displayOrder.map((entry) => entry.key);
+    view.deckPending = !!(resolved.pendingAdvance || resolved.attentionKeys.length || sortedKeys !== displayKeys);
+  } else {
+    view.deckOrder = displayOrder.map((entry) => entry.key);
+    view.deckPending = false;
+  }
+  if (selectedKey && selectedKey !== prevSelected) {
+    view.deckArmedUntil = now + (focusEntry ? DECK_ARM_MS : DECK_AUTO_ARM_MS);
+    if (view.deckArmTimer) { globalThis.clearTimeout?.(view.deckArmTimer); view.deckArmTimer = 0; }
+  }
+  view.deckShownKey = selectedKey || null;
+
+  const oldConfirmIds = new Set([...(confirms?.children || [])].map((node) => node.dataset.confirmId));
+  const freshConfirmKeys = state.confirms.filter((card) => !oldConfirmIds.has(String(card.id))).map((card) => `confirm:${card.id}`);
+  const oldAgentIds = new Set([...(agentCardsBox?.children || [])].map((node) => node.dataset.confirmId));
+  const freshAgentKeys = call.agentCards.filter((card) => !oldAgentIds.has(String(card.id))).map((card) => `confirm:${card.id}`);
+  const freshPending = freshConfirmKeys.length > 0 || freshAgentKeys.length > 0;
+
+  if (confirms) setHtml(confirms, state.confirms.map(confirmCardHtml).join(''));
+  if (agentCardsBox) syncAgentCards(agentCardsBox, call.agentCards, call.agentDrafts);
+  const draftOf = (id) => call.taskLineDrafts.get(id) || '';
+  const panelBox = $('#live-agent-run', root);
+  const panelScroll = [];
+  let panelFocus = null;
+  if (panelBox) {
+    for (const node of panelBox.querySelectorAll('[data-deck-card]')) {
+      const reply = node.querySelector('.live-agent-reply');
+      panelScroll.push({ key: node.dataset.deckCard, top: node.scrollTop, replyTop: reply?.scrollTop || 0 });
+    }
+    const activeNow = document.activeElement;
+    if (activeNow && panelBox.contains(activeNow)
+      && !activeNow.matches?.('input, textarea, select, [contenteditable="true"]') && !activeNow.isContentEditable) {
+      const cardEl = activeNow.closest?.('[data-deck-card]');
+      if (cardEl?.dataset.deckCard) {
+        let selector = '';
+        if (activeNow.dataset?.action) selector = `[data-action="${CSS.escape(activeNow.dataset.action)}"]${activeNow.dataset?.id ? `[data-id="${CSS.escape(activeNow.dataset.id)}"]` : ''}`;
+        else if (activeNow.matches?.('.live-agent-reply')) selector = '.live-agent-reply';
+        if (selector) panelFocus = { key: cardEl.dataset.deckCard, selector };
       }
-      // Typing in a task is not interrupted by the next card.
-      if (!document.activeElement?.matches?.('.live-agent-task')) (agentCard || confirms.querySelector('.live-confirm-card'))?.focus({ preventScroll: true });
     }
   }
-  const run = session.visibleRun();
-  setHtml($('#live-agent-run', root), runHtml(run));
-  setText($('[data-agent-elapsed]', root), elapsedText(run));
+  if (panelBox) setHtml(panelBox, runHtml(run, draftOf(run?.run_id)) + webTasksHtml(call.webTasks, call.taskLineDrafts));
+  for (const card of root.querySelectorAll('.live-overlay [data-deck-card]')) {
+    card.hidden = card.dataset.deckCard !== view.deckSelected;
+  }
+  for (const saved of panelScroll) {
+    const node = panelBox?.querySelector(`[data-deck-card="${CSS.escape(String(saved.key))}"]`);
+    if (!node) continue;
+    if (node.scrollTop !== saved.top) node.scrollTop = saved.top;
+    const reply = node.querySelector('.live-agent-reply');
+    if (reply && reply.scrollTop !== saved.replyTop) reply.scrollTop = saved.replyTop;
+  }
+  const chips = $('#live-task-chips', root);
+  if (chips) {
+    const chipScroll = chips.scrollLeft;
+    const chipHtml = taskChipsHtml(displayOrder, view.deckSelected);
+    if (setHtml(chips, chipHtml)) chips.scrollLeft = chipScroll;
+    const showChips = displayOrder.length > 1 || (displayOrder.length === 1 && view.deckSelected !== displayOrder[0].key);
+    chips.hidden = !showChips;
+  }
+  applyDeckArm(root);
+  paintTaskElapsed(root, run);
+  reportShownCard(deckApprovalId(selectedEntry));
+
+  if (freshPending) {
+    // A new card must be seen and clicked: nothing may stay on top of it.
+    for (const id of ['#dlg-live-log', '#dlg-live-settings', '#dlg-live-personalize']) {
+      const dlg = $(id, root);
+      if (dlg?.open) closeDlg(dlg);
+    }
+    const freshKey = [...freshConfirmKeys, ...freshAgentKeys].includes(view.deckSelected) ? view.deckSelected : null;
+    if (freshKey) {
+      const node = root.querySelector(`.live-overlay [data-deck-card="${CSS.escape(String(freshKey))}"]`);
+      const nowActive = document.activeElement;
+      const typing = !!nowActive && (nowActive.matches?.('input, textarea, select, [contenteditable="true"]') || nowActive.isContentEditable);
+      if (node && !node.hidden && !blocked && !typing) node.focus({ preventScroll: true });
+    }
+  }
+  if (activeLine) {
+    const input = root.querySelector(`[data-task-line-input="${CSS.escape(String(activeLine.id))}"]`);
+    if (input) {
+      input.value = activeLine.value;
+      input.focus({ preventScroll: true });
+      try { input.setSelectionRange(activeLine.start, activeLine.end); } catch { /* not a text selection */ }
+    }
+  }
+  if (focusedChip) {
+    root.querySelector(`.live-task-chip[data-task-key="${CSS.escape(String(focusedChip))}"]`)?.focus({ preventScroll: true });
+  }
+  if (panelFocus) {
+    const node = panelBox?.querySelector(`[data-deck-card="${CSS.escape(String(panelFocus.key))}"]`);
+    const target = node?.querySelector(panelFocus.selector);
+    if (target && !node.hidden && !target.hidden) target.focus({ preventScroll: true });
+  }
+  // The old shown card was removed/hidden while an interaction blocked the swap: re-check once the DOM changed,
+  // and still let the interaction listeners re-check on focus/pointer end if a persistent guard remains.
+  if (blocked && view.deckPending && prevSelected && prevSelected !== view.deckSelected && prevShownCard) {
+    scheduleDeckRefresh(0);
+  }
   if (run && TERMINAL.includes(run.state)) call.agentSeen = run.run_id;
   paintAgentSettings(root, call.agents, call.agentConnect);
   // After the card overlays changed: a confirm card hides the caption, and removing it must let
@@ -866,6 +1149,25 @@ function refreshDynamic(root) {
   const mini = $('#live-downloads-mini', root);
   const shown = dl.filter(([, p]) => p.status === 'running' || p.status === 'failed');
   if (setHtml(mini, shown.map(downloadRowHtml).join(''))) applyVars(mini);
+}
+
+/** Paint every elapsed label, including the chip row, from the same clock. */
+function paintTaskElapsed(root, run = session.visibleRun()) {
+  if (!root) return;
+  const node = root.querySelector('[data-agent-elapsed]');
+  if (node) node.textContent = elapsedText(run);
+  for (const task of call.webTasks) {
+    const tNode = root.querySelector(`[data-task-id="${CSS.escape(String(task.id))}"] [data-web-elapsed]`);
+    if (tNode) tNode.textContent = elapsedText(task);
+  }
+  for (const chip of root.querySelectorAll('[data-chip-elapsed]')) {
+    const key = chip.dataset.chipElapsed;
+    if (key === `run:${run?.run_id}`) chip.textContent = elapsedText(run);
+    else {
+      const task = call.webTasks.find((item) => `web:${item.id}` === key);
+      if (task) chip.textContent = elapsedText(task);
+    }
+  }
 }
 
 function downloadRowHtml([taskId, p]) {
@@ -995,6 +1297,7 @@ function paintOrb(root) {
       error: call.state.status === 'error' || !!call.state.error,
       tools: call.state.tools,
       agentRun: session.visibleRun(),
+      tasksActive: session.hasRunningTasks(),
       reducedMotion: prefersReducedMotion(),
     });
   }
@@ -1144,7 +1447,9 @@ function refresh(root) {
   }
   paintOrb(root);
   ensureLoop();
-  if (focused && (!focused.isConnected || !focused.getClientRects().length)) {
+  const lost = focused && (!focused.isConnected || !focused.getClientRects().length);
+  const kept = document.activeElement && document.activeElement !== document.body && root?.contains(document.activeElement);
+  if (lost && !kept) {
     const open = root?.querySelector('dialog[open]');
     if (open) (open.querySelector('[data-action="dlg-close"]') || open).focus?.();
     else focusMain(root);
@@ -1162,7 +1467,7 @@ function paintPill() {
   const run = session.visibleRun();
   // A finished run stays up until the Live page has shown it.
   const news = run && (!TERMINAL.includes(run.state) || call.agentSeen !== run.run_id);
-  const show = !here && (held || !!card || !!news);
+  const show = !here && (held || !!card || !!news || session.hasRunningTasks());
   pill.hidden = !show;
   if (!show) return;
   const active = session.isActive();
@@ -1172,7 +1477,8 @@ function paintPill() {
   if (card) text = card.kind === 'agent_permission' ? t('live.pill_agent_permission', { name: card.agent?.name || '' }) : t('live.pill_agent_task');
   else if (!held) text = t('live.pill_agent', { name: run.agent?.name || '', state: stateText(run.state) });
   else {
-    const key = deploying ? 'live.pill_deploying' : waiting ? 'live.pill_confirm' : !active ? 'live.pill_held' : call.muted ? 'live.status_muted'
+    const engineHeld = !!call.engineHeld || !!call.statusInfo?.engine?.running;
+    const key = deploying ? 'live.pill_deploying' : waiting ? 'live.pill_confirm' : !active ? (session.hasRunningTasks() ? 'live.pill_task_running' : engineHeld ? 'live.pill_held' : 'live.pill_task_running') : call.muted ? 'live.status_muted'
       : call.playback?.playing ? 'live.status_speaking' : statusKey(call.state);
     text = news ? `${t(key)} \u00b7 ${run.agent?.name || ''}` : t(key);
   }
@@ -1194,11 +1500,22 @@ session.subscribe((what, ev) => {
   if (what !== 'live.agent.status' || !TERMINAL.includes(ev?.state) || String(globalThis.location?.hash || '').startsWith('#/live')) return;
   toast(t('live.pill_agent', { name: ev.agent?.name || '', state: stateText(ev.state) }), ev.state === 'failed' ? 'error' : 'success');
 });
+// Once the last kept task ends, refresh status so a held engine that has now been released no longer shows a stop control.
+session.subscribe((what, ev) => {
+  if (what !== 'live.agent.status' && what !== 'live.web.status') return;
+  const terminal = what === 'live.web.status' ? ev?.state !== 'running' : TERMINAL.includes(ev?.state);
+  if (!terminal || session.hasRunningTasks() || session.isActive() || call.starting || call.detached) return;
+  globalThis.setTimeout?.(() => {
+    if (session.hasRunningTasks() || session.isActive() || call.starting || call.detached) return;
+    void api.liveStatus().then((st) => {
+      if (st && !session.isActive() && !call.starting && !session.hasRunningTasks()) session.setStatusInfo(st);
+    }).catch(() => {});
+  }, 900);
+});
 // The elapsed time of a running task moves once a second while the page shows it.
 globalThis.setInterval?.(() => {
-  const run = session.visibleRun();
-  const node = view && run && !TERMINAL.includes(run.state) ? el()?.querySelector('[data-agent-elapsed]') : null;
-  if (node) node.textContent = elapsedText(run);
+  const root = view ? el() : null;
+  if (root) paintTaskElapsed(root);
 }, 1000)?.unref?.();
 // A deploy that finishes while another page is open is announced there.
 session.subscribe((what) => {
@@ -1394,13 +1711,62 @@ async function changeVoice(id) {
 
 async function stopFlow() {
   const hadFocus = !!el()?.contains(document.activeElement);
-  await session.stop();
+  const liveCall = session.isActive() || !!call.starting || !!call.detached || !!call.state.session;
+  let keep = false;
+  if (session.hasRunningTasks() && liveCall) {
+    // Default is Stop: the Stop button (Cancel) is filled, focused and the keyboard default, so Enter or Esc
+    // stops and never keeps by accident.
+    keep = await confirmDialog({
+      title: t('live.end_tasks_title'),
+      body: `<p>${esc(t('live.end_tasks_body'))}</p>`,
+      ok: t('live.end_tasks_keep'),
+      cancel: t('live.end_tasks_stop'),
+      cancelPrimary: true,
+    });
+  }
+  await session.stop(keep);
   const root = el();
   if (view && root && call.statusInfo) {
     drawShell(root, call.statusInfo);
   paintAvatarPreviews(root);
     refresh(root);
     if (hadFocus) focusMain(root);
+  }
+}
+
+async function sendTaskLine(id) {
+  const root = el();
+  if (!root) return;
+  const key = String(id ?? '');
+  if (call.taskLineSending.has(key)) return;
+  const field = () => el()?.querySelector(`[data-task-line-input="${CSS.escape(key)}"]`);
+  const button = () => el()?.querySelector(`[data-action="live-task-line"][data-id="${CSS.escape(key)}"]`);
+  const input = field();
+  const raw = input?.value ?? call.taskLineDrafts.get(id) ?? '';
+  const text = raw.trim();
+  if (!text) { input?.focus(); return; }
+  call.taskLineSending.add(key);
+  const btn = button();
+  if (btn) btn.disabled = true;
+  try {
+    await session.addTaskLine(id, text);
+    const latest = call.taskLineDrafts.get(key);
+    if (latest === undefined || latest === raw) call.taskLineDrafts.delete(id);
+    // The backend status event redraws the card while the await is in flight; update the current
+    // replacement input with any newer draft the user typed meanwhile (empty only when none is kept).
+    const current = field();
+    if (current) {
+      current.value = call.taskLineDrafts.get(key) ?? '';
+      current.focus({ preventScroll: true });
+    }
+    if (view && el()) refresh(el());
+  } catch (e) {
+    const coded = parseCoded(e);
+    toast(t('live.task_line_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
+  } finally {
+    call.taskLineSending.delete(key);
+    const currentBtn = button();
+    if (currentBtn) currentBtn.disabled = false;
   }
 }
 
@@ -1624,9 +1990,21 @@ const ACTIONS = {
     if (!text) { toast(t('live.agent_task_empty'), 'error'); box?.focus(); return; }
     void confirmCard(b.dataset.id, true, false, text);
   },
-  // Stop also lives on the panel only; the call's End leaves the agent working.
-  'live-agent-stop': () => { void agentAction(() => session.stopAgent()); },
+  'live-agent-stop': (b) => { void agentAction(() => session.stopAgent(b?.dataset?.id || null)); },
   'live-agent-dismiss': () => { session.dismissRun(); },
+  'live-task-select': (b) => {
+    const key = b?.dataset?.taskKey || '';
+    if (!view || !key) return;
+    if (view.deckSelected !== key) {
+      view.deckSelected = key;
+      view.deckArmedUntil = Date.now() + DECK_ARM_MS;
+      if (view.deckArmTimer) { globalThis.clearTimeout?.(view.deckArmTimer); view.deckArmTimer = 0; }
+    }
+    refresh(el());
+    el()?.querySelector(`.live-task-chip[data-task-key="${CSS.escape(key)}"]`)?.focus();
+  },
+  'live-task-line': (b) => { void sendTaskLine(b.dataset.id); },
+  'live-web-dismiss': (b) => { session.dismissWebTask(b.dataset.id); },
   'live-agent-connect': (b) => { void session.connectAgent(b.dataset.id); },
   'live-agent-cancel': (b) => {
     const task = call.agentConnect[b.dataset.id]?.task_id;
@@ -1701,21 +2079,35 @@ export async function restore() {
 async function sendTyped() {
   const root = el();
   if (!root || !view) return;
+  const mine = view;
   const input = $('#live-type-input', root);
   const text = input?.value.trim() || '';
   if (!text) { input?.focus(); return; }
+  // Bind the typed answer to the card shown when typing started, not whichever card is shown at send time.
+  const startedToken = mine.typeStartedToken ?? call.shownToken;
+  mine.typeStartedToken = null;
   input.value = '';
   try {
-    await session.sendText(text);
+    await session.sendText(text, startedToken);
   } catch (e) {
-    if (input && !input.value) input.value = text;
+    if (view === mine && input && !input.value) {
+      input.value = text;
+      mine.typeStartedToken = startedToken;
+    }
     const coded = parseCoded(e);
     toast(t('live.type_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
   }
-  if (view && el() === root) $('#live-type-input', root)?.focus();
+  if (view === mine && el() === root) $('#live-type-input', root)?.focus();
 }
 
 export function onKey(e) {
+  if (e.target?.matches?.('[data-task-line-input]') && !composing(e)) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendTaskLine(e.target.dataset.taskLineInput);
+    }
+    return;
+  }
   if (e.target?.id !== 'live-type-input' || composing(e)) return;
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -1726,6 +2118,13 @@ export function onKey(e) {
 export function onInput(e) {
   const root = el();
   if (!root || !view || !root.contains(e.target)) return;
+  if (e.target.id === 'live-type-input') {
+    if (e.target.value) {
+      if (view.typeStartedToken == null) view.typeStartedToken = call.shownToken;
+    } else {
+      view.typeStartedToken = null;
+    }
+  }
   if (e.target.id === 'live-p-context') {
     const warn = $('#live-context-warn', root);
     const auto = e.target.value === 'auto';
@@ -1748,6 +2147,9 @@ export function onInput(e) {
     const id = e.target.dataset.agentDraft;
     call.agentDrafts.set(id, e.target.value);
     void api.liveAgentDraft(id, e.target.value).catch(() => {});
+  }
+  if (e.target.matches('[data-task-line-input]')) {
+    call.taskLineDrafts.set(e.target.dataset.taskLineInput, e.target.value);
   }
   if (e.target.matches('[data-live-param]')) {
     view.paramsDirty = true;
@@ -1797,6 +2199,7 @@ export async function render() {
   if (!root) return;
   leaveView();
   const mine = ++generation;
+  const clearReports = queueShownReport(null);
   void prompts.ensure();
   let status;
   let listenError = null;
@@ -1810,12 +2213,15 @@ export async function render() {
   // Without these events the page can never leave "connecting": say so instead of hiding it.
   try { await session.connect(); } catch (e) { listenError = String(e?.message || e); }
   if (mine !== generation || !root.isConnected) return;
+  // A reloaded/left page has not reported a shown card yet: clear any stale backend report before the first refresh.
+  await clearReports;
+  if (mine !== generation || !root.isConnected) return;
   session.setStatusInfo(status);
   if (listenError) {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, pet: null, caption: createCaptionView() };
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, pet: null, caption: createCaptionView(), deckSelected: null, deckOrder: [], deckPrevClasses: new Map(), deckAttentionKeys: [], deckPendingAdvance: false, deckPending: false, deckRefreshTimer: 0, deckShownKey: null, deckArmedUntil: 0, deckArmTimer: 0, deckPointerDown: false, deckPointerDownInDeck: false, deckReportedShown: null, deckHidden: !!globalThis.document?.hidden, typeStartedToken: null };
   session.restoreFromStatus(status);
   drawShell(root, status);
   paintAvatarPreviews(root);
@@ -1843,22 +2249,86 @@ export async function render() {
   }).then((off) => { if (view && generation === mine) offPet = off; else off?.(); }).catch(() => {});
   void syncPet(root, mine);
   const media = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)') || null;
+  const onDeckPointerDown = (e) => {
+    if (!view) return;
+    view.deckPointerDown = true;
+    view.deckPointerDownInDeck = !!e.target?.closest?.('.live-overlay, #live-task-chips');
+  };
+  const onDeckPointerUp = () => {
+    if (!view) return;
+    const was = view.deckPointerDownInDeck;
+    view.deckPointerDown = false;
+    view.deckPointerDownInDeck = false;
+    if (was && view.deckPending) scheduleDeckRefresh(0);
+  };
+  const onDeckPointerMove = () => { if (view?.deckPending) scheduleDeckRefresh(DECK_REFRESH_MS); };
+  const onDeckFocusOut = () => { if (view?.deckPending) scheduleDeckRefresh(0); };
+  const onPageHide = () => { if (view) view.deckHidden = true; clearShownReport(); };
+  const onWinBlur = () => { if (view?.deckPending) scheduleDeckRefresh(0); if (view) void syncMainWindowHidden(view); };
+  const onDialogToggle = () => { if (view) refresh(el()); };
+  document.addEventListener('toggle', onDialogToggle, true);
+  document.addEventListener('close', onDialogToggle, true);
+  document.addEventListener('pointerdown', onDeckPointerDown, true);
+  document.addEventListener('pointerup', onDeckPointerUp, true);
+  document.addEventListener('pointercancel', onDeckPointerUp, true);
+  document.addEventListener('pointermove', onDeckPointerMove, { passive: true });
+  root.addEventListener('focusout', onDeckFocusOut);
+  globalThis.addEventListener?.('pagehide', onPageHide);
+  globalThis.addEventListener?.('blur', onWinBlur);
   const onVisibility = () => {
     if (!view) return;
     if (globalThis.document?.hidden) {
+      view.deckHidden = true;
       if (view.raf) { globalThis.cancelAnimationFrame?.(view.raf); view.raf = 0; }
-    } else refresh(el());
+      clearShownReport();
+    } else if (view.deckHidden) void syncMainWindowHidden(view);
+    else refresh(el());
   };
+  let offWindowEvents = null;
+  const onWindowMaybeHidden = () => {
+    if (!view || generation !== mine) return;
+    void syncMainWindowHidden(view).then(() => { if (view && generation === mine && !view.deckHidden) refresh(el()); });
+  };
+  {
+    const appWin = (() => { try { return globalThis.__TAURI__?.window?.getCurrentWindow?.() || null; } catch { return null; } })();
+    const offs = [];
+    if (appWin) {
+      const add = (promise) => {
+        if (!promise || typeof promise.then !== 'function') return;
+        void promise.then((off) => {
+          if (view && generation === mine) offs.push(off);
+          else { try { off?.(); } catch { /* gone */ } }
+        }).catch(() => {});
+      };
+      if (typeof appWin.onResized === 'function') add(appWin.onResized(onWindowMaybeHidden));
+      if (typeof appWin.onFocusChanged === 'function') add(appWin.onFocusChanged(onWindowMaybeHidden));
+    }
+    offWindowEvents = () => { for (const off of offs.splice(0)) { try { off?.(); } catch { /* gone */ } } };
+    void syncMainWindowHidden(view);
+  }
   const onReduced = () => { if (view) refresh(el()); };
   globalThis.document?.addEventListener('visibilitychange', onVisibility);
   media?.addEventListener?.('change', onReduced);
   view.mediaOff = () => {
+    offWindowEvents?.();
     globalThis.document?.removeEventListener('visibilitychange', onVisibility);
     media?.removeEventListener?.('change', onReduced);
     globalThis.removeEventListener?.('resize', onResize);
+    document.removeEventListener('pointerdown', onDeckPointerDown, true);
+    document.removeEventListener('pointerup', onDeckPointerUp, true);
+    document.removeEventListener('pointercancel', onDeckPointerUp, true);
+    document.removeEventListener('pointermove', onDeckPointerMove);
+    root.removeEventListener('focusout', onDeckFocusOut);
+    globalThis.removeEventListener?.('pagehide', onPageHide);
+    globalThis.removeEventListener?.('blur', onWinBlur);
+    document.removeEventListener('toggle', onDialogToggle, true);
+    document.removeEventListener('close', onDialogToggle, true);
   };
   view.avatar = createAvatarController({ onChange: () => { if (view && el() && !globalThis.document?.hidden) refresh(el()); } });
   view.off = session.subscribe((what, detail) => {
+    // A renewed model session has not been told about the still-shown card yet: re-report it with a fresh token
+    // so the replacement model gets the shown-card prompt and its id.
+    if (what === 'live.context_renewed' && view && view.deckReportedShown) view.deckReportedShown = undefined;
     refresh(el());
     // A card that ran out is said once; the other endings are visible on screen.
     if (what === 'live.confirm.resolved' && detail?.reason === 'no_answer') toast(t('live.agent_no_answer', { minutes: Math.max(1, Math.round((Number(detail.timeout_s) || 600) / 60)) }), 'error');
