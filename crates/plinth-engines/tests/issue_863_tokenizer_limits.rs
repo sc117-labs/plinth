@@ -4,6 +4,7 @@
 //! downloaded model, engine package or real library. The input tests run everywhere; the converter-output tests use
 //! a real Python found through `PLINTH_TEST_PYTHON` (preferred) or the usual names and say so when none is present.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use plinth_engines::adapter::{EngineAdapter, NoProgress};
@@ -13,13 +14,95 @@ use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::*;
 use plinth_hub::gguf::builder::{GgufBuilder, V};
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn existing_executable(path: &Path) -> Option<PathBuf> {
+    if !is_executable_file(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(OsStr::to_str)) {
+        // Windows names are case-insensitive: keep the spelling on disk even when PATHEXT supplied upper-case `.EXE`.
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) && is_executable_file(&entry.path()) {
+                    return Some(entry.path());
+                }
+            }
+        }
+    }
+    Some(path.to_path_buf())
+}
+
+fn executable_names(dir: &Path, name: &str, pathext: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut names = vec![dir.join(name)];
+    #[cfg(windows)]
+    {
+        let exts = pathext.and_then(OsStr::to_str).unwrap_or(".COM;.EXE;.BAT;.CMD");
+        for ext in exts.split(';') {
+            let ext = ext.trim();
+            if ext.is_empty() || name.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) {
+                continue;
+            }
+            names.push(dir.join(format!("{name}{ext}")));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pathext;
+    names
+}
+
+/// Resolves a candidate Python (an absolute or relative path, or a bare name looked up on PATH) to an absolute path.
+/// The fixture's `engine.json` records this path, so the isolated engine process never depends on its own PATH lookup.
+fn resolve_python_candidate(candidate: &str, path_env: Option<&OsStr>, pathext: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+    let candidate_path = Path::new(candidate);
+    let has_separator = candidate_path.is_absolute() || candidate.contains('/') || (cfg!(windows) && candidate.contains('\\'));
+    let lookup: Vec<(PathBuf, String)> = if has_separator {
+        let full = if candidate_path.is_absolute() { candidate_path.to_path_buf() } else { cwd.join(candidate_path) };
+        let parent = full.parent()?.to_path_buf();
+        let name = full.file_name()?.to_string_lossy().into_owned();
+        vec![(parent, name)]
+    } else {
+        path_env
+            .map(std::env::split_paths)
+            .into_iter()
+            .flatten()
+            .map(|dir| (if dir.as_os_str().is_empty() { cwd.to_path_buf() } else { dir }, candidate.to_string()))
+            .collect()
+    };
+    for (dir, name) in lookup {
+        for full in executable_names(&dir, &name, pathext) {
+            if let Some(found) = existing_executable(&full) {
+                return std::path::absolute(&found).ok();
+            }
+        }
+    }
+    None
+}
+
 fn test_python() -> Option<PathBuf> {
-    let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python3".to_string(), "python".to_string(), "py".to_string()]);
     plinth_runtime::dialogs::no_system_error_dialogs();
-    candidates
-        .into_iter()
-        .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
-        .map(PathBuf::from)
+    let path_env = std::env::var_os("PATH");
+    let pathext = std::env::var_os("PATHEXT");
+    let cwd = std::env::current_dir().ok()?;
+    let mut candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python3".to_string(), "python".to_string(), "py".to_string()]);
+    candidates.find_map(|candidate| {
+        let resolved = resolve_python_candidate(&candidate, path_env.as_deref(), pathext.as_deref(), &cwd)?;
+        (resolved.is_absolute() && std::process::Command::new(&resolved).arg("--version").output().is_ok_and(|o| o.status.success())).then_some(resolved)
+    })
 }
 
 fn snapshot_files(root: &Path) -> Vec<(String, Vec<u8>)> {
@@ -49,6 +132,7 @@ struct Fixture {
 }
 
 fn fixture(python: &Path, tokenizer_script: &str) -> Fixture {
+    assert!(python.is_absolute(), "fixture python path must be absolute: {}", python.display());
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::new(dir.path().join("lib"));
     let build_dir = lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13");
@@ -270,4 +354,78 @@ sys.exit(2)
     assert_eq!(std::fs::read(&model.shards[0]).unwrap(), before, "the GGUF file and its tokenizer tag are untouched");
     let derived_dir = f.lib.root().join("derived").join("polystrata");
     assert!(!derived_dir.exists() || std::fs::read_dir(&derived_dir).unwrap().flatten().next().is_none(), "no tokenizer result or .partial folder remains");
+}
+
+fn test_pathext() -> Option<&'static OsStr> {
+    if cfg!(windows) {
+        Some(OsStr::new(".COM;.EXE;.BAT;.CMD"))
+    } else {
+        None
+    }
+}
+
+fn fake_python_on_path(dir: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(format!("python{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&exe, b"stand-in python for path resolution").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exe, perms).unwrap();
+    }
+    exe
+}
+
+/// Issue #866: a bare `python`/`py` name found on PATH is resolved to the executable's absolute path before it can be
+/// written into the isolated fixture's `engine.json`.
+#[test]
+fn path_lookup_resolves_python_names_to_absolute_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = fake_python_on_path(dir.path());
+    let bin = exe.parent().unwrap();
+    let pathext = test_pathext();
+    let resolved = resolve_python_candidate("python", Some(bin.as_os_str()), pathext, dir.path()).expect("a bare python name is found on PATH");
+    assert!(resolved.is_absolute(), "the resolved path must be absolute: {}", resolved.display());
+    assert_eq!(resolved, std::path::absolute(&exe).unwrap());
+    let direct = resolve_python_candidate(&exe.to_string_lossy(), None, pathext, dir.path()).expect("an absolute path resolves as itself");
+    assert_eq!(direct, std::path::absolute(&exe).unwrap());
+    assert!(resolve_python_candidate("python-missing", Some(bin.as_os_str()), pathext, dir.path()).is_none());
+}
+
+/// Issue #866: the isolated fixture stores the absolute Python path in its engine.json, never a relative name.
+#[test]
+fn fixture_engine_json_records_an_absolute_python_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = fake_python_on_path(dir.path());
+    let bin = exe.parent().unwrap();
+    let resolved = resolve_python_candidate("python", Some(bin.as_os_str()), test_pathext(), dir.path()).expect("a bare python name is found on PATH");
+    assert!(resolved.is_absolute(), "the resolved path must be absolute: {}", resolved.display());
+    let f = fixture(&resolved, "# never run");
+    let build_dir = f.lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13");
+    let engine_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(build_dir.join("engine.json")).unwrap()).unwrap();
+    let recorded = engine_json["components"]["python"].as_str().expect("engine.json records the fixture python");
+    assert!(Path::new(recorded).is_absolute(), "engine.json python must be absolute: {recorded}");
+    assert_eq!(Path::new(recorded), resolved.as_path());
+}
+
+/// Issue #866: a relative Python path is refused by the fixture instead of being written into engine.json.
+#[test]
+#[should_panic(expected = "fixture python path must be absolute")]
+fn fixture_refuses_a_relative_python_path() {
+    let _ = fixture(Path::new("python"), "# never run");
+}
+
+/// Issue #866: when an interpreter is available, test_python() returns the resolved absolute path; with none it skips
+/// the same way the other Python-backed cases do.
+#[test]
+fn test_python_resolves_to_an_absolute_path_when_available() {
+    let Some(python) = test_python() else {
+        eprintln!("no Python here: test_python_resolves_to_an_absolute_path_when_available is skipped");
+        return;
+    };
+    assert!(python.is_absolute(), "test_python must return an absolute path, got {}", python.display());
+    assert!(python.is_file(), "the resolved Python exists: {}", python.display());
 }

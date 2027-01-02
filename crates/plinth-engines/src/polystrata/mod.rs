@@ -586,8 +586,15 @@ fn hard_tokenizer_limit_message(model_name: &str, cap: u64, hard: u64, e: &Error
     let hard_mib = hard >> 20;
     if params.get("precheck").and_then(|v| v.as_bool()).unwrap_or(false) {
         if let Some(folder) = params.get("retained_folder").and_then(|v| v.as_str()) {
+            let existing = params.get("existing").and_then(|v| v.as_u64()).unwrap_or(written);
+            let existing_mib = existing as f64 / (1024.0 * 1024.0);
+            if written > existing {
+                return Some(format!(
+                    "The PolyStrata tokenizer for {model_name} has an unfinished work folder {folder} holding {existing_mib:.1} MiB; with this conversion's estimated write it would reach {written_mib:.1} MiB in total, above the {hard_mib} MiB hard limit for automatic tokenizer preparation. Nothing was converted and that folder was left in place (it may belong to another running conversion or an earlier stopped run); existing tokenizer files and the model were left unchanged."
+                ));
+            }
             return Some(format!(
-                "The PolyStrata tokenizer for {model_name} has an unfinished work folder {folder} holding {written_mib:.1} MiB, above the {hard_mib} MiB hard limit for automatic tokenizer preparation. Nothing was converted and that folder was left in place (it may belong to another running conversion or an earlier stopped run); existing tokenizer files and the model were left unchanged."
+                "The PolyStrata tokenizer for {model_name} has an unfinished work folder {folder} holding {existing_mib:.1} MiB, above the {hard_mib} MiB hard limit for automatic tokenizer preparation. Nothing was converted and that folder was left in place (it may belong to another running conversion or an earlier stopped run); existing tokenizer files and the model were left unchanged."
             ));
         }
         return Some(format!(
@@ -2119,9 +2126,13 @@ mod tests {
         let mut precheck_retained = base.clone();
         precheck_retained.insert("precheck".into(), true.into());
         precheck_retained.insert("retained_folder".into(), "C:/lib/derived/polystrata/tokenizer-x.partial".into());
-        let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(precheck_retained)).unwrap();
+        let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(precheck_retained.clone())).unwrap();
         assert!(message.contains("unfinished work folder") && message.contains("left in place") && message.contains("128 MiB"), "{message}");
         assert!(!message.contains("was stopped") && !message.contains("its unfinished folder was removed"), "{message}");
+        let mut precheck_retained_exact = precheck_retained;
+        precheck_retained_exact.insert("existing".into(), (120u64 << 20).into());
+        let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(precheck_retained_exact)).unwrap();
+        assert!(message.contains("holding 120.0 MiB") && message.contains("130.0 MiB in total") && message.contains("left in place"), "{message}");
         let mut precheck_none = base.clone();
         precheck_none.insert("precheck".into(), true.into());
         let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(precheck_none)).unwrap();
