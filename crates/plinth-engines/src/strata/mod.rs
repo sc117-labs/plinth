@@ -2619,8 +2619,10 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
     let numbers: Vec<String> = hw.vendor_indices(&cards).iter().map(usize::to_string).collect();
     let weights: Vec<u64> = cards.indices.iter().filter_map(|i| hw.gpus.get(*i)).map(|g| g.vram_total_mib).collect();
     let exe = if native { build.server_exe.clone() } else { gguf_exe_of(build) };
-    // a real start asks the build; a preview (and a note written for a preview) uses only what a start already read
-    let help = if ask { multigpu::read_help_in(&build.root, &exe) } else { multigpu::known_help_in(&build.root, &exe) };
+    // a real start asks the build with the same trusted library folders a real launch gives it; a preview (and a note written
+    // for a preview) uses only what a start already read
+    let lib_dirs = crate::engine_build::dll_search_dirs(build);
+    let help = if ask { multigpu::read_help_in(&build.root, &exe, &lib_dirs) } else { multigpu::known_help_in(&build.root, &exe) };
     let answered = help.as_ref();
     let help_arg = if ask { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
     let policy = multigpu::policy(route, help_arg);
@@ -2631,7 +2633,7 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
     let split = match (&policy, native) {
         (Policy::ListSelectsOne { .. }, false) => {
             if ask {
-                multigpu::read_split_in(&build.root, &exe)
+                multigpu::read_split_in(&build.root, &exe, &lib_dirs)
             } else {
                 multigpu::known_split_in(&build.root, &exe)
             }

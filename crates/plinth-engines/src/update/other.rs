@@ -74,6 +74,10 @@ const CONVERSION_MINUTES: u32 = 60;
 const BASALT_REQUANT_BYTES: u64 = 47_300_000_000;
 const REQUANT_CONVERSION_MINUTES: u32 = 10;
 const TOKENIZER_BYTES: u64 = 14_000_000;
+/// How many recent PolyStrata releases `poly_target` reads when the latest lacks this backend's package. GitHub's
+/// `/releases` endpoint returns newest first and accepts at most 100 per page; PolyStrata has far fewer releases than
+/// that, and the check is one bounded page (never paginated and never described as the complete history).
+const POLY_RELEASE_PAGE: u32 = 100;
 
 fn strata_stable_tag(tag: &str) -> bool {
     tag.strip_prefix('v').is_some_and(|version| {
@@ -985,13 +989,105 @@ impl Updater {
     }
 
     fn poly_target(&self, force: bool, backend: Backend) -> Result<EngineTarget> {
-        let (rel, f) = self.gh.release_latest(POLYSTRATA_REPO, force)?;
-        let official = f.via == self.gh.api;
-        let a = rel
-            .assets
-            .iter()
-            .find(|a| crate::update::asset_matches_backend(EngineId::Polystrata, backend, &a.name))
-            .ok_or_else(|| Error::Unsupported(format!("The PolyStrata release {} has no {} {} engine package.", rel.tag_name, crate::platform::HostPlatform::host().word(), backend.label())))?;
+        let platform = crate::platform::HostPlatform::host();
+        let (latest, latest_fetched) = self.gh.release_latest(POLYSTRATA_REPO, force)?;
+        let matching = |rel: &github::GhRelease| {
+            rel.assets
+                .iter()
+                .find(|a| crate::update::asset_matches_backend(EngineId::Polystrata, backend, &a.name))
+                .cloned()
+        };
+        let (rel, asset, fetched, fallback_from) = match matching(&latest) {
+            Some(asset) => (latest, asset, latest_fetched, None),
+            None => {
+                // The newest PolyStrata release can omit some backends (for example the Windows HIP packages of
+                // v0.2.20-poly.20). Check the most recent releases (one GitHub page, up to `POLY_RELEASE_PAGE`; not
+                // paginated) and fall back to the newest release that ships this platform's package for the requested
+                // backend; never substitute another backend or card family or claim the whole history was checked.
+                let (releases, list_fetched) = self.gh.releases(POLYSTRATA_REPO, POLY_RELEASE_PAGE, force).map_err(|e| {
+                    let detail = match &e {
+                        Error::Download { reason, .. } => reason.clone(),
+                        other => other.to_string(),
+                    };
+                    Error::Download {
+                        url: self.gh.api.clone(),
+                        reason: format!(
+                            "The newest PolyStrata release {} has no {} {} engine package, and earlier releases could not be checked: {detail}",
+                            latest.tag_name,
+                            platform.word(),
+                            backend.label()
+                        ),
+                    }
+                })?;
+                let mut checked = std::collections::BTreeSet::new();
+                checked.insert(latest.tag_name.clone());
+                let mut found: Option<(github::GhRelease, github::GhAsset, github::Fetched)> = None;
+                for rel in releases {
+                    if rel.prerelease {
+                        continue;
+                    }
+                    checked.insert(rel.tag_name.clone());
+                    let Some(asset) = matching(&rel) else { continue };
+                    // Pick the newest matching release by version order (not mere list position, which a mirror or a
+                    // test fixture may present differently); an unorderable tag keeps the first one seen.
+                    let newer = found.as_ref().is_none_or(|(best, _, _)| {
+                        matches!(crate::update::issues::compare_versions(&rel.tag_name, &best.tag_name), Some(std::cmp::Ordering::Greater))
+                    });
+                    if newer {
+                        found = Some((rel, asset, list_fetched.clone()));
+                    }
+                }
+                match found {
+                    Some((rel, asset, f)) => {
+                        let fallback = (rel.tag_name != latest.tag_name).then(|| latest.tag_name.clone());
+                        (rel, asset, f, fallback)
+                    }
+                    None => {
+                        if list_fetched.origin == FetchOrigin::StaleCache {
+                            // The list came from an older saved answer when GitHub could not be reached: a miss there is a
+                            // failed check, never proof that upstream has not published the package (issue #845).
+                            let stale = list_fetched
+                                .note
+                                .clone()
+                                .unwrap_or_else(|| "GitHub could not be reached, so an older saved answer is shown.".into());
+                            return Err(Error::Download {
+                                url: self.gh.api.clone(),
+                                reason: format!(
+                                    "The newest PolyStrata release {} has no {} {} engine package, and the earlier release list checked came from an older saved answer rather than a fresh GitHub answer, so Plinth cannot tell whether upstream has published this package: no matching package is among the {} release(s) in that saved list (the list read is capped at {} per check). {} Check again when GitHub is reachable.",
+                                    latest.tag_name,
+                                    platform.word(),
+                                    backend.label(),
+                                    checked.len(),
+                                    POLY_RELEASE_PAGE,
+                                    stale
+                                ),
+                            });
+                        }
+                        return Err(Error::Unsupported(format!(
+                            "PolyStrata upstream has not published a {} {} engine package in the most recent GitHub releases checked: the newest release {} has no such package, and no matching package is among the {} most recent release(s) checked (the list read is capped at {} per check).",
+                            platform.word(),
+                            backend.label(),
+                            latest.tag_name,
+                            checked.len(),
+                            POLY_RELEASE_PAGE
+                        )))
+                    }
+                }
+            }
+        };
+        let official = fetched.via == self.gh.api;
+        let mut note = fetched.note.clone();
+        if let Some(from) = fallback_from {
+            note = Some(join_note(
+                note,
+                format!(
+                    "The newest PolyStrata release {from} has no {} {} engine package; Plinth uses {}, the most recent release that ships it.",
+                    platform.word(),
+                    backend.label(),
+                    rel.tag_name
+                ),
+            ));
+        }
         Ok(EngineTarget {
             engine: EngineId::Polystrata,
             version: rel.tag_name.clone(),
@@ -999,12 +1095,12 @@ impl Updater {
             notes_url: rel.html_url.clone(),
             published_at: rel.published_at.clone(),
             notes: rel.body.clone(),
-            files: vec![self.file_from_asset(&rel, a, POLYSTRATA_REPO, official)],
+            files: vec![self.file_from_asset(&rel, &asset, POLYSTRATA_REPO, official)],
             backend,
             other_gpus: other_gpus_note(EngineId::Polystrata),
-            metadata_via: f.via.clone(),
-            origin: f.origin,
-            note: f.note.clone(),
+            metadata_via: fetched.via.clone(),
+            origin: fetched.origin,
+            note,
             min_runtime: None,
             control_version: None,
             repo: POLYSTRATA_REPO,
@@ -3375,9 +3471,11 @@ fn probe_failure(engine: EngineId, build: &InstalledBuild, code: i32, out: &str,
 
 /// What Windows' loader said, in words. A program it refused reports only an exit code (`0xC0000135` a missing library,
 /// `0xC0000139` a missing entry point) and no name, so Plinth says which of the engine's known runtime files are not on the search
-/// path the spawned process is given (the executable's folder, the folders of the `runtime_dll:…` records, the `runtime_dir` and
-/// the interpreter's folder — see [`crate::engine_build::dll_search_dirs`]). Those names are read from disk now, so a folder that
-/// holds three of the four CUDA libraries is told about the fourth and never about all four (issue #124).
+/// path the spawned process is given (the executable's folder, the folders of the `runtime_dll:…` records, the `runtime_dir`, the
+/// package's `BUILD.json` `lib_dirs` and the interpreter's folder — see [`crate::engine_build::dll_search_dirs`]). Those names are
+/// read from disk now, so a folder that holds three of the four CUDA libraries is told about the fourth and never about all four
+/// (issue #124). An AMD HIP build has no CUDA DLL names to check: its note names the HIP/ROCm package runtime and the searched
+/// folders instead.
 #[cfg(windows)]
 fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<String> {
     let (what, status) = match code as u32 {
@@ -3385,6 +3483,13 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         0xC000_0139 => ("a library it loads, or one of its entry points", "0xC0000139"),
         _ => return None,
     };
+    if build.build.backend.is_hip() {
+        let dirs: Vec<String> = crate::engine_build::dll_search_dirs(build).iter().map(|d| d.display().to_string()).collect();
+        return Some(format!(
+            "Windows could not start it because {what} is missing (the loader's {status}), and the loader does not say which one. This is an AMD HIP build: Plinth gave the engine its executable folder and the package's BUILD.json lib_dirs folders ({}) first, so the HIP/ROCm runtime the package ships (for example rocm/bin) is not found there or is incomplete. Check that the engine package folder is complete and install the engine again if any of its ROCm runtime files are missing.",
+            dirs.join(", ")
+        ));
+    }
     let known: &[&str] = match engine {
         EngineId::Basalt | EngineId::BasaltAda => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"],
         EngineId::Strata | EngineId::Polystrata => &["cudart64_13.dll", "cudart64_12.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
@@ -4343,6 +4448,389 @@ mod tests {
         assert!(err.to_string().contains("no Qwen4 engine package"), "{err}");
     }
 
+    fn serve_poly_releases_fixture_switching(
+        latest: Value,
+        releases: Value,
+    ) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let fail_list = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_list2 = fail_list.clone();
+        let latest = latest.to_string();
+        let releases = releases.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                    request.push_str(&line);
+                    if line == "\r\n" || line == "\n" { break; }
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                seen2.lock().unwrap().push(path.clone());
+                let (status, body) = if path.starts_with("/http") {
+                    ("404 Not Found", String::new())
+                } else if path.ends_with("/repos/simplexai-labs/PolyStrata/releases/latest") {
+                    ("200 OK", latest.clone())
+                } else if path.contains("/repos/simplexai-labs/PolyStrata/releases?") {
+                    if fail_list2.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("500 Internal Server Error", String::new())
+                    } else {
+                        ("200 OK", releases.clone())
+                    }
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (addr, seen, fail_list)
+    }
+
+    fn serve_poly_releases_fixture(latest: Value, releases: Value, list_ok: bool) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (addr, seen, fail_list) = serve_poly_releases_fixture_switching(latest, releases);
+        fail_list.store(!list_ok, std::sync::atomic::Ordering::SeqCst);
+        (addr, seen)
+    }
+
+    fn poly_release_json(tag: &str, assets: Vec<Value>) -> Value {
+        serde_json::json!({
+            "tag_name": tag, "name": tag,
+            "html_url": format!("https://github.com/{POLYSTRATA_REPO}/releases/tag/{tag}"),
+            "published_at": null, "body": null, "prerelease": false,
+            "assets": assets,
+        })
+    }
+
+    fn poly_asset_json(tag: &str, name: &str, size: u64, sha: &str) -> Value {
+        serde_json::json!({
+            "name": name, "size": size, "digest": format!("sha256:{sha}"),
+            "browser_download_url": format!("https://github.com/{POLYSTRATA_REPO}/releases/download/{tag}/{name}"),
+        })
+    }
+
+    fn poly_updater_for_server(addr: std::net::SocketAddr) -> (tempfile::TempDir, Updater) {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let mirror = format!("http://{addr}");
+        let gh = GithubClient::new(&lib, std::slice::from_ref(&mirror), None)
+            .unwrap()
+            .for_manifest_test(addr)
+            .with_bases(&mirror, "https://github.com");
+        let u = Updater::new(lib, &[mirror], None).unwrap().with_github(gh);
+        (t, u)
+    }
+
+    #[test]
+    fn polystrata_falls_back_to_the_newest_release_that_has_this_platforms_package() {
+        use crate::platform::HostPlatform;
+        let (name19, name18) = match HostPlatform::host() {
+            HostPlatform::Linux => (
+                "strata-poly-linux-x64-cuda13-1111111111111111.tar.gz",
+                "strata-poly-linux-x64-cuda13-2222222222222222.tar.gz",
+            ),
+            _ => (
+                "strata-poly-windows-x64-1111111111111111.zip",
+                "strata-poly-windows-x64-2222222222222222.zip",
+            ),
+        };
+        let sha19 = "19".repeat(32);
+        let sha18 = "18".repeat(32);
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let older = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", name19, 100, &sha19)]);
+        let even_older = poly_release_json("v0.2.20-poly.18", vec![poly_asset_json("v0.2.20-poly.18", name18, 90, &sha18)]);
+        let list = serde_json::json!([latest.clone(), older, even_older]);
+        let (addr, seen) = serve_poly_releases_fixture(latest, list, true);
+        let (_t, u) = poly_updater_for_server(addr);
+        let target = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!((target.release_tag.as_str(), target.version.as_str()), ("v0.2.20-poly.19", "v0.2.20-poly.19"), "the newest matching release is used");
+        assert_eq!(target.backend, Backend::Cuda13, "the requested backend is kept");
+        assert_eq!(target.files.len(), 1);
+        assert_eq!((target.files[0].name.as_str(), target.files[0].size), (name19, 100));
+        assert_eq!(target.files[0].sha256.as_deref(), Some(sha19.as_str()));
+        assert_eq!(target.files[0].trust, ChecksumTrust::GithubOfficial);
+        assert_eq!(target.origin, FetchOrigin::Network);
+        assert!(seen.lock().unwrap().iter().any(|p| p.contains("/releases?")), "the earlier releases were asked");
+        assert!(target.note.as_deref().is_some_and(|n| n.contains("v0.2.20-poly.20") && n.contains("v0.2.20-poly.19")), "the fallback is stated, not silent: {:?}", target.note);
+    }
+
+    #[test]
+    fn polystrata_latest_with_its_package_is_used_without_asking_the_release_list() {
+        use crate::platform::HostPlatform;
+        let name = match HostPlatform::host() {
+            HostPlatform::Linux => "strata-poly-linux-x64-cuda13-3333333333333333.tar.gz",
+            _ => "strata-poly-windows-x64-3333333333333333.zip",
+        };
+        let sha = "33".repeat(32);
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", name, 55, &sha)]);
+        let (addr, seen) = serve_poly_releases_fixture(latest, serde_json::json!([]), false);
+        let (_t, u) = poly_updater_for_server(addr);
+        let target = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!(target.release_tag, "v0.2.20-poly.20");
+        assert_eq!(target.files[0].name, name);
+        assert_eq!(target.files[0].sha256.as_deref(), Some(sha.as_str()));
+        assert!(!seen.lock().unwrap().iter().any(|p| p.contains("/releases?")), "a matching latest release needs no fallback request: {:?}", *seen.lock().unwrap());
+    }
+
+    #[test]
+    fn polystrata_with_no_matching_package_in_the_recent_releases_checked_says_upstream_has_not_published_it() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let previous = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", wrong, 10, &"19".repeat(32))]);
+        let list = serde_json::json!([latest.clone(), previous]);
+        let (addr, _seen) = serve_poly_releases_fixture(latest, list, true);
+        let (_t, u) = poly_updater_for_server(addr);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(msg.contains("has not published") && msg.contains("NVIDIA CUDA 13") && msg.contains("v0.2.20-poly.20"), "{msg}");
+        assert!(msg.contains("most recent") && msg.contains("capped at 100"), "the message states the finite window checked: {msg}");
+        assert!(!msg.contains("any earlier release") && !msg.contains("all releases"), "it must not claim the whole history was checked: {msg}");
+        assert!(!msg.contains("GitHub could not be reached"), "an upstream absence is not a network failure: {msg}");
+        assert!(!msg.contains("older saved answer") && !msg.contains("stale"), "a fresh list keeps the original Unsupported wording: {msg}");
+    }
+
+    #[test]
+    fn polystrata_stale_cached_release_list_without_a_match_is_a_check_failure_not_upstream_absence() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let previous = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", wrong, 10, &"19".repeat(32))]);
+        let list = serde_json::json!([latest.clone(), previous]);
+        let (addr, seen, fail_list) = serve_poly_releases_fixture_switching(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        // First check: a fresh release list with no matching package is still reported as an upstream absence, and its
+        // answers are saved.
+        let fresh = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        assert!(matches!(fresh, Error::Unsupported(_)), "a fresh list with no match keeps the upstream wording: {fresh}");
+        assert!(seen.lock().unwrap().iter().any(|p| p.contains("/releases?")), "the release list was read and saved: {:?}", *seen.lock().unwrap());
+        // Make the release-list request fail while the newest release still answers: the same check now gets the saved
+        // older list (StaleCache) and must not present it as upstream confirming the package was never published.
+        fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Download { .. }), "a stale cached list is a check failure, not a confirmed upstream absence: {err}");
+        assert!(!msg.contains("has not published"), "it must not claim upstream confirmed the package was never published: {msg}");
+        assert!(msg.contains("older saved answer") && msg.contains("HTTP 500"), "the stale/check note is kept in the message: {msg}");
+        assert!(msg.contains("v0.2.20-poly.20") && msg.contains("NVIDIA CUDA 13"), "{msg}");
+        assert!(msg.contains("cannot tell whether upstream") || msg.contains("cannot confirm"), "it says the package presence could not be confirmed: {msg}");
+        assert!(msg.contains("capped at 100"), "the finite window wording stays: {msg}");
+    }
+
+    #[test]
+    fn polystrata_stale_cached_list_with_the_fallback_package_keeps_the_stale_and_fallback_notes() {
+        use crate::platform::HostPlatform;
+        let name = match HostPlatform::host() {
+            HostPlatform::Linux => "strata-poly-linux-x64-cuda13-4444444444444444.tar.gz",
+            _ => "strata-poly-windows-x64-4444444444444444.zip",
+        };
+        let sha = "44".repeat(32);
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let older = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", name, 100, &sha)]);
+        let list = serde_json::json!([latest.clone(), older]);
+        let (addr, _seen, fail_list) = serve_poly_releases_fixture_switching(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        // First, a fresh list with a matching fallback package: the target is offered with the usual fallback note.
+        let fresh = u.poly_target(false, Backend::Cuda13).unwrap();
+        assert_eq!(fresh.release_tag, "v0.2.20-poly.19");
+        assert_eq!(fresh.origin, FetchOrigin::Network);
+        assert!(fresh.note.as_deref().is_some_and(|n| n.contains("Plinth uses v0.2.20-poly.19")));
+        // Then the list request fails: the saved list still has the matching package, so the same fallback is offered, with
+        // both the stale-cache note and the fallback sentence kept.
+        fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        let target = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!((target.release_tag.as_str(), target.files[0].name.as_str(), target.files[0].sha256.as_deref()), ("v0.2.20-poly.19", name, Some(sha.as_str())));
+        assert_eq!(target.origin, FetchOrigin::StaleCache);
+        let note = target.note.as_deref().unwrap_or("");
+        assert!(note.contains("older saved answer") && note.contains("HTTP 500"), "the stale note is kept: {note}");
+        assert!(note.contains("v0.2.20-poly.20") && note.contains("Plinth uses v0.2.20-poly.19"), "the fallback note is kept: {note}");
+    }
+
+    #[test]
+    fn polystrata_release_list_failure_is_reported_as_a_check_failure_not_a_missing_package() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let (addr, _seen) = serve_poly_releases_fixture(latest, serde_json::json!([]), false);
+        let (_t, u) = poly_updater_for_server(addr);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Download { .. }), "a failed earlier-release lookup must stay a check/network failure: {err}");
+        assert!(!msg.contains("has not published"), "it must not claim the backend package was never published: {msg}");
+        assert!(msg.contains("v0.2.20-poly.20") && msg.contains("earlier"), "{msg}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn polystrata_hip_fallback_never_picks_another_backend_or_family() {
+        let cuda = "strata-poly-windows-x64-cccccccccccccccc.zip";
+        let rdna3 = "strata-poly-windows-x64-hip-rdna3-3333333333333333.zip";
+        let rdna2 = "strata-poly-windows-x64-hip-rdna2-2222222222222222.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", cuda, 10, &"20".repeat(32))]);
+        let p19 = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", rdna3, 10, &"19".repeat(32))]);
+        let p18 = poly_release_json("v0.2.20-poly.18", vec![poly_asset_json("v0.2.20-poly.18", rdna2, 10, &"18".repeat(32))]);
+        let list = serde_json::json!([latest.clone(), p19, p18]);
+        let (addr, _seen) = serve_poly_releases_fixture(latest, list, true);
+        let (_t, u) = poly_updater_for_server(addr);
+        let mut current = installed(EngineId::Polystrata, "0.1.66");
+        current.build.backend = Backend::HipRdna2;
+        let target = u.resolve_target(EngineId::Polystrata, Some(&current), true).unwrap();
+        assert_eq!((target.release_tag.as_str(), target.backend), ("v0.2.20-poly.18", Backend::HipRdna2));
+        assert_eq!(target.files[0].name, rdna2);
+        assert!(!target.files.iter().any(|f| f.name.contains("-hip-rdna3-") || f.name == cuda), "{:?}", target.files);
+        // asking for RDNA 4 finds neither CUDA nor RDNA 3 or 2: no package, no substitution
+        let mut attr = current.clone();
+        attr.build.backend = Backend::HipRdna4;
+        let err = u.resolve_target(EngineId::Polystrata, Some(&attr), true).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("has not published") && err.to_string().contains("RDNA 4"), "{err}");
+    }
+
+    fn fake_engine_example() -> PathBuf {
+        let me = std::env::current_exe().unwrap();
+        let name = if cfg!(windows) { "fake_engine.exe" } else { "fake_engine" };
+        me.ancestors()
+            .skip(1)
+            .map(|a| a.join("examples").join(name))
+            .find(|p| p.is_file())
+            .expect("the fake_engine example is missing above the test binary: run `cargo build -p plinth-engines --example fake_engine` first")
+    }
+
+    fn poly_smoke_build(root: &Path, vision_json: Option<&str>, with_reader: bool) -> InstalledBuild {
+        std::fs::create_dir_all(root).unwrap();
+        let exe = root.join(crate::platform::exe_file("strata-poly"));
+        std::fs::copy(fake_engine_example(), &exe).unwrap();
+        crate::platform::make_executable(&exe);
+        if with_reader {
+            let reader = root.join(crate::vision::READER_EXE);
+            std::fs::copy(fake_engine_example(), &reader).unwrap();
+            crate::platform::make_executable(&reader);
+        }
+        let mut build = serde_json::json!({"version": "0.1.66", "src": "3232ad0b3c8f8aaf", "backend": "hip", "family": "rdna2"});
+        if let Some(v) = vision_json {
+            build["vision"] = serde_json::json!(v);
+        }
+        std::fs::write(root.join("BUILD.json"), serde_json::to_vec(&build).unwrap()).unwrap();
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66+3232ad0b".into(), backend: Backend::HipRdna2 },
+            root: root.to_path_buf(),
+            bin_dir: root.to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: Default::default(),
+        }
+    }
+
+    #[test]
+    fn polystrata_smoke_skips_vision_when_build_json_declares_none_and_no_reader_ships() {
+        let t = tempfile::tempdir().unwrap();
+        let b = poly_smoke_build(&t.path().join("build"), Some("none"), false);
+        let report = start_up_test(&b, &t.path().join("log"));
+        assert!(report.passed, "{:?}", report.failure);
+        assert_eq!(report.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["engine"], "the absent optional reader is not a failed step");
+        assert!(report.steps.iter().any(|s| s.name == "engine" && s.ok), "{:?}", report.steps);
+    }
+
+    #[test]
+    fn polystrata_smoke_still_fails_when_vision_is_declared_but_the_reader_is_missing() {
+        let t = tempfile::tempdir().unwrap();
+        let b = poly_smoke_build(&t.path().join("build"), Some("gpu-cuda13"), false);
+        let report = start_up_test(&b, &t.path().join("log"));
+        assert!(!report.passed, "a declared vision component must be present");
+        assert!(report.steps.iter().any(|s| s.name == "vision" && !s.ok && s.detail.contains("strata-vision")), "{:?}", report.steps);
+        assert!(report.failure.as_deref().is_some_and(|f| f.contains("vision") && f.contains("strata-vision")), "{:?}", report.failure);
+    }
+
+    #[test]
+    fn polystrata_smoke_runs_the_reader_when_the_package_ships_one() {
+        let t = tempfile::tempdir().unwrap();
+        let b = poly_smoke_build(&t.path().join("build"), None, true);
+        let report = start_up_test(&b, &t.path().join("log"));
+        assert!(report.passed, "{:?}", report.failure);
+        assert_eq!(report.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["vision", "engine"]);
+    }
+
+    fn referenced_poly_hip_fixture(t: &Path, with_fake_engine: bool) -> (InstalledBuild, PathBuf, PathBuf) {
+        let lib = Library::new(t.join("lib"));
+        let pkg = t.join("pkg");
+        let rocm = pkg.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        std::fs::write(rocm.join("amdhip64.dll"), b"runtime").unwrap();
+        let exe = pkg.join(crate::platform::exe_file("strata-poly"));
+        if with_fake_engine {
+            std::fs::copy(fake_engine_example(), &exe).unwrap();
+            crate::platform::make_executable(&exe);
+        } else {
+            std::fs::write(&exe, b"exe").unwrap();
+        }
+        let outside = t.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.dll"), b"outside").unwrap();
+        std::fs::write(
+            pkg.join("BUILD.json"),
+            serde_json::json!({
+                "version": "0.1.66", "src": "3232ad0b3c8f8aaf", "backend": "hip", "family": "rdna2", "vision": "none",
+                "lib_dirs": ["rocm/bin", "../outside"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let meta = crate::engine_build::BuildMeta {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66+3232ad0b".into(), backend: Backend::HipRdna2 },
+            commit: Some("3232ad0b3c8f8aaf".into()),
+            server_exe_rel: crate::platform::exe_file("strata-poly").into(),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: pkg.clone(),
+        };
+        let dest = lib.build_dir(EngineId::Polystrata, &meta.build.dir_name());
+        let build = crate::engine_build::write_referenced(
+            &dest,
+            &meta,
+            &[crate::engine_build::LinkItem { from: pkg.clone(), to: PathBuf::from(".") }],
+        )
+        .unwrap();
+        (build, pkg, rocm)
+    }
+
+    #[test]
+    fn referenced_polystrata_hip_build_smoke_reads_the_packages_build_json_and_rocm_lib_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let (b, pkg, rocm) = referenced_poly_hip_fixture(t.path(), true);
+        assert_eq!(b.mode, InstallMode::Referenced);
+        assert!(!b.root.join("BUILD.json").exists(), "the library folder only holds the record");
+        assert!(pkg.join("rocm").join("bin").is_dir());
+        let dirs = crate::engine_build::dll_search_dirs(&b);
+        assert!(dirs.contains(&rocm), "the referenced package's rocm/bin is on the smoke path: {dirs:?}");
+        let report = start_up_test(&b, &t.path().join("log"));
+        assert!(report.passed, "{:?}", report.failure);
+        assert_eq!(report.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["engine"], "vision: none skips the absent reader");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn referenced_polystrata_hip_loader_note_names_the_packages_rocm_lib_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let (b, _pkg, rocm) = referenced_poly_hip_fixture(t.path(), false);
+        let dirs = crate::engine_build::dll_search_dirs(&b);
+        assert!(dirs.contains(&rocm), "{dirs:?}");
+        assert!(!dirs.iter().any(|d| d.starts_with(t.path().join("outside"))), "{dirs:?}");
+        let note = loader_note(EngineId::Polystrata, &b, 0xC000_0135u32 as i32).expect("a loader failure");
+        let lower = note.to_ascii_lowercase();
+        assert!(!lower.contains("cudart") && !lower.contains("cublas"), "{note}");
+        assert!(note.contains(&rocm.display().to_string()), "the referenced package's rocm/bin is named: {note}");
+        assert!(lower.contains("hip") && lower.contains("rocm"), "{note}");
+    }
+
     /// Issue #124: a program Windows refused to load reports only an exit code, so the start-up test says which of the build's
     /// known runtime files are not where Windows looks, and which pinned part provides them. The probe's own answer stays first.
     #[cfg(windows)]
@@ -4374,6 +4862,33 @@ mod tests {
         assert!(note.contains("nvblas64_13.dll"), "{note}");
         assert!(!note.contains("cudart64_13.dll") && !note.contains("cublas64_13.dll"), "a fixed list of four is never printed: {note}");
         assert!(note.contains(&t.path().display().to_string()) && note.contains("basalt.exe"), "it names the folder the missing DLL belongs in: {note}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hip_loader_failure_reports_the_package_runtime_without_cuda_names() {
+        let t = tempfile::tempdir().unwrap();
+        let mut b = installed(EngineId::Polystrata, "0.1.66+3232ad0b");
+        b.build.backend = Backend::HipRdna2;
+        b.root = t.path().to_path_buf();
+        b.bin_dir = t.path().to_path_buf();
+        b.server_exe = t.path().join("strata-poly.exe");
+        std::fs::write(b.root.join("strata-poly.exe"), b"exe").unwrap();
+        let rocm = b.root.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        std::fs::write(b.root.join("BUILD.json"), br#"{"version":"0.1.66","backend":"hip","family":"rdna2","vision":"none","lib_dirs":["rocm/bin"]}"#).unwrap();
+        let code = 0xC000_0135u32 as i32;
+        let note = loader_note(EngineId::Polystrata, &b, code).expect("a loader failure");
+        let lower = note.to_ascii_lowercase();
+        assert!(!lower.contains("cudart") && !lower.contains("cublas"), "a HIP build must not be diagnosed with CUDA DLL names: {note}");
+        assert!(note.contains("0xC0000135") && lower.contains("hip") && lower.contains("rocm"), "{note}");
+        assert!(note.contains(&rocm.display().to_string()), "the BUILD.json lib_dirs folder is named among the searched folders: {note}");
+        // the CUDA build keeps its existing names and wording
+        let mut cuda = b.clone();
+        cuda.build.backend = Backend::Cuda13;
+        std::fs::write(cuda.root.join("BUILD.json"), br#"{"version":"0.1.66","cuda":"13.0"}"#).unwrap();
+        let cuda_note = loader_note(EngineId::Polystrata, &cuda, code).expect("a loader failure");
+        assert!(cuda_note.contains("cudart64_13.dll") && cuda_note.contains("CUDA libraries"), "{cuda_note}");
     }
 
     #[test]
@@ -5742,8 +6257,8 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
     let mut version_line = None;
     let mut failure: Option<String> = None;
     // The folders the probe is given: the executable's own folder, the build's recorded runtime folders (the CUDA DLLs it named),
-    // the runtime folder itself and the interpreter's — the same list the launch gives the engine, so a start-up test that fails
-    // cannot be a folder the real launch would have had (issue #124).
+    // the runtime folder itself, the package's BUILD.json lib_dirs and the interpreter's — the same list the launch gives the
+    // engine, so a start-up test that fails cannot be a folder the real launch would have had (issue #124).
     let path_extra: Vec<PathBuf> = crate::engine_build::dll_search_dirs(b);
     if b.build.engine == EngineId::Strata && crate::strata::build_has_manifest(b) {
         match crate::strata::verify_build_requirement(b) {
@@ -5798,8 +6313,19 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
             }
         }
         EngineId::Polystrata => {
-            let vision = crate::vision::reader_exe(&b.bin_dir).unwrap_or_else(|| b.bin_dir.join("strata-vision"));
-            run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) });
+            let reader = crate::vision::reader_exe(&b.bin_dir);
+            let declaration = crate::vision::package_vision(&crate::engine_build::build_metadata_root(b));
+            match (reader, declaration) {
+                (Some(vision), _) => run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) }),
+                // BUILD.json declares a vision component (for example a CUDA package): the reader is required, so its
+                // absence must still fail the start-up test instead of being skipped like a `vision: none` package.
+                (None, crate::vision::PackageVision::Declared(_)) => {
+                    run("vision", &b.bin_dir.join(crate::vision::READER_EXE), &["--version"], &|code, _| Err(format!("strata-vision did not start (exit {code})")));
+                }
+                // A package that declares `vision: none` (or makes no declaration) and ships no reader has no image input:
+                // there is no reader program to start, so this optional step is skipped instead of failing.
+                (None, _) => {}
+            }
             run("engine", &b.server_exe, &["--help"], &|_, out| if out.contains("usage: strata-poly") { Ok(()) } else { Err(format!("strata-poly did not print its usage: {:?}", one_line(out))) });
         }
         EngineId::Ninfer => {

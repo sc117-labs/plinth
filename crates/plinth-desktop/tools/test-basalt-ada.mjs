@@ -321,7 +321,7 @@ test('Basalt-Ada is in the shared KV and native-pack engine tables', () => {
   const line = nativepack.packLine({ card: ggufCard, engines: [{ id: 'basalt_ada', native_pack: pack }], library: [{ repo: ggufCard.repo, files: ggufCard.files }] });
   assert.equal(line?.kind, 'hint', 'a Basalt-Ada-capable card still offers the published pack');
   const root = path.join(here, '..', 'ui', 'js');
-  assert.match(readFileSync(path.join(root, 'screens', 'params.js'), 'utf8'), /basalt_ada:\s*\{\s*kv:\s*true,\s*devices:\s*true,\s*parallel:\s*true\s*\}/);
+  assert.match(readFileSync(path.join(root, 'screens', 'params.js'), 'utf8'), /basalt_ada:\s*\{\s*kv:\s*true,\s*devices:\s*true,\s*parallel:\s*true,\s*resident_experts:\s*true,\s*resident_budget_gib:\s*true,\s*checkpoint_pool_mib:\s*true,\s*fit_max_tokens:\s*true,\s*spec:\s*true\s*\}/);
   assert.match(readFileSync(path.join(root, 'screens', 'tuning.js'), 'utf8'), /basalt_ada:\s*\{\s*kv:\s*true,\s*devices:\s*true\s*\}/);
   assert.match(readFileSync(path.join(root, 'screens', 'monitor.js'), 'utf8'), /basalt_ada:\s*t\('common\.basalt_ada_engine'\)/);
 });

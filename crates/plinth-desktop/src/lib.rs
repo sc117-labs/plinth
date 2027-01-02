@@ -12,6 +12,7 @@ mod custom_engine_preview;
 mod file_window;
 pub mod i18n;
 pub mod office;
+pub mod pet;
 pub mod release;
 pub mod single_instance;
 pub mod window_fit;
@@ -56,7 +57,7 @@ pub fn set_tray(app: &AppHandle, running: bool, tip: &str) {
 }
 
 /// The tray icon with "open" and "quit". `on_quit` stops what must be stopped, then exits.
-pub(crate) fn build_tray<R: tauri::Runtime>(app: &tauri::App<R>, on_quit: impl Fn(&AppHandle<R>) + Send + Sync + 'static) -> tauri::Result<()> {
+pub(crate) fn build_tray(app: &tauri::App, on_quit: impl Fn(&AppHandle) + Send + Sync + 'static) -> tauri::Result<()> {
     let menu = tray_menu(app)?;
     TrayIconBuilder::with_id("main")
         .icon(tauri::image::Image::from_bytes(TRAY_IDLE)?)
@@ -65,6 +66,7 @@ pub(crate) fn build_tray<R: tauri::Runtime>(app: &tauri::App<R>, on_quit: impl F
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, ev| match ev.id.as_ref() {
             "show" => show_window_rt(app),
+            "pet" => crate::pet::toggle_from_tray(app),
             "quit" => on_quit(app),
             #[cfg(not(test))]
             id if custom_engine_binding_menu::format_from_menu_id(id).is_some() => {
@@ -85,9 +87,11 @@ pub(crate) fn build_tray<R: tauri::Runtime>(app: &tauri::App<R>, on_quit: impl F
 #[cfg(not(test))]
 fn tray_menu<R: tauri::Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>> {
     let show = MenuItem::with_id(app, "show", i18n::tr("tray.open", &[]), true, None::<&str>)?;
+    let pet_label = i18n::tr(if crate::pet::is_visible() { "tray.pet_hide" } else { "tray.pet_show" }, &[]);
+    let pet = MenuItem::with_id(app, "pet", pet_label, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", i18n::tr("tray.quit", &[]), true, None::<&str>)?;
     let bind = custom_engine_binding_menu::tray_submenu(app)?;
-    let items: [&dyn tauri::menu::IsMenuItem<R>; 3] = [&show, &bind, &quit];
+    let items: [&dyn tauri::menu::IsMenuItem<R>; 4] = [&show, &pet, &bind, &quit];
     Menu::with_items(app, &items)
 }
 
@@ -95,8 +99,10 @@ fn tray_menu<R: tauri::Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>
 #[cfg(test)]
 fn tray_menu<R: tauri::Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>> {
     let show = MenuItem::with_id(app, "show", i18n::tr("tray.open", &[]), true, None::<&str>)?;
+    let pet_label = i18n::tr(if crate::pet::is_visible() { "tray.pet_hide" } else { "tray.pet_show" }, &[]);
+    let pet = MenuItem::with_id(app, "pet", pet_label, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", i18n::tr("tray.quit", &[]), true, None::<&str>)?;
-    Menu::with_items(app, &[&show, &quit])
+    Menu::with_items(app, &[&show, &pet, &quit])
 }
 
 /// Words the tray menu again after the language changed.
@@ -231,6 +237,18 @@ pub fn run() {
             mock_audio::live_agent_access,
             mock_audio::live_agent_draft,
             mock_audio::live_agent_stop,
+            crate::pet::pet_status,
+            crate::pet::pet_set_visible,
+            crate::pet::pet_toggle,
+            crate::pet::pet_set_avatar,
+            crate::pet::pet_set_size,
+            crate::pet::pet_set_position,
+            crate::pet::pet_publish,
+            crate::pet::pet_ready,
+            crate::pet::pet_command,
+            crate::pet::pet_drag,
+            crate::pet::pet_show_main,
+            crate::pet::pet_menu,
             cmds::mtp_status,
             cmds::mtp_check,
             cmds::mtp_plan,
@@ -241,12 +259,28 @@ pub fn run() {
             cmds::update_check,
             cmds::update_download,
         ])
+        .on_menu_event(|app, ev| {
+            crate::pet::handle_menu_event(app, ev.id().as_ref());
+        })
+        .on_window_event(|w, ev| {
+            if w.label() == crate::pet::PET_LABEL {
+                match ev {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        crate::pet::hide_from_window(w.app_handle());
+                    }
+                    tauri::WindowEvent::Moved(pos) => crate::pet::remember_position(pos.x, pos.y),
+                    _ => {}
+                }
+            }
+        })
         .setup(move |app| {
             i18n::set_from_setting(mock.inner.lock().unwrap().settings["ui_language"].as_str().unwrap_or("system"));
             build_tray(app, |h| h.exit(0))?;
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
             }
+            crate::pet::restore_on_startup(app.handle());
             let handle = app.handle().clone();
             let m = mock.clone();
             tauri::async_runtime::spawn(async move { gateway::serve(m, handle).await });

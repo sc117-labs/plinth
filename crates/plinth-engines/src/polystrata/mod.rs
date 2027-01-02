@@ -536,7 +536,8 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &c
 /// Nothing is refused. `ask` is `false` for a preview, which runs no program and reads what a start already wrote down.
 fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFacts, ask: bool) -> crate::gpuplan::GpuPlan {
     let help = if ask {
-        crate::multigpu::read_help_in(&build.root, &build.server_exe)
+        let lib_dirs = crate::engine_build::dll_search_dirs(build);
+        crate::multigpu::read_help_in(&build.root, &build.server_exe, &lib_dirs)
     } else {
         crate::multigpu::known_help_in(&build.root, &build.server_exe)
     };
@@ -739,9 +740,10 @@ fn mtp_state_warning(state: crate::mtp::State) -> Option<String> {
 }
 
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]): the reader in the
-/// engine folder (`strata-vision.exe`, which ships beside `strata-poly.exe`) reads the projector on the CPU, and the control server
-/// writes it into the run config's `"vision"` section. PolyStrata needs no family name in the config (it is a Strata fork whose
-/// server does not derive a build from `model_name`), and `strata-poly.exe` itself is given no image argument at all.
+/// engine folder (`strata-vision.exe` in packages that include vision; a HIP package may declare `vision: none` and have none)
+/// reads the projector on the CPU, and the control server writes it into the run config's `"vision"` section. PolyStrata needs no
+/// family name in the config (it is a Strata fork whose server does not derive a build from `model_name`), and `strata-poly.exe`
+/// itself is given no image argument at all.
 pub(crate) fn vision_decision(build: &InstalledBuild, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
     crate::vision::reader_decision(pairing, crate::vision::reader_exe(&build.bin_dir), None, false)
 }
@@ -863,8 +865,8 @@ impl EngineAdapter for PolyStrataAdapter {
         control::presets()
     }
 
-    /// Pictures reach this engine through the control server's `"vision"` section and the reader beside it (see
-    /// [`vision_decision`]); the plan states what a start does with them.
+    /// Pictures reach this engine through the control server's `"vision"` section and the reader beside it when the package
+    /// ships one (see [`vision_decision`]); the plan states what a start does with them, including a model on a `vision: none` package.
     fn supports_vision(&self) -> bool {
         true
     }
@@ -1074,7 +1076,7 @@ impl PolyStrataAdapter {
             gpu: Vec::new(),
             layer_split: None,
             arch: "qwen4exp",
-            lib_dirs: vec![prepared.build.bin_dir.clone()],
+            lib_dirs: crate::engine_build::dll_search_dirs(&prepared.build),
             log_name: "strata-poly.log",
             mtp_flag: false,
             drafting,
@@ -1739,5 +1741,135 @@ mod tests {
         let p = prepared(Tuning { drafting: Some(Drafting::Mtp), ..Default::default() });
         let v = cfg(&p);
         assert_eq!((v["drafting"].as_str(), v["qwen4_mtp_mode"].as_str()), (Some("mtp"), Some("on")));
+    }
+
+    // ---- issue #844: the multi-GPU `--help` probe gets the same trusted library folders as a real launch ----------
+
+    fn fake_engine_example() -> PathBuf {
+        let me = std::env::current_exe().unwrap();
+        let name = crate::platform::exe_file("fake_engine");
+        me.ancestors()
+            .skip(1)
+            .map(|a| a.join("examples").join(&name))
+            .find(|p| p.is_file())
+            .expect("the fake_engine example is missing above the test binary: run `cargo build -p plinth-engines --example fake_engine` first")
+    }
+
+    const HIP_PROBE_HELP: &str = "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n                         order: S is auto (by each card's free VRAM) or the first layer of each\n                         later card, as 20 or 20,30 (default: the first card alone)\n";
+
+    fn fake_engine_build(root: &Path, backend: Backend, lib_dirs: &[&str], make_rocm: bool, required: Option<&Path>) -> InstalledBuild {
+        std::fs::create_dir_all(root).unwrap();
+        let exe = root.join(crate::platform::exe_file("strata-poly"));
+        std::fs::copy(fake_engine_example(), &exe).unwrap();
+        crate::platform::make_executable(&exe);
+        if make_rocm {
+            std::fs::create_dir_all(root.join("rocm").join("bin")).unwrap();
+        }
+        let mut build = serde_json::json!({
+            "version": "0.1.66", "src": "3232ad0b3c8f8aaf", "backend": "hip", "family": "rdna3", "vision": "none"
+        });
+        if !lib_dirs.is_empty() {
+            build["lib_dirs"] = serde_json::json!(lib_dirs);
+        }
+        std::fs::write(root.join("BUILD.json"), build.to_string()).unwrap();
+        std::fs::write(root.join("fake_help.txt"), HIP_PROBE_HELP).unwrap();
+        if let Some(required) = required {
+            std::fs::write(root.join("fake_require_loader_dir.txt"), required.display().to_string()).unwrap();
+        }
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66+3232ad0b".into(), backend },
+            root: root.to_path_buf(),
+            bin_dir: root.to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_hip_poly_probe_receives_the_packages_rocm_lib_dir_and_spreads_over_both_cards() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("poly");
+        let rocm = root.join("rocm").join("bin");
+        let b = fake_engine_build(&root, Backend::HipRdna3, &["rocm/bin", "../outside"], true, Some(&rocm));
+        let plan = device_plan(&b, &LaunchOptions::default(), &poly_amd_pc(), true);
+        assert_eq!(plan.args, ["--layer-split", "auto"], "the probe found rocm/bin and read the help: {plan:?}");
+        assert_eq!(plan.effective.indices, [0, 1], "{plan:?}");
+        assert!(plan.notes.iter().any(|n| n.contains("spread over")), "{:?}", plan.notes);
+        let cache = root.join(format!("plinth-gpu-help-{}.json", crate::platform::exe_file("strata-poly")));
+        assert!(cache.is_file(), "the successful probe is remembered for previews: {}", cache.display());
+    }
+
+    #[test]
+    fn a_hip_poly_probe_without_its_runtime_degrades_to_one_card_without_caching() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("poly");
+        let required = root.join("rocm").join("bin");
+        // BUILD.json names rocm/bin but the folder is missing (a damaged package): the probe fails like the engine itself would.
+        let b = fake_engine_build(&root, Backend::HipRdna3, &["rocm/bin"], false, Some(&required));
+        let plan = device_plan(&b, &LaunchOptions::default(), &poly_amd_pc(), true);
+        assert!(plan.args.is_empty(), "no split flag when --help could not be asked: {plan:?}");
+        assert_eq!(plan.effective.indices.len(), 1, "{plan:?}");
+        assert!(plan.notes.iter().any(|n| n.contains("could not ask this build")), "{:?}", plan.notes);
+        let cache = root.join(format!("plinth-gpu-help-{}.json", crate::platform::exe_file("strata-poly")));
+        assert!(!cache.exists(), "a failed probe must not be cached: {}", cache.display());
+    }
+
+    #[test]
+    fn a_hip_poly_probe_never_trusts_a_lib_dir_outside_the_package() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("poly");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_s = outside.display().to_string();
+        // BUILD.json names an outside folder both relatively and absolutely: dll_search_dirs refuses both, so the probe fails.
+        let b = fake_engine_build(&root, Backend::HipRdna3, &["../outside", &outside_s], false, Some(&outside));
+        let plan = device_plan(&b, &LaunchOptions::default(), &poly_amd_pc(), true);
+        assert!(plan.args.is_empty(), "a lib_dir outside the package is never put on the probe's loader path: {plan:?}");
+        assert_eq!(plan.effective.indices.len(), 1, "{plan:?}");
+        assert!(plan.notes.iter().any(|n| n.contains("could not ask this build")), "{:?}", plan.notes);
+    }
+
+    #[test]
+    fn the_hip_run_config_lib_dirs_include_the_packages_rocm_bin() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let mut build = crate::qwen4_tests::poly_build(&lib, t.path());
+        build.build.backend = Backend::HipRdna3;
+        let rocm = build.root.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            build.root.join("BUILD.json"),
+            serde_json::json!({
+                "version": "0.1.66", "src": "3232ad0b3c8f8aaf", "backend": "hip", "family": "rdna3", "vision": "none",
+                "lib_dirs": ["rocm/bin", "../outside"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::multigpu::remember_help(&build.server_exe, crate::multigpu::HelpFlags::default());
+        let a = PolyStrataAdapter::new(lib.clone());
+        let tokenizer = t.path().join("tokenizer");
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        std::fs::write(tokenizer.join("tokenizer.json"), b"{}").unwrap();
+        let prepared = Prepared {
+            engine: EngineId::Polystrata,
+            model: set(t.path()),
+            options: LaunchOptions::default(),
+            build: build.clone(),
+            port: 4242,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("tokenizer".to_string(), tokenizer)]),
+        };
+        let preset = a.presets().remove(0);
+        let spec = a.launch_spec(&prepared, &preset, &HardwareFacts::default());
+        let cfg: serde_json::Value = serde_json::from_str(&spec.files.iter().find(|f| f.name == "strata-run.json").unwrap().contents).unwrap();
+        let dirs: Vec<PathBuf> = cfg["lib_dirs"].as_array().unwrap().iter().map(|v| PathBuf::from(v.as_str().unwrap())).collect();
+        assert!(dirs.contains(&rocm), "the run config gives the control server the package's rocm/bin: {dirs:?}");
+        assert!(!dirs.iter().any(|d| d.starts_with(&outside)), "a lib_dir outside the package is never written into the run config: {dirs:?}");
+        assert_eq!(dirs, crate::engine_build::dll_search_dirs(&prepared.build), "the run config carries dll_search_dirs exactly");
     }
 }

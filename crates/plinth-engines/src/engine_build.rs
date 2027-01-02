@@ -893,7 +893,9 @@ pub(crate) fn isolated_env_python(build: &InstalledBuild) -> Option<PathBuf> {
 /// The folders a spawned engine process loads its own libraries from, in the order the loader tries them: the executable's
 /// own folder first (Windows searches it before anything else, and it is the one place the person's `PATH` cannot outvote),
 /// then the folders the build records for its runtime libraries (one per `runtime_dll:…` record, then `runtime_dir` itself),
-/// then the interpreter's folder. The person's own `PATH` is kept by the caller, after these entries — never instead of them.
+/// then the relative directories the engine package's `BUILD.json` names in `lib_dirs` (for example `rocm/bin` in the
+/// PolyStrata HIP packages, kept only when they resolve inside the verified build folder), then the interpreter's folder.
+/// The person's own `PATH` is kept by the caller, after these entries — never instead of them.
 ///
 /// This is the whole of a child process's loader search path that Plinth can set: `SetDefaultDllDirectories` and
 /// `AddDllDirectory` are per-process and are not inherited through `CreateProcess`, so a parent cannot add a directory to a
@@ -916,6 +918,9 @@ pub fn dll_search_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
     if let Some(rt) = build.components.get("runtime_dir") {
         add(rt.clone());
     }
+    for dir in build_lib_dirs(build) {
+        add(dir);
+    }
     // A downloaded build's isolated recovery environment is put ahead of the carried/shared interpreter,
     // so `basalt serve`'s own `python` lookup on PATH finds the environment the person repaired for it.
     if let Some(py) = isolated_env_python(build).and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -923,6 +928,96 @@ pub fn dll_search_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
     }
     if let Some(py) = build.components.get("python").and_then(|p| p.parent()) {
         add(py.to_path_buf());
+    }
+    out
+}
+
+/// Splits one `BUILD.json` `lib_dirs` entry into plain relative path components. Absolute paths, drive letters or
+/// drive-relative spellings (`C:…`), UNC paths (`\\server\share`), alternative data stream colons, `.` components and
+/// any `..` component are refused; a package's runtime directories must stay below the build root without rescanning it.
+fn relative_lib_dir_components(entry: &str) -> Option<Vec<&str>> {
+    if entry.is_empty() || entry.contains('\0') || entry.starts_with('/') || entry.starts_with('\\') || entry.contains(':') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in entry.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// `engine.json` writes relative paths with `/` (`rel_string`), while a Windows package path may be stored there
+/// with forward slashes; normalize separators to the platform's spelling so a joined metadata folder and any
+/// `lib_dirs` below it display and compare with the package's native path.
+fn native_path_spelling(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if s.contains('/') {
+            return PathBuf::from(s.replace('/', "\\"));
+        }
+    }
+    p
+}
+
+/// The folder that holds an engine package's own metadata (`BUILD.json`). A downloaded or hardlinked build lives
+/// whole inside the library, so its package root is `build.root`. A referenced build is used where the person keeps it
+/// (`write_referenced` leaves only `engine.json` in the library record folder), so its package root is the imported
+/// folder recorded in `engine.json` / the absolute `build.bin_dir`: prefer the folder that actually holds `BUILD.json`
+/// (the executable folder for flat packages, otherwise the imported package root), and never fall back to the library
+/// record folder for a referenced build.
+pub(crate) fn build_metadata_root(build: &InstalledBuild) -> PathBuf {
+    match build.mode {
+        InstallMode::Referenced => {
+            let exe_dir = native_path_spelling(build.bin_dir.clone());
+            if exe_dir.join("BUILD.json").is_file() {
+                return exe_dir;
+            }
+            let imported = std::fs::read(build.root.join(ENGINE_JSON))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<EngineJson>(&raw).ok())
+                .and_then(|j| j.imported_from)
+                .map(native_path_spelling)
+                .filter(|p| p.is_absolute() && p.is_dir());
+            if let Some(p) = imported.filter(|p| p.join("BUILD.json").is_file()) {
+                return p;
+            }
+            exe_dir
+        }
+        _ => build.root.clone(),
+    }
+}
+
+/// The existing directories under the package metadata root that its `BUILD.json` lists in `lib_dirs`. For a
+/// referenced build that root is the imported package folder where the files stay; for a downloaded or hardlinked build
+/// it is `build.root`. Only relative paths whose resolved target stays inside that root's canonical folder and is a
+/// directory are returned; links or junctions pointing outside the package, absolute/drive/UNC entries, `..` escapes,
+/// missing paths and non-directories are ignored. The path returned keeps the package's spelling (not the canonical
+/// target) so callers still see their own library path.
+fn build_lib_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
+    let metadata_root = build_metadata_root(build);
+    let Ok(raw) = std::fs::read(metadata_root.join("BUILD.json")) else { return Vec::new() };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
+    let Some(entries) = doc.get("lib_dirs").and_then(serde_json::Value::as_array) else { return Vec::new() };
+    let Ok(root) = std::fs::canonicalize(&metadata_root) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(entry) = entry.as_str() else { continue };
+        let Some(parts) = relative_lib_dir_components(entry) else { continue };
+        let candidate = parts.iter().fold(metadata_root.clone(), |p, part| p.join(part));
+        let Ok(resolved) = std::fs::canonicalize(&candidate) else { continue };
+        if !resolved.starts_with(&root) || !resolved.is_dir() {
+            continue;
+        }
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
     }
     out
 }
@@ -1561,6 +1656,260 @@ mod tests {
             assert!(files_below(&i.source, &|_| false).is_none(), "an unreadable tag ends the walk");
             assert!(!source_still_is(&i.build, &i.source, &i.exe));
         });
+    }
+
+    // ---- BUILD.json lib_dirs on the loader search path ----
+
+    fn dll_fixture(root: &Path, version: &str) -> InstalledBuild {
+        let exe = root.join(crate::platform::exe_file("strata-poly"));
+        std::fs::write(&exe, b"exe").unwrap();
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Polystrata, version: version.into(), backend: Backend::HipRdna2 },
+            root: root.to_path_buf(),
+            bin_dir: root.to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: Default::default(),
+        }
+    }
+
+    #[test]
+    fn build_json_lib_dirs_join_the_loader_search_path_and_missing_runtime_dlls() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        let rocm = root.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        std::fs::write(rocm.join("amdhip64.dll"), b"runtime").unwrap();
+        std::fs::write(root.join("BUILD.json"), br#"{"version":"0.1.66","backend":"hip","vision":"none","lib_dirs":["rocm/bin"]}"#).unwrap();
+        let b = dll_fixture(&root, "0.1.66+3232ad0b");
+        let dirs = dll_search_dirs(&b);
+        assert_eq!(dirs.first(), Some(&b.bin_dir));
+        assert!(dirs.contains(&rocm), "BUILD.json lib_dirs are on the child's search path: {dirs:?}");
+        assert!(missing_runtime_dlls(&b, &["amdhip64.dll"]).is_empty(), "a runtime DLL inside lib_dirs is found: {dirs:?}");
+        assert_eq!(missing_runtime_dlls(&b, &["other.dll"]), ["other.dll"]);
+    }
+
+    #[test]
+    fn build_json_lib_dirs_keep_the_existing_order_and_ignore_unsafe_or_missing_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        let bin = root.join("bin");
+        let runtime = root.join("runtime");
+        let rocm = root.join("rocm").join("bin");
+        let py = root.join("py");
+        for d in [&bin, &runtime, &rocm, &py, &root.join("rt")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.dll"), b"outside").unwrap();
+        std::fs::write(root.join("rt").join("cudart64_13.dll"), b"cuda").unwrap();
+        let outside_abs = outside.to_string_lossy().to_string();
+        std::fs::write(
+            root.join("BUILD.json"),
+            serde_json::json!({
+                "lib_dirs": [
+                    "rocm/bin",
+                    "../outside",
+                    outside_abs,
+                    "/absolute/outside",
+                    "C:\\drive\\outside",
+                    "C:outside",
+                    "\\\\server\\share",
+                    "rocm/../../outside",
+                    "rocm/bin",
+                    "missing/dir",
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let exe = bin.join(crate::platform::exe_file("basalt"));
+        std::fs::write(&exe, b"exe").unwrap();
+        let mut components = BTreeMap::new();
+        components.insert(format!("{RUNTIME_DLL_KEY}cudart64_13.dll"), root.join("rt").join("cudart64_13.dll"));
+        components.insert("runtime_dir".into(), runtime.clone());
+        components.insert("python".into(), py.join("python.exe"));
+        let b = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v1".into(), backend: Backend::Cuda13 },
+            root: root.clone(),
+            bin_dir: bin.clone(),
+            server_exe: exe,
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components,
+        };
+        let dirs = dll_search_dirs(&b);
+        let positions = |p: &Path| dirs.iter().position(|d| d == p).unwrap_or_else(|| panic!("{} missing from {dirs:?}", p.display()));
+        assert_eq!(positions(&bin), 0);
+        assert_eq!(positions(&root.join("rt")), 1);
+        assert_eq!(positions(&runtime), 2);
+        assert_eq!(positions(&rocm), 3, "lib_dirs follow runtime_dir and precede the interpreter folder: {dirs:?}");
+        assert_eq!(positions(&py), 4);
+        assert_eq!(dirs.iter().filter(|d| *d == &rocm).count(), 1, "duplicate lib_dirs are added once: {dirs:?}");
+        for bad in [
+            outside.clone(),
+            PathBuf::from("/absolute/outside"),
+            PathBuf::from(r"C:\drive\outside"),
+            PathBuf::from(r"C:outside"),
+            PathBuf::from(r"\\server\share"),
+            root.join("missing").join("dir"),
+        ] {
+            assert!(!dirs.contains(&bad), "unsafe or missing lib_dir {} was added: {dirs:?}", bad.display());
+        }
+        assert_eq!(missing_runtime_dlls(&b, &["outside.dll", "amdhip64.dll"]), ["outside.dll", "amdhip64.dll"], "a DLL only in an outside folder is not trusted");
+        assert!(missing_runtime_dlls(&b, &["cudart64_13.dll"]).is_empty(), "runtime_dir still counts");
+    }
+
+    #[test]
+    fn build_json_lib_dirs_refuse_links_that_leave_the_build_and_keep_valid_ones() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        let rocm = root.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        std::fs::write(rocm.join("amdhip64.dll"), b"runtime").unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.dll"), b"outside").unwrap();
+        let link = root.join("linked");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(outside.to_string_lossy().replace('/', "\\"))
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        std::fs::write(root.join("BUILD.json"), br#"{"lib_dirs":["rocm/bin","linked"]}"#).unwrap();
+        let b = dll_fixture(&root, "0.1.66+3232ad0b");
+        let dirs = dll_search_dirs(&b);
+        assert!(dirs.contains(&rocm), "the valid lib_dir is kept: {dirs:?}");
+        if made {
+            assert!(!dirs.contains(&link), "a link pointing outside the build is refused: {dirs:?}");
+            assert!(!dirs.iter().any(|d| d.starts_with(&outside)), "{dirs:?}");
+            assert_eq!(missing_runtime_dlls(&b, &["outside.dll"]), ["outside.dll"], "a DLL only reachable through an escaping link is missing");
+            #[cfg(windows)]
+            let _ = std::fs::remove_dir(&link);
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&link);
+        } else {
+            eprintln!("could not create a link/junction; escaping-link case skipped");
+        }
+    }
+
+    #[test]
+    fn build_json_lib_dirs_read_a_referenced_packages_metadata_folder_and_reject_escapes() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let pkg = t.path().join("pkg");
+        let rocm = pkg.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        std::fs::write(rocm.join("amdhip64.dll"), b"runtime").unwrap();
+        let exe = pkg.join(crate::platform::exe_file("strata-poly"));
+        std::fs::write(&exe, b"exe").unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.dll"), b"outside").unwrap();
+        let link = pkg.join("linked");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(outside.to_string_lossy().replace('/', "\\"))
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        std::fs::write(
+            pkg.join("BUILD.json"),
+            serde_json::json!({
+                "version": "0.1.66", "backend": "hip", "family": "rdna2", "vision": "none",
+                "lib_dirs": ["rocm/bin", "../outside", outside.to_string_lossy(), "linked"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66+3232ad0b".into(), backend: Backend::HipRdna2 },
+            commit: Some("3232ad0b3c8f8aaf".into()),
+            server_exe_rel: crate::platform::exe_file("strata-poly").into(),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: pkg.clone(),
+        };
+        let dest = lib.build_dir(EngineId::Polystrata, &meta.build.dir_name());
+        let b = write_referenced(&dest, &meta, &[LinkItem { from: pkg.clone(), to: PathBuf::from(".") }]).unwrap();
+        assert_eq!(b.mode, InstallMode::Referenced);
+        assert_eq!(b.root, dest);
+        let library_files: Vec<String> = std::fs::read_dir(&dest).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(library_files, ["engine.json"], "a referenced build keeps only its record in the library");
+        assert_eq!(b.bin_dir, pkg, "the record points at the package where it stays");
+        let dirs = dll_search_dirs(&b);
+        assert!(dirs.contains(&b.bin_dir));
+        assert!(dirs.contains(&rocm), "the referenced package's BUILD.json lib_dirs are searched: {dirs:?}");
+        assert!(missing_runtime_dlls(&b, &["amdhip64.dll"]).is_empty(), "{dirs:?}");
+        assert!(!dirs.contains(&outside) && !dirs.iter().any(|d| d.starts_with(&outside)), "{dirs:?}");
+        assert!(!dirs.contains(&link), "a link out of the referenced package is refused: {dirs:?}");
+        assert_eq!(missing_runtime_dlls(&b, &["outside.dll"]), ["outside.dll"], "outside files are never trusted through lib_dirs");
+        if made {
+            #[cfg(windows)]
+            let _ = std::fs::remove_dir(&link);
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+
+    #[test]
+    fn non_polystrata_referenced_builds_keep_their_search_dirs_and_only_trust_their_own_lib_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let pkg = t.path().join("basalt-v0.7.4-windows-x64");
+        let bin = pkg.join("bin");
+        let runtime = pkg.join("runtime");
+        let extra = pkg.join("rocm").join("bin");
+        for d in [&bin, &runtime, &extra] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let exe = bin.join(crate::platform::exe_file("basalt"));
+        std::fs::write(&exe, b"exe").unwrap();
+        std::fs::write(runtime.join("cudart64_13.dll"), b"cuda").unwrap();
+        std::fs::write(extra.join("amdhip64.dll"), b"hip").unwrap();
+        let py = t.path().join("shared").join("python.exe");
+        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+        std::fs::write(&py, b"py").unwrap();
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.7.4".into(), backend: Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin").join(crate::platform::exe_file("basalt")),
+            linked_components: vec![("runtime_dir".into(), PathBuf::from("runtime"))],
+            external_components: vec![("python".into(), py.clone())],
+            library_components: vec![],
+            imported_from: pkg.clone(),
+        };
+        let dest = lib.build_dir(EngineId::Basalt, &meta.build.dir_name());
+        let b = write_referenced(&dest, &meta, &[LinkItem { from: pkg.clone(), to: PathBuf::from(".") }]).unwrap();
+        assert_eq!(b.mode, InstallMode::Referenced);
+        // No BUILD.json: the referenced build keeps exactly the old search list and order (bin_dir, runtime_dir, interpreter).
+        assert!(!pkg.join("BUILD.json").exists());
+        let expected_without = vec![b.bin_dir.clone(), runtime.clone(), py.parent().unwrap().to_path_buf()];
+        assert_eq!(dll_search_dirs(&b), expected_without, "without BUILD.json a non-PolyStrata referenced build is unchanged");
+        // With BUILD.json in its own package folder: only relative lib_dirs inside that package are added, after
+        // runtime_dir and before the interpreter; an escape to a sibling folder outside the package is refused.
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.dll"), b"outside").unwrap();
+        std::fs::write(
+            pkg.join("BUILD.json"),
+            serde_json::json!({"lib_dirs": ["rocm/bin", "../outside", outside.to_string_lossy()]}).to_string(),
+        )
+        .unwrap();
+        let dirs = dll_search_dirs(&b);
+        let expected_with = vec![b.bin_dir.clone(), runtime.clone(), extra.clone(), py.parent().unwrap().to_path_buf()];
+        assert_eq!(dirs, expected_with, "a non-PolyStrata referenced BUILD.json keeps order and only adds safe lib_dirs: {dirs:?}");
+        assert!(!dirs.iter().any(|d| d.starts_with(&outside)), "outside paths are refused: {dirs:?}");
     }
 
 }

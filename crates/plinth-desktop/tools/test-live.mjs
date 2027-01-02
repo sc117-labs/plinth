@@ -814,6 +814,14 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   // the design rules: info buttons (not folds) with an icon per point, framed clickable things
   assert.match(info, /class="live-info-btn"/);
   assert.match(info, /aria-expanded="false"/);
+  // The popover lives inside its span with span rows, so it survives inside a <p> error line.
+  assert.match(info, /<span class="live-info-card"/);
+  assert.match(info, /<span class="live-info-row">/);
+  assert.match(info, /function placeInfoCard\(card, btn\)/);
+  assert.match(info, /card\.dataset\.placement = up \? 'up' : 'down'/);
+  assert.match(css, /\.live-info-card \{[^}]*max-height:[^}]*overflow-y: auto/);
+  assert.match(css, /\.live-info-card\[data-placement="up"\]/);
+  assert.match(css, /\.live-info-card \.live-info-row \{/);
   assert.doesNotMatch(settings + view, /<details/);
   assert.match(css, /\.live-info-btn[^{]*\{[^}]*border/);
   assert.match(css, /\.live-pill-btn \{ border-color: currentcolor; \}/);

@@ -1403,6 +1403,47 @@ fn changes_state(m: &Method) -> bool {
     !matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// Headers the narrow browser-extension CORS preflight may allow: only the inference access key
+/// (either header form) and the JSON content type. Anything else in `Access-Control-Request-Headers`
+/// refuses the preflight.
+const EXTENSION_ALLOW_HEADERS: &str = "authorization, content-type, x-api-key";
+
+fn extension_preflight_headers_ok(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::ACCESS_CONTROL_REQUEST_HEADERS).iter();
+    let Some(value) = values.next() else { return true };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(requested) = value.to_str() else { return false };
+    let mut any = false;
+    for part in requested.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            return false;
+        }
+        any = true;
+        if !matches!(name.to_ascii_lowercase().as_str(), "authorization" | "content-type" | "x-api-key") {
+            return false;
+        }
+    }
+    any
+}
+
+/// Adds the exact-origin CORS grant to a response for an already validated extension request.
+/// Only those requests may read auth/route errors; `no_store` keeps 401/403/429 out of caches
+/// while the preflight keeps its explicit `Access-Control-Max-Age`.
+fn extension_cors_headers(mut r: Response, origin: &str, no_store: bool) -> Response {
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        let h = r.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        if no_store {
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+    }
+    r
+}
+
 fn json_response(status: u16, body: Value, g: &mut LogGuard) -> Response {
     g.entry.status = status;
     g.done = true;
@@ -1481,16 +1522,102 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         g.entry.auth = Some("denied");
         return openai_error(403, Coded::new(Code::LocalOnly), "requests that change something must use this PC's address as Host", "forbidden", &mut g);
     }
+    let host_is_local = headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(is_local_host).unwrap_or(false);
+    let origin_header_count = headers.get_all(header::ORIGIN).iter().count();
+    let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).map(String::from);
+    // Every browser-extension origin goes through this narrow gate; ordinary web pages and
+    // clients without Origin keep the existing path below.
+    let extension_request = headers
+        .get_all(header::ORIGIN)
+        .iter()
+        .any(|v| v.to_str().is_ok_and(security::is_extension_origin) || v.as_bytes().starts_with(b"chrome-extension://") || v.as_bytes().starts_with(b"moz-extension://"));
+    if extension_request {
+        let exact_origin = origin_header_count == 1 && sec.extension_origin.as_deref().is_some_and(|configured| origin.as_deref() == Some(configured));
+        if !exact_origin || !from_this_pc || !host_ok || !host_is_local {
+            g.entry.auth = Some("denied");
+            let (msg, code) = if !from_this_pc {
+                ("browser extension access is only allowed from this PC's loopback", "extension_loopback_only")
+            } else if !host_ok || !host_is_local {
+                ("requests must use a local address (127.0.0.1 or localhost)", "forbidden")
+            } else {
+                ("this browser extension origin is not allowed to use the local Plinth API", "forbidden")
+            };
+            return openai_error(403, Coded::new(Code::OriginNotAllowed), msg, code, &mut g);
+        }
+        let origin_str = origin.as_deref().expect("validated extension origin");
+        if method == Method::OPTIONS {
+            let requested_method = headers.get(header::ACCESS_CONTROL_REQUEST_METHOD).and_then(|v| v.to_str().ok());
+            let allow_methods = if !query.is_empty() || !extension_preflight_headers_ok(&headers) {
+                None
+            } else {
+                match (path.as_str(), requested_method) {
+                    ("/v1/models", Some("GET")) => Some("GET, OPTIONS"),
+                    ("/v1/chat/completions", Some("POST")) => Some("POST, OPTIONS"),
+                    _ => None,
+                }
+            };
+            let Some(allow_methods) = allow_methods else {
+                g.entry.auth = Some("denied");
+                return openai_error(403, Coded::new(Code::OriginNotAllowed), "this preflight is not allowed for the configured browser extension origin", "forbidden", &mut g);
+            };
+            let Ok(origin_value) = HeaderValue::from_str(origin_str) else {
+                g.entry.auth = Some("denied");
+                return openai_error(403, Coded::new(Code::OriginNotAllowed), "this browser extension origin is not allowed to use the local Plinth API", "forbidden", &mut g);
+            };
+            g.entry.status = 204;
+            g.done = true;
+            let mut r = Response::new(Body::empty());
+            *r.status_mut() = StatusCode::NO_CONTENT;
+            let h = r.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_value);
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(allow_methods));
+            h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(EXTENSION_ALLOW_HEADERS));
+            h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+            return r;
+        }
+        let real_route_ok = query.is_empty() && matches!((&method, path.as_str()), (&Method::GET, "/v1/models") | (&Method::POST, "/v1/chat/completions"));
+        if !real_route_ok {
+            g.entry.auth = Some("denied");
+            return openai_error(403, Coded::new(Code::OriginNotAllowed), "the configured browser extension origin may only use GET /v1/models and POST /v1/chat/completions", "forbidden", &mut g);
+        }
+        match security::decide_extension(&sec, &st.limiter, peer.ip(), RouteClass::Inference, &headers, Instant::now(), false) {
+            Decision::Allow(a) => {
+                admitted = Some(a);
+                g.entry.auth = Some(a.as_str());
+            }
+            Decision::Forbidden(_) => {
+                g.entry.auth = Some("denied");
+                let r = openai_error(403, Coded::new(Code::OriginNotAllowed), "this browser extension request is not allowed", "forbidden", &mut g);
+                return extension_cors_headers(r, origin_str, true);
+            }
+            Decision::Unauthorized => {
+                g.entry.auth = Some("failed");
+                let msg = "missing or invalid access key; browser extensions need a valid inference access key (send it as 'Authorization: Bearer <key>' or the 'x-api-key' header)";
+                let mut r = openai_error(401, Coded::new(Code::KeyRequired), msg, "unauthorized", &mut g);
+                r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer realm=\"plinth\""));
+                return extension_cors_headers(r, origin_str, true);
+            }
+            Decision::RateLimited(wait) => {
+                g.entry.auth = Some("rate_limited");
+                let mut r = openai_error(429, Coded::new(Code::TooManyAttempts), "too many failed attempts from this address; try again later", "rate_limited", &mut g);
+                if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+                    r.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                return extension_cors_headers(r, origin_str, true);
+            }
+        }
+    }
     // The page itself: served without a key (in key mode it asks for one), same reachability rule as the API.
-    if method == Method::GET && chat::asset(&path).is_some()
-        || path == "/chat/session" || headers.contains_key("x-plinth-chat")
+    if !extension_request
+        && (method == Method::GET && chat::asset(&path).is_some() || path == "/chat/session" || headers.contains_key("x-plinth-chat"))
     {
         if !host_ok || !from_this_pc && (!sec.remote || !security::is_private_lan(peer.ip())) {
             return json_response(403, json!({}), &mut g);
         }
         return chat::handle(&st, g, req, peer.ip(), &host_header, sec).await;
     }
-    if admin::is_asset(&method, &path) {
+    if !extension_request && admin::is_asset(&method, &path) {
         if !from_this_pc && (!sec.remote || !security::is_private_lan(peer.ip())) {
             g.entry.auth = Some("denied");
             return openai_error(403, Coded::new(Code::RemoteDisabled), "this address may not use the Plinth gateway", "remote_disabled", &mut g);
@@ -1503,14 +1630,16 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         g.done = true;
         return admin::serve(&path);
     }
-    let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).map(String::from);
     let class = security::classify(&path);
     // A same-origin request from the gateway's own /admin page: the Origin names exactly the Host it was sent to.
     let from_admin_page = origin.as_deref().is_some_and(|o| same_origin(o, &host_header)) && host_ok && class == RouteClass::Management;
     if let Some(o) = &origin {
         // Inference routes accept any page of this PC (a chat web UI on its own localhost port) and, in LAN mode, a page
         // served from this PC's LAN address. The management API changes things: the app's own page plus its /admin page.
-        let ok = if from_admin_page {
+        // A browser-extension origin was already validated and constrained by the extension gate above.
+        let ok = if extension_request {
+            true
+        } else if from_admin_page {
             true
         } else if class == RouteClass::Management {
             allowed_management_origin(o)
@@ -1562,8 +1691,7 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
     // are: the built-in clients (the command line and the app) never send a key to a local address, so a program in between
     // cannot read one. It is checked before any key rule. A proof that does not hold is refused, not passed on to the key rules.
     // Other devices cannot use it; they have their keys.
-    let host_is_local = headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(is_local_host).unwrap_or(false);
-    if method != Method::OPTIONS && from_this_pc && host_is_local {
+    if method != Method::OPTIONS && !extension_request && from_this_pc && host_is_local {
         if let Some(proof) = headers.get(plinth_runtime::local_peer::PROOF_HEADER).and_then(|v| v.to_str().ok()) {
             let Some(token) = st.local_token.read().unwrap().clone() else {
                 g.entry.auth = Some("denied");
@@ -1681,10 +1809,15 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
 
     let mut resp = route(&st, g, method, &path, &query, &headers, body, limit, admitted, from_this_pc).await;
     if let Some(o) = origin {
-        let h = resp.headers_mut();
-        if let Ok(v) = HeaderValue::from_str(&o) {
-            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
-            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        if extension_request {
+            let status = resp.status().as_u16();
+            resp = extension_cors_headers(resp, &o, matches!(status, 401 | 403 | 429));
+        } else {
+            let h = resp.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&o) {
+                h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+                h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            }
         }
     }
     resp

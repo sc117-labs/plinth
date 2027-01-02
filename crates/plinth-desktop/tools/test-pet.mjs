@@ -1,0 +1,180 @@
+// Desktop pet checks: prefs defaults, the transparent pet page and its no-rAF idle scheduling, the
+// Live page / tray toggle wiring, the backend commands and native context menu, and the isolation
+// from the main capture session. Run: node --test tools/test-pet.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const desktop = path.join(here, '..');
+const ui = path.join(desktop, 'ui');
+const read = (f) => readFileSync(path.join(desktop, f), 'utf8');
+const readUi = (f) => readFileSync(path.join(ui, f), 'utf8');
+const en = JSON.parse(readUi('i18n/en.json'));
+const zh = JSON.parse(readUi('i18n/zh-CN.json'));
+
+test('desktop pet labels exist in both languages and the default labels match the owner choice', () => {
+  const keys = [
+    'tray.pet_show', 'tray.pet_hide', 'pet.title', 'pet.start_call', 'pet.end_call', 'pet.mute', 'pet.unmute',
+    'pet.size', 'pet.size_small', 'pet.size_medium', 'pet.size_large', 'pet.show_plinth', 'pet.hide',
+    'live.pet_toggle', 'live.pet_show', 'live.pet_hide',
+  ];
+  for (const key of keys) assert.ok(en[key] && zh[key], `${key} in both catalogs`);
+  assert.equal(en['live.avatar_orb'], 'Orb');
+  assert.equal(en['live.avatar_117'], '117-chan');
+  assert.equal(zh['live.avatar_orb'], '光球');
+  assert.equal(zh['live.avatar_117'], '117酱');
+  assert.equal(en['pet.start_call'], 'Start call');
+  assert.equal(en['pet.end_call'], 'End call');
+  assert.equal(en['pet.hide'], 'Hide pet');
+  assert.equal(zh['pet.hide'], '隐藏桌宠');
+  for (const v of Object.values(zh)) if (typeof v === 'string') assert.doesNotMatch(v, /\u3002/, 'zh text has no full stop');
+});
+
+test('pet window is allowed core events in the capability and is transparent, frameless and pixelated', () => {
+  const cap = JSON.parse(read('capabilities/default.json'));
+  assert.ok(cap.windows.includes('main') && cap.windows.includes('pet'), 'pet window in capabilities');
+  assert.ok(cap.permissions.includes('core:default'));
+  const html = readUi('pet.html');
+  assert.match(html, /<canvas id="pet-canvas" class="pet-canvas"/);
+  assert.match(html, /id="pet-orb"/);
+  assert.match(html, /type="module" src="js\/pet\.js"/);
+  assert.match(html, /id="pet-root"[^>]*role="button"[^>]*tabindex="0"/, 'the pet is a focusable keyboard button');
+  const css = readUi('css/pet.css');
+  assert.match(css, /html, body \{[^}]*background: transparent/);
+  assert.match(css, /\.pet-canvas \{[^}]*image-rendering: pixelated/);
+  assert.match(css, /\.pet-canvas \{[^}]*position: relative; z-index: 1/);
+  assert.match(css, /\.pet-avatar > \* \{ grid-area: 1 \/ 1; \}/);
+  assert.match(css, /\.pet-root\[data-avatar="chan"\] :is\(\.pet-orb-core, \.pet-orb-ripple\) \{ display: none; \}/, '117-chan keeps only the ring layer behind the sprite');
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /\.pet-root \{[^}]*touch-action: none/);
+  assert.match(css, /\.pet-root:focus-visible \{[^}]*outline:/, 'keyboard focus ring');
+  // No inline style/script (the app CSP allows only self).
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/);
+  assert.doesNotMatch(html, /\sstyle="/);
+});
+
+test('pet page uses the shared state mapping, schedules only changes (no rAF loop), and sends commands', () => {
+  const js = readUi('js/pet.js');
+  assert.match(js, /liveAvatarBaseMode/);
+  assert.match(js, /liveAvatarInput/);
+  assert.match(js, /avatarPose/);
+  assert.match(js, /createAvatarRenderer/);
+  assert.match(js, /LONG_IDLE_MS/);
+  assert.match(js, /TRANSIENT_MS/);
+  assert.match(js, /api\.petStatus\(\)/);
+  assert.match(js, /api\.petReady\(\)/);
+  assert.match(js, /api\.petMenu\(\)/);
+  assert.match(js, /api\.petDrag\(\)/);
+  assert.match(js, /api\.petCommand\('start'\)/);
+  assert.match(js, /api\.petCommand\('interrupt'\)/);
+  assert.match(js, /listen\('pet:\/\/state'/);
+  assert.match(js, /listen\('pet:\/\/changed'/);
+  assert.match(js, /contextmenu/);
+  assert.match(js, /if \(!moved && e\?\.type !== 'pointercancel'\) clickAction\(\)/,"a canceled press never triggers a call");
+  assert.match(js, /keydown[\s\S]*?Enter[\s\S]*?clickAction\(\)[\s\S]*?ContextMenu[\s\S]*?petMenu\(\)/,"keyboard Enter/Space and menu key work");
+  assert.match(js, /setTimeout\(/);
+  assert.doesNotMatch(js, /requestAnimationFrame/, 'pet idle must not spin a rAF loop');
+  assert.match(js, /root\.dataset\.avatar/);
+  assert.match(js, /orb\.dataset\.orb/);
+  assert.match(js, /orb\.dataset\.orb = orbVisualMode\(\);[\s\S]*?orb\.style\.setProperty\('--lvl'[\s\S]*?if \(choice === 'chan'\)/, 'both avatars drive the same ring layer');
+  assert.match(js, /snap\.reducedMotion/);
+});
+
+test('pet-sync mirrors state only while visible, owns no capture, and handles click/menu commands', () => {
+  const js = readUi('js/pet-sync.js');
+  assert.match(js, /import \* as session from '\.\/live\/call\.js'/);
+  assert.match(js, /api\.petPublish\(/);
+  assert.match(js, /listen\('pet:\/\/command'/);
+  assert.match(js, /listen\('pet:\/\/ready'/);
+  assert.match(js, /listen\('pet:\/\/changed'/);
+  assert.match(js, /if \(!inTauri \|\| !visible\) return;/);
+  assert.match(js, /st\.avatar_set === true && \(st\.avatar === 'orb' \|\| st\.avatar === 'chan'\)[\s\S]*?api\.petSetAvatar\(readAvatarChoice\(\)\)/,"missing pet prefs seed from the Live choice instead of resetting it");
+  assert.match(js, /session\.start\(\{\}\)\.catch/);
+  assert.match(js, /session\.stop\(\)\.catch/);
+  assert.match(js, /session\.setMuted\(!call\.muted\)/);
+  assert.match(js, /session\.bargeIn\(\)\.catch/);
+  assert.match(js, /function needsLoop\(\)[\s\S]*?visible && \(session\.isActive\(\)/);
+  assert.doesNotMatch(js, /new LiveCapture|getUserMedia\(|createLivePlayback/, 'main window keeps owning audio/capture');
+  assert.match(js, /setupView\(/);
+  assert.match(js, /agentRun: session\.visibleRun\(\)/);
+  assert.match(readUi('js/main.js'), /import \* as petSync from '\.\/pet-sync\.js'/);
+  assert.match(readUi('js/main.js'), /void petSync\.init\(\)/);
+});
+
+test('Live Personalize panel has the pet switch (no top chip), remembers the avatar choice, and updates from pet events', () => {
+  const live = readUi('js/screens/live.js');
+  const personalize = readUi('js/live/personalize.js');
+  const liveCss = readUi('css/live.css');
+  assert.match(personalize, /id="live-pet-switch"/);
+  assert.match(personalize, /live-pet-switch[\s\S]*?live\.pet_toggle/);
+  assert.doesNotMatch(live, /live-pet-btn/, 'the permanent top chip is gone');
+  assert.doesNotMatch(live, /class="live-top-btn[^"]*"[^>]*live-pet/, 'no pet button in the top actions');
+  assert.match(live, /paintPetSwitch\(root\)/);
+  assert.match(live, /function setPetVisible\(next, root\)[\s\S]*?api\.petSetVisible/);
+  assert.match(live, /'live-open-personalize': \(\) => \{[\s\S]*?syncPet\(root, generation\)/);
+  assert.match(live, /e\.target\.id === 'live-pet-switch'[\s\S]*?setPetVisible\(e\.target\.checked, root\)/);
+  assert.match(live, /listen\('pet:\/\/changed'/);
+  assert.match(live, /api\.petSetAvatar\(b\.dataset\.avatar\)/);
+  // Leaving Live keeps every previous cleanup: audio, info, avatar/pet listener, resize handlers.
+  assert.equal((live.match(/view\.off = \(\) => \{/g) || []).length, 1, 'one combined cleanup');
+  assert.match(live, /view\.off = \(\) => \{[\s\S]*?offInfos\(\);[\s\S]*?removeEventListener\('click', onDocClick\);[\s\S]*?removeEventListener\('keydown', onDocKey, true\);[\s\S]*?removeEventListener\?\.\('resize', onResize\);[\s\S]*?offPet\?\.\(\)[\s\S]*?\};/);
+  const api = readUi('js/api.js');
+  for (const [m, cmd] of [['petStatus', 'pet_status'], ['petSetVisible', 'pet_set_visible'], ['petToggle', 'pet_toggle'], ['petSetAvatar', 'pet_set_avatar'], ['petSetSize', 'pet_set_size'], ['petPublish', 'pet_publish'], ['petReady', 'pet_ready'], ['petCommand', 'pet_command'], ['petDrag', 'pet_drag'], ['petShowMain', 'pet_show_main'], ['petMenu', 'pet_menu']]) {
+    assert.match(api, new RegExp(`${m}: \\([^)]*\\) => call\\('${cmd}'`), m);
+  }
+  assert.match(liveCss, /\.live-pet-switch \{[^}]*width: fit-content/);
+  assert.doesNotMatch(liveCss, /\.live-top-btn\[aria-pressed="true"\]/);
+});
+
+test('Rust backend: default off, persisted prefs/position, lazy window, tray toggle, native menu and shared commands', () => {
+  const pet = read('src/pet.rs');
+  assert.match(pet, /"visible": false/);
+  assert.match(pet, /const FILE: &str = "desktop-pet\.json"/);
+  assert.match(pet, /WebviewUrl::App\("pet\.html"\.into\(\)\)/);
+  assert.match(pet, /\.transparent\(true\)/);
+  assert.match(pet, /\.always_on_top\(true\)/);
+  assert.match(pet, /\.decorations\(false\)/);
+  assert.match(pet, /\.skip_taskbar\(true\)/);
+  assert.match(pet, /\.shadow\(false\)/);
+  assert.match(pet, /start_dragging\(\)/);
+  assert.match(pet, /lock_prefs\(\)/,"prefs updates are serialized");
+  assert.match(pet, /available_monitors\(\).*work_area\(\)/s,"saved positions are checked against monitor work areas");
+  assert.match(pet, /fn position_visible\(/);
+  assert.match(pet, /avatar_set/);
+  assert.match(pet, /remember_position\(/);
+  assert.match(pet, /pub fn restore_on_startup/);
+  assert.match(pet, /pub fn toggle_from_tray/);
+  assert.match(pet, /pet:start/);
+  assert.match(pet, /pet:stop/);
+  assert.match(pet, /pet:mute/);
+  assert.match(pet, /pet:size:small/);
+  assert.match(pet, /pet:size:medium/);
+  assert.match(pet, /pet:size:large/);
+  assert.match(pet, /pet:show_main/);
+  assert.match(pet, /pet:hide/);
+  assert.match(pet, /pub async fn pet_menu/);
+  assert.match(pet, /pub fn pet_publish/);
+  assert.match(pet, /app\.emit\("pet:\/\/state"/);
+  assert.match(pet, /app\.emit\("pet:\/\/command"/);
+  assert.match(pet, /app\.emit\("pet:\/\/ready"/);
+  assert.match(pet, /app\.emit\("pet:\/\/changed"/);
+  assert.match(pet, /w\.destroy\(\)/, 'hiding destroys the pet window so a hidden pet cannot keep animating');
+  const lib = read('src/lib.rs');
+  const real = read('src/real/mod.rs');
+  for (const src of [lib, real]) {
+    for (const cmd of ['pet_status', 'pet_set_visible', 'pet_toggle', 'pet_set_avatar', 'pet_set_size', 'pet_set_position', 'pet_publish', 'pet_ready', 'pet_command', 'pet_drag', 'pet_show_main', 'pet_menu']) {
+      assert.match(src, new RegExp(`crate::pet::${cmd}`), cmd);
+    }
+    assert.match(src, /pet::handle_menu_event/);
+    assert.match(src, /pet::restore_on_startup/);
+    assert.match(src, /pet::remember_position/);
+    assert.match(src, /pet::hide_from_window/);
+  }
+  assert.match(lib, /"pet" => crate::pet::toggle_from_tray/);
+  assert.match(lib, /tray\.pet_hide/);
+  assert.match(lib, /tray\.pet_show/);
+  assert.match(real, /crate::build_tray/);
+});

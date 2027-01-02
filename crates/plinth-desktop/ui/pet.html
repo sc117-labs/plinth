@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plinth pet</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="css/pet.css">
+</head>
+<body>
+<main id="pet-root" class="pet-root" role="button" tabindex="0" aria-label="Plinth pet">
+  <div id="pet-avatar" class="pet-avatar">
+    <canvas id="pet-canvas" class="pet-canvas" aria-hidden="true"></canvas>
+    <div id="pet-orb" class="pet-orb" data-orb="idle" aria-hidden="true">
+      <span class="pet-orb-ripple r1"></span><span class="pet-orb-ripple r2"></span><span class="pet-orb-ripple r3"></span>
+      <span class="pet-orb-ring"></span><span class="pet-orb-ring outer"></span><span class="pet-orb-core"></span>
+    </div>
+  </div>
+</main>
+<script type="module" src="js/pet.js"></script>
+</body>
+</html>

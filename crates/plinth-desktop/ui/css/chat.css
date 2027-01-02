@@ -546,11 +546,11 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-pi-mode .prompt-frame { flex: 0 1 auto; width: clamp(150px, 18vw, 250px); }
 .live-sheet .prompt-frame { width: 100%; }
 .prompt-frame:focus-within { border-color: var(--color-ink); outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
-.prompt-select { flex: 1 1 auto; width: auto; min-width: 0; height: 100%; min-height: 0; padding: 0 var(--space-34) 0 var(--space-12); border: 0; border-radius: 0; background-color: transparent; color: var(--color-ink); font: var(--type-body); appearance: none; background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-size: var(--space-4) var(--space-4); background-position: calc(100% - var(--space-18)) 55%, calc(100% - var(--space-14)) 55%; background-repeat: no-repeat; }
+.prompt-select { flex: 1 1 auto; width: auto; min-width: 0; height: var(--layout-control-h-sm); min-height: 0; align-self: center; padding: 0 var(--space-34) 0 var(--space-12); border: 0; border-radius: 0; background-color: transparent; color: var(--color-ink); font: var(--type-body); appearance: none; background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-size: var(--space-4) var(--space-4); background-position: calc(100% - var(--space-18)) 55%, calc(100% - var(--space-14)) 55%; background-repeat: no-repeat; }
 .prompt-select:focus-visible { outline: none; }
 .prompt-select:disabled { opacity: 0.5; cursor: not-allowed; }
 .prompt-select option { background: var(--color-pebble); color: var(--color-ink); }
-.prompt-edit { flex: none; display: grid; place-items: center; width: var(--layout-control-h-sm); height: auto; min-height: 0; padding: 0; border: 0; border-left: var(--layout-hairline) solid var(--color-hairline); border-radius: 0; background: transparent; color: var(--color-ink); cursor: pointer; }
+.prompt-edit { flex: none; display: grid; place-items: center; width: var(--layout-control-h-sm); height: auto; min-height: 0; padding: 0; border: 0; border-left: var(--layout-hairline) solid var(--color-hairline); border-radius: 0; background: var(--color-chip); color: var(--color-ink); cursor: pointer; }
 .prompt-edit:hover:not(:disabled) { background: var(--color-hover); }
 .prompt-edit:disabled { opacity: 0.4; cursor: not-allowed; }
 .prompt-edit .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); }

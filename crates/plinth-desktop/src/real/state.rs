@@ -1,7 +1,7 @@
 //! Shared state of the real backend: settings, hardware, the engine host, the instance the UI sees, logs and tasks.
 
 use plinth_engines::{
-    gateway::{Gateway, GatewayConfig},
+    gateway::{AdminActions, Gateway, GatewayConfig},
     host::EngineHost,
 };
 use plinth_hub::{catalog::Catalog, HfClient, HubConfig, MsClient, MsConfig, ProbeReport, Secret};
@@ -1185,17 +1185,33 @@ impl App {
 }
 
 /// Start the gateway on the configured loopback port. A busy port is reported, not fatal.
-pub async fn start_gateway(app: &Arc<App>, handle: &tauri::AppHandle) -> Slot {
+/// Returns whether the gateway is open; the installed slot is published before this returns.
+pub async fn start_gateway(app: &Arc<App>, handle: &tauri::AppHandle) -> bool {
+    let admin = super::remote::desktop_admin(app, handle);
+    start_gateway_with_admin(app, Some(admin)).await
+}
+
+/// Startup core, with an optional `/admin` hook (`None` in unit tests).
+///
+/// Holds `App::settings_gate` from reading the settings snapshot through publishing the
+/// `Slot`, so every concurrent security change — extension origin save/revoke, LAN switches,
+/// rotation or typed keys, management access — waits for the gateway that really exists and
+/// then applies to it. Without this, a change during startup would see an empty slot, report
+/// success, and leave the gateway built from the old snapshot.
+pub(crate) async fn start_gateway_with_admin(app: &Arc<App>, admin: Option<Arc<dyn AdminActions>>) -> bool {
+    let _gate = app.settings_gate.lock().await;
     let s = app.settings();
     let port = s.gateway_port;
     let cfg = match super::remote::gateway_config(&s) {
         Ok(c) => c,
         Err(_) => GatewayConfig { listen: ([127, 0, 0, 1], port).into(), local_token: super::hub::local_token(), api_thinking_off: s.api.thinking_off_by_default, ..GatewayConfig::default() },
     };
-    match Gateway::start(cfg).await {
+    #[cfg(test)]
+    app.cross_test_gate("gateway.start.after_snapshot").await;
+    let slot = match Gateway::start(cfg).await {
         Ok(g) => {
             // The /admin page may switch the LAN mode in this app, and reads its program settings from it.
-            g.set_admin_actions(Some(super::remote::desktop_admin(app, handle)));
+            g.set_admin_actions(admin);
             // Published only now that the listener exists: the app's own requests and the page follow the real port.
             app.gateway_is_live(g.addr());
             Slot::Pending(g)
@@ -1206,7 +1222,10 @@ pub async fn start_gateway(app: &Arc<App>, handle: &tauri::AppHandle) -> Slot {
             *app.gateway_error.lock().unwrap() = Some(msg);
             Slot::Failed
         }
-    }
+    };
+    let started = !matches!(slot, Slot::Failed);
+    *app.slot.lock().await = slot;
+    started
 }
 
 #[cfg(test)]

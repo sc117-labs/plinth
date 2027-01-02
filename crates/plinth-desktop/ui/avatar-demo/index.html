@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>117 pixel avatar · Plinth module demo</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./demo.css">
+</head>
+<body>
+<main class="page">
+  <header class="head">
+    <p class="eyebrow">Plinth Live · avatar module</p>
+    <h1>117 pixel avatar</h1>
+    <p class="sub">State in, pixels out. Standalone demo page for the Live orb swap.</p>
+  </header>
+
+  <section class="panel stage-panel" aria-labelledby="stage-title">
+    <h2 id="stage-title">Live preview</h2>
+    <div class="stage-wrap">
+      <div class="stage-box">
+        <canvas id="avatar-canvas" class="avatar-canvas" width="288" height="352" aria-label="117 pixel avatar preview"></canvas>
+      </div>
+      <dl class="stats" aria-live="off">
+        <div><dt>frame</dt><dd id="dbg-frame">—</dd></div>
+        <div><dt>offset (px)</dt><dd id="dbg-pos">—</dd></div>
+        <div><dt>still</dt><dd id="dbg-still">—</dd></div>
+        <div><dt>scale</dt><dd id="dbg-scale">—</dd></div>
+        <div><dt>dpr</dt><dd id="dbg-dpr">—</dd></div>
+        <div><dt>backing</dt><dd id="dbg-backing">—</dd></div>
+        <div><dt>css box</dt><dd id="dbg-css">—</dd></div>
+        <div><dt>reduced motion</dt><dd id="dbg-reduced">—</dd></div>
+      </dl>
+    </div>
+
+    <div class="controls">
+      <div class="states" id="states" role="group" aria-label="Avatar states"></div>
+      <label class="level" for="level">
+        <span>audio level <output id="level-out">0.00</output></span>
+        <input id="level" type="range" min="0" max="1" step="0.01" value="0">
+      </label>
+      <p class="hint" id="loop-state">animation loop: running</p>
+    </div>
+  </section>
+
+  <section class="panel mouth-panel" aria-labelledby="mouth-title">
+    <h2 id="mouth-title">Mouth-open frames <small>derived from <code>idle</code> with the sheet's own palette</small></h2>
+    <p class="sub">The sheet has no talking mouth. Two derived frames change a handful of pixels so speaking can react to the audio level: <code>talk1</code> changes 6 pixels, <code>talk2</code> changes 11 pixels. Shown here at 5× nearest-neighbour.</p>
+    <div class="mouth-grid" id="mouth-grid"></div>
+  </section>
+</main>
+<script type="module" src="./demo.js"></script>
+</body>
+</html>

@@ -25,7 +25,7 @@ public class PlinthProofWindow { [DllImport("user32.dll")] public static extern 
 for ($i = 0; $i -lt 120; $i++) {
   $p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
   if (-not $p) { break }
-  if ($p.MainWindowHandle -ne 0) { [PlinthProofWindow]::SetWindowPos($p.MainWindowHandle, [IntPtr]::Zero, -30000, -30000, 1000, 620, 0x14) | Out-Null }
+  if ($p.MainWindowHandle -ne 0) { [PlinthProofWindow]::SetWindowPos($p.MainWindowHandle, [IntPtr]::Zero, -30000, -30000, 0, 0, 0x15) | Out-Null; break }
   Start-Sleep -Milliseconds 50
 }`;
   spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { stdio: 'ignore', windowsHide: true });

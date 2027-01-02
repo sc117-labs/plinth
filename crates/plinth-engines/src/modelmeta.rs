@@ -1248,12 +1248,18 @@ mod tests {
         let (d, lib) = lib_with(&[M]);
         let s = ModelStore::new(&lib);
         let mut p = LaunchProfile::new("Tuned");
-        p.tuning = Tuning { cache_type: Some(crate::types::CacheType::Q8_0), flash_attn: Some(true), batch: Some(1024), threads: Some(6), ..Default::default() };
+        p.tuning = Tuning {
+            cache_type: Some(crate::types::CacheType::Q8_0), flash_attn: Some(true), batch: Some(1024), threads: Some(6),
+            resident_experts: Some(true), resident_budget_gib: Some(10), checkpoint_pool_mib: Some(512), fit_max_tokens: Some(true), spec: Some(0),
+            ..Default::default()
+        };
         s.save_profile(M, p.clone()).unwrap();
         s.set_default_profile(M, Some("Tuned")).unwrap();
         let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
         assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["tuning"]["cache_type"], "q8_0");
         assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["tuning"]["threads"], 6);
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["tuning"]["resident_experts"], true);
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["tuning"]["spec"], 0);
         let l = resolve_launch(&lib, M, None, false).unwrap();
         assert_eq!(l.options.tuning, p.tuning);
         // a number that cannot hold anything is refused by the profile rules and nothing is written
@@ -1264,6 +1270,36 @@ mod tests {
         s.save_profile(M, LaunchProfile::new("Plain")).unwrap();
         let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
         assert!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][1].get("tuning").is_none(), "{raw}");
+    }
+
+    #[test]
+    fn basalt_profiles_keep_resident_and_launch_safety_tuning_for_both_engines() {
+        for (engine, name) in [(EngineId::Basalt, "Resident"), (EngineId::BasaltAda, "ResidentAda")] {
+            let (d, lib) = lib_with(&[M]);
+            let s = ModelStore::new(&lib);
+            let mut p = LaunchProfile::new(name);
+            p.engine = engine;
+            p.tuning = Tuning {
+                resident_experts: Some(true),
+                resident_budget_gib: Some(10),
+                checkpoint_pool_mib: Some(512),
+                fit_max_tokens: Some(true),
+                spec: Some(0),
+                ..Default::default()
+            };
+            s.save_profile(M, p.clone()).unwrap();
+            s.set_default_profile(M, Some(name)).unwrap();
+            let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+            let saved = &raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["tuning"];
+            assert_eq!(saved["resident_experts"], true, "{engine:?}");
+            assert_eq!(saved["resident_budget_gib"], 10, "{engine:?}");
+            assert_eq!(saved["checkpoint_pool_mib"], 512, "{engine:?}");
+            assert_eq!(saved["fit_max_tokens"], true, "{engine:?}");
+            assert_eq!(saved["spec"], 0, "{engine:?}");
+            let l = resolve_launch(&lib, M, None, false).unwrap();
+            assert_eq!(l.engine, engine);
+            assert_eq!(l.options.tuning, p.tuning);
+        }
     }
 
     #[test]

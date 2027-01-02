@@ -86,12 +86,12 @@ for (const lang of ['zh-CN', 'en']) {
 
     // ---------- Live side panel: prompt picker ----------
     await page.evaluate(() => { location.hash = '#/live'; });
-    await page.waitForSelector('[data-action="live-open-settings"]', { timeout: 30000 });
+    await page.waitForSelector('[data-action="live-open-personalize"]', { timeout: 30000 });
     await page.evaluate(() => document.querySelector('#live-stage')?.setAttribute('data-ready', ''));
     await page.waitForTimeout(700);
-    await page.click('[data-action="live-open-settings"]');
-    await page.waitForFunction(() => document.querySelector('#dlg-live-settings')?.open);
-    await page.waitForSelector('#live-prompt-box #prompt-select-live');
+    await page.click('[data-action="live-open-personalize"]');
+    await page.waitForFunction(() => document.querySelector('#dlg-live-personalize')?.open);
+    await page.waitForSelector('#dlg-live-personalize #live-prompt-box #prompt-select-live');
     await page.waitForFunction(() => !document.querySelector('#live-prompt-box #prompt-select-live')?.disabled);
     const pickerInfo = await page.evaluate(() => {
       const box = document.querySelector('#live-prompt-box');
@@ -189,7 +189,7 @@ for (const lang of ['zh-CN', 'en']) {
 
     // Close the Live sheet and open the Pi picker beside the mode controls.
     await page.keyboard.press('Escape');
-    await page.waitForFunction(() => !document.querySelector('#dlg-live-settings')?.open);
+    await page.waitForFunction(() => !document.querySelector('#dlg-live-personalize')?.open);
     await page.evaluate(() => { location.hash = '#/chat'; });
     await page.waitForSelector('#chat-part-pi input[data-pi-mode="pi"]', { timeout: 30000 });
     await page.evaluate(() => {

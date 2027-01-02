@@ -1026,8 +1026,7 @@ async fn live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts() 
     }
     let handle = real_handle(&app).await;
     // The normal app startup creates the gateway/engine host slot before any model start.
-    let slot = super::super::state::start_gateway(&app, &handle).await;
-    *app.slot.lock().await = slot;
+    assert!(super::super::state::start_gateway(&app, &handle).await, "startup gateway opened");
     // Bring in a real llama.cpp build read-only from this PC when PLINTH_LIVE_E2E_LLAMA_DIR is set.
     if let Ok(root) = std::env::var("PLINTH_LIVE_E2E_LLAMA_DIR") {
         app.ui.lock().unwrap()["engine_scan"] = json!([root]);

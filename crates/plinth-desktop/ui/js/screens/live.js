@@ -3,7 +3,7 @@
 // parameters, the transcript and tool results sit in side sheets. The call itself lives in ../live/call.js,
 // so leaving this page keeps it going; the top-bar pill shows it elsewhere. Write tools need a click.
 import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog, msgHtml } from '../util.js';
-import { api } from '../api.js';
+import { api, listen } from '../api.js';
 import { t, ta, raw, msgText, parseCoded, fmtDateTime, hasKey } from '../i18n.js';
 import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
@@ -12,8 +12,11 @@ import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, ac
 import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
 import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
-import { audioButtonHtml, audioPanelHtml, paintAudioPanel, setAudioLevel } from '../live/audiopanel.js';
+import { audioButtonHtml, audioPanelHtml, paintAudioPanel, setAudioLevel, fitAudioPanel } from '../live/audiopanel.js';
 import { createMicProbe } from '../live/audio.js';
+import { readAvatarChoice, paintAvatarPreviews } from '../live/avatar-choice.js';
+import { personalizeBodyHtml } from '../live/personalize.js';
+import { createAvatarController } from '../live/avatar-stage.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 import { voiceSectionHtml, voiceReady } from '../live/voices.js';
 import * as prompts from '../prompts.js';
@@ -87,7 +90,13 @@ function leaveView() {
   if (old.raf) globalThis.cancelAnimationFrame?.(old.raf);
   if (old.audioTimer) { try { globalThis.clearInterval?.(old.audioTimer); } catch { /* detached */ } }
   stopAudioProbe(old);
+  old.avatar?.destroy?.();
+  old.mediaOff?.();
   old.off?.();
+}
+
+function prefersReducedMotion() {
+  return !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
 }
 
 /** Leaving the page does not end the call: only End, or hiding the window, does. */
@@ -108,7 +117,7 @@ function sheet(id, titleKey, body) {
   return `<dialog class="live-sheet" id="${id}" aria-labelledby="${id}-t">
     <header class="live-sheet-head">
       <h2 class="t-section" id="${id}-t">${esc(t(titleKey))}</h2>
-      <button type="button" class="icon-btn" data-action="dlg-close" data-dlg="${id}" aria-label="${ta('common.close')}">${ico('close')}</button>
+      <button type="button" class="icon-btn" data-action="dlg-close" data-dlg="${id}" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button>
     </header>
     <div class="live-sheet-body">${body}</div>
   </dialog>`;
@@ -120,6 +129,10 @@ function settingsSheet(status) {
 
 function cuaSheet() {
   return sheet('dlg-live-cua', 'live.cua_pick_title', '<div id="live-cua-windows" class="live-cua-windows"></div>');
+}
+
+function personalizeSheet() {
+  return sheet('dlg-live-personalize', 'live.personalize_title', personalizeBodyHtml());
 }
 
 function logSheet() {
@@ -145,7 +158,7 @@ function logSheet() {
 
 function drawShell(root, status) {
   root.innerHTML = `
-    <div class="live-stage live-room" id="live-stage" data-active="false" data-orb="idle" data-video="none">
+    <div class="live-stage live-room" id="live-stage" data-active="false" data-orb="idle" data-video="none" data-avatar="${readAvatarChoice()}">
       <header class="live-top">
         <div class="live-title">
           <h1 class="live-name" id="h-live" tabindex="-1">${esc(t('common.live'))}</h1>
@@ -154,6 +167,7 @@ function drawShell(root, status) {
         </div>
         <div class="live-top-actions">
           <button type="button" class="live-top-btn" data-action="live-open-log" aria-haspopup="dialog">${ico('chat', true)}<span>${esc(t('live.open_log'))}</span></button>
+          <button type="button" class="live-top-btn" data-action="live-open-personalize" aria-haspopup="dialog">${ico('tuning', true)}<span>${esc(t('live.personalize'))}</span></button>
           <button type="button" class="live-top-btn" data-action="live-open-settings" aria-haspopup="dialog">${ico('settings', true)}<span>${esc(t('live.open_settings'))}</span></button>
         </div>
       </header>
@@ -199,6 +213,7 @@ function drawShell(root, status) {
       </footer>
     </div>
     ${logSheet()}
+    ${personalizeSheet()}
     ${settingsSheet(status)}
     ${cuaSheet()}`;
 }
@@ -821,7 +836,7 @@ function refreshDynamic(root) {
     const agentCard = syncAgentCards($('#live-agent-cards', root), call.agentCards, call.agentDrafts);
     if (fresh || agentCard) {
       // A new card must be seen and clicked: nothing may stay on top of it.
-      for (const id of ['#dlg-live-log', '#dlg-live-settings']) {
+      for (const id of ['#dlg-live-log', '#dlg-live-settings', '#dlg-live-personalize']) {
         const dlg = $(id, root);
         if (dlg?.open) closeDlg(dlg);
       }
@@ -967,16 +982,47 @@ function paintOrb(root) {
   setText($('#live-playback-state', root), speaking ? t('live.playing') : t('live.audio_idle'));
   const interrupt = $('#live-interrupt-btn', root);
   if (interrupt) interrupt.classList.toggle('is-answering', mode === 'speaking');
+  const avatar = view.avatar;
+  if (avatar && readAvatarChoice() === 'chan') {
+    const setup = view.setup || {};
+    const downloads = call.state.downloadProgress || {};
+    const downloading = setup.mode === 'running' || setup.mode === 'cancelled'
+      || call.setup?.state === 'running'
+      || call.modelDl?.state === 'running' || call.componentDl?.state === 'running' || call.voiceDl?.state === 'running'
+      || Object.values(downloads).some((p) => p?.status === 'running');
+    avatar.paint(root, {
+      now,
+      orbMode: mode,
+      setupMode: setup.mode || '',
+      setupState: call.setup?.state || '',
+      paused: setup.mode === 'cancelled',
+      downloading,
+      toolName: runningTool()?.name || '',
+      level: view.lvl,
+      callOpen: session.isActive() || !!call.starting || !!call.state.session,
+      error: call.state.status === 'error' || !!call.state.error,
+      tools: call.state.tools,
+      agentRun: session.visibleRun(),
+      reducedMotion: prefersReducedMotion(),
+    });
+  }
+}
+
+function loopNeeded() {
+  if (!view || globalThis.document?.hidden || typeof globalThis.requestAnimationFrame !== 'function') return false;
+  // A call still needs its status/level updates even with a still avatar; idle pixel art animates.
+  if (session.isActive() || session.isDeploying()) return true;
+  return readAvatarChoice() === 'chan' && !prefersReducedMotion();
 }
 
 function ensureLoop() {
-  if (!view || view.raf || !(session.isActive() || session.isDeploying()) || typeof globalThis.requestAnimationFrame !== 'function') return;
+  if (!view || view.raf || !loopNeeded()) return;
   const mine = view;
   const tick = () => {
     if (view !== mine) return;
     mine.raf = 0;
     paintOrb(el());
-    if (session.isActive() || session.isDeploying()) mine.raf = requestAnimationFrame(tick);
+    if (loopNeeded()) mine.raf = requestAnimationFrame(tick);
   };
   mine.raf = requestAnimationFrame(tick);
 }
@@ -995,8 +1041,49 @@ function refreshPreview(root) {
   preview.hidden = !stream;
 }
 
+function paintPetSwitch(root) {
+  if (!root || !view) return;
+  const input = $('#live-pet-switch', root);
+  if (!input) return;
+  input.checked = !!view.pet?.visible;
+}
+
+async function setPetVisible(next, root) {
+  if (!view) return;
+  const input = $('#live-pet-switch', root);
+  view.pet = { ...(view.pet || {}), visible: !!next };
+  paintPetSwitch(root);
+  if (input) input.disabled = true;
+  try {
+    const st = await api.petSetVisible(!!next);
+    if (!view) return;
+    view.pet = st || { ...(view.pet || {}), visible: !!next };
+  } catch (e) {
+    if (view) view.pet = { ...(view.pet || {}), visible: !next };
+    toast(e?.message || String(e), 'error');
+  } finally {
+    if (view) {
+      paintPetSwitch(root);
+      const box = $('#live-pet-switch', root);
+      if (box) box.disabled = false;
+    }
+  }
+}
+
+async function syncPet(root, mine) {
+  if (!view || generation !== mine) return;
+  paintPetSwitch(root);
+  try {
+    const st = await api.petStatus();
+    if (!view || generation !== mine || !st) return;
+    view.pet = st;
+    paintPetSwitch(root);
+  } catch { /* pet commands absent (page proof) */ }
+}
+
 function refreshControls(root) {
   if (!root || !view) return;
+  paintPetSwitch(root);
   const state = call.state;
   const active = session.isActive();
   const canStop = session.canStop();
@@ -1336,6 +1423,7 @@ async function stopFlow() {
   const root = el();
   if (view && root && call.statusInfo) {
     drawShell(root, call.statusInfo);
+  paintAvatarPreviews(root);
     refresh(root);
     if (hadFocus) focusMain(root);
   }
@@ -1374,6 +1462,7 @@ async function pickPath(which) {
     // The engine kind (hybrid vs llama.cpp) decides which launch fields the sheet shows, so rebuild
     // the shell from the fresh status instead of leaving the old form in place.
     drawShell(root, next);
+  paintAvatarPreviews(root);
     refresh(root);
     openDlg($('#dlg-live-settings', root));
     void refreshDevices(root);
@@ -1452,6 +1541,7 @@ const ACTIONS = {
   'live-interrupt': () => { void session.bargeIn(); },
   'live-orb': () => {
     if (!el() || !view) return;
+    if (readAvatarChoice() === 'chan') view.avatar?.trigger('jump');
     if (call.playback?.playing) void session.bargeIn();
     else if (session.isActive() || session.isDeploying() || call.vramConflict) return;
     else if (call.deploy) callBack();
@@ -1464,6 +1554,19 @@ const ACTIONS = {
   'live-mute': () => { session.setMuted(!call.muted); },
   'live-audio': () => { toggleAudioPanel(); },
   'live-audio-close': () => { closeAudioPanel(true); },
+  'live-avatar-pick': (b) => {
+    const root = el();
+    if (!root || !view) return;
+    view.avatar?.select(b.dataset.avatar);
+    paintAvatarPreviews(root);
+    void api.petSetAvatar(b.dataset.avatar).catch(() => {});
+    refresh(root);
+  },
+  'live-pet-toggle': async () => {
+    const root = el();
+    if (!root || !view) return;
+    await setPetVisible(!view.pet?.visible, root);
+  },
   'live-type-send': () => { void sendTyped(); },
   // Screen capture needs the click itself: nothing may be awaited before setVideo.
   'live-video': (b) => { void session.setVideo(session.videoMode() === b.dataset.mode ? 'none' : b.dataset.mode); },
@@ -1507,10 +1610,17 @@ const ACTIONS = {
     if (call.conversationId === id) call.conversationId = null;
     await loadHistory();
   },
-  'live-open-settings': () => {
+  'live-open-personalize': () => {
     const root = el();
     if (!root) return;
     void prompts.ensure();
+    if (view) void syncPet(root, generation);
+    paintAvatarPreviews(root);
+    openDlg($('#dlg-live-personalize', root));
+  },
+  'live-open-settings': () => {
+    const root = el();
+    if (!root) return;
     openDlg($('#dlg-live-settings', root));
     void refreshDevices(root);
     // What is on this PC may have changed since the page opened.
@@ -1740,6 +1850,10 @@ export function onInput(e) {
 export function onChange(e) {
   if (prompts.onChange(e)) return;
   const root = el();
+  if (root && view && root.contains(e.target) && e.target.id === 'live-pet-switch') {
+    void setPetVisible(e.target.checked, root);
+    return;
+  }
   if (root && view && e.target?.id === 'live-model-tier') {
     setTier(e.target.value);
     refresh(root);
@@ -1790,8 +1904,10 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, cuaWindows: null, cuaPickHwnd: null, cuaPickError: null };  session.restoreFromStatus(status);
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, cuaWindows: null, cuaPickHwnd: null, cuaPickError: null, pet: null }
+  session.restoreFromStatus(status);
   drawShell(root, status);
+  paintAvatarPreviews(root);
   const offInfos = watchInfos(root);
   const onDocClick = (e) => {
     if (!view?.audioOpen) return;
@@ -1806,6 +1922,31 @@ export async function render() {
   };
   document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onDocKey, true);
+  const onResize = () => { if (view?.audioOpen) fitAudioPanel(el()); if (view) paintOrb(el()); };
+  globalThis.addEventListener?.('resize', onResize);
+  let offPet = null;
+  void listen('pet://changed', (payload) => {
+    if (!view || generation !== mine || !payload) return;
+    view.pet = payload;
+    paintPetSwitch(el());
+  }).then((off) => { if (view && generation === mine) offPet = off; else off?.(); }).catch(() => {});
+  void syncPet(root, mine);
+  const media = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)') || null;
+  const onVisibility = () => {
+    if (!view) return;
+    if (globalThis.document?.hidden) {
+      if (view.raf) { globalThis.cancelAnimationFrame?.(view.raf); view.raf = 0; }
+    } else refresh(el());
+  };
+  const onReduced = () => { if (view) refresh(el()); };
+  globalThis.document?.addEventListener('visibilitychange', onVisibility);
+  media?.addEventListener?.('change', onReduced);
+  view.mediaOff = () => {
+    globalThis.document?.removeEventListener('visibilitychange', onVisibility);
+    media?.removeEventListener?.('change', onReduced);
+    globalThis.removeEventListener?.('resize', onResize);
+  };
+  view.avatar = createAvatarController({ onChange: () => { if (view && el() && !globalThis.document?.hidden) refresh(el()); } });
   view.off = session.subscribe((what, detail) => {
     refresh(el());
     // A card that ran out is said once; the other endings are visible on screen.
@@ -1823,5 +1964,7 @@ export async function render() {
     offInfos();
     document.removeEventListener('click', onDocClick);
     document.removeEventListener('keydown', onDocKey, true);
+    globalThis.removeEventListener?.('resize', onResize);
+    try { offPet?.(); } catch { /* already gone */ }
   };
 }

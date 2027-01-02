@@ -50,14 +50,14 @@ pub(crate) fn settings_for_start(store: &plinth_runtime::SettingsStore, loaded: 
 /// What the gateway should listen on, from the settings: the remote address when remote access is on and has a key,
 /// otherwise this PC only.
 pub fn gateway_config(s: &plinth_runtime::Settings) -> Result<GatewayConfig, String> {
-    let api_thinking_off = s.api.thinking_off_by_default;
-    if s.remote.enabled {
-        GatewayConfig::from_settings(s)
-            .map(|c| GatewayConfig { local_token: super::hub::local_token(), api_thinking_off, ..c })
-            .map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))
-    } else {
-        Ok(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), local_token: super::hub::local_token(), api_thinking_off, ..GatewayConfig::default() })
+    let mut c = GatewayConfig::from_settings(s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
+    if !s.remote.enabled {
+        // Without LAN mode the desktop app listens on this PC only, but still carries the
+        // explicit single browser-extension origin from the existing api settings section.
+        c.listen = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port);
     }
+    c.local_token = super::hub::local_token();
+    Ok(c)
 }
 
 fn addr_json(a: &net::LanAddress) -> Value {
@@ -570,6 +570,39 @@ fn save_failed((e, closing): (plinth_runtime::Error, Result<(), String>)) -> Str
 /// has a window of authority and a replacement gateway cannot miss the rotation.
 async fn apply_security(app: &Arc<App>, s: plinth_runtime::Settings) -> R<()> {
     persist_security(&app.store, &app.settings, &app.slot, s).await
+}
+
+/// Applies a browser-extension-origin change from the already-saved api settings to the running
+/// gateway without restarting it. On failure the previous settings and live security are restored.
+/// Called from `settings::set` while `App::settings_gate` is held.
+pub(crate) async fn apply_extension_security(app: &Arc<App>, before: &plinth_runtime::Settings, after: &plinth_runtime::Settings) -> R<()> {
+    if before.api.extension_origin == after.api.extension_origin {
+        return Ok(());
+    }
+    let next = SecurityConfig::from_settings(after).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
+    let guard = app.slot.lock().await;
+    let res = match &*guard {
+        Slot::Host(h) => h.gateway.set_security(next),
+        Slot::Pending(g) => g.set_security(next),
+        _ => Ok(()),
+    };
+    if let Err(e) = res {
+        if let Ok(old) = SecurityConfig::from_settings(before) {
+            match &*guard {
+                Slot::Host(h) => {
+                    let _ = h.gateway.set_security(old);
+                }
+                Slot::Pending(g) => {
+                    let _ = g.set_security(old);
+                }
+                _ => {}
+            }
+        }
+        let _ = app.store.save(before);
+        *app.settings.lock().unwrap() = before.clone();
+        return Err(err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]));
+    }
+    Ok(())
 }
 
 async fn persist_security(
@@ -1451,6 +1484,317 @@ mod tests {
         on.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
         let c = gateway_config(&on).unwrap();
         assert!(c.listen.ip().is_unspecified() && c.security.remote);
+    }
+
+    #[test]
+    fn desktop_gateway_config_loads_the_api_extension_origin_in_local_and_lan_modes() {
+        let origin = "moz-extension://01234567-89ab-cdef-0123-456789abcdef";
+        let mut s = plinth_runtime::Settings::default();
+        s.api.extension_origin = Some(origin.into());
+        s.validate().unwrap();
+        let local = gateway_config(&s).unwrap();
+        assert!(local.listen.ip().is_loopback() && !local.security.remote);
+        assert_eq!(local.security.extension_origin.as_deref(), Some(origin));
+        assert!(local.security.extension_inference_key.is_none(), "no key exists yet in this synthetic Settings");
+        let mut on = s;
+        on.enable_remote(Some(IpAddr::from([127, 0, 0, 1]))).unwrap();
+        let lan = gateway_config(&on).unwrap();
+        assert!(lan.security.remote);
+        assert_eq!(lan.security.extension_origin.as_deref(), Some(origin));
+        assert!(lan.security.access_key.is_some());
+        assert!(lan.security.extension_inference_key.is_some());
+    }
+
+    #[test]
+    fn old_remote_config_with_lan_off_keeps_local_admin_config_and_only_extension_gets_key() {
+        let origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let mut s = plinth_runtime::Settings::default();
+        s.enable_remote(Some(IpAddr::from([127, 0, 0, 1]))).unwrap();
+        let saved_key = s.remote.access_key.clone().expect("remote key");
+        s.remote.loopback_exempt = true;
+        s.remote.management_remote = true;
+        s.remote.management_key = Some("test-management-key-0123456789abcdef".into());
+        s.validate().unwrap();
+        s.enable_lan(false, false).unwrap();
+        s.api.extension_origin = Some(origin.into());
+        s.validate().unwrap();
+        assert!(!s.remote.enabled && s.remote.loopback_exempt && s.remote.management_key.is_some());
+
+        let c = gateway_config(&s).unwrap();
+        assert!(c.listen.ip().is_loopback() && !c.security.remote);
+        assert!(c.security.access_key.is_none() && c.security.management_key.is_none(), "old remote credentials stay out of normal local/admin auth");
+        assert!(!c.security.loopback_exempt && !c.security.management_remote, "old remote switches keep local semantics");
+        assert_eq!(c.security.extension_origin.as_deref(), Some(origin));
+        assert_eq!(c.security.extension_inference_key.as_deref(), Some(saved_key.as_str()), "only the selected extension gets the saved inference key");
+    }
+
+    #[tokio::test]
+    async fn settings_path_extension_origin_refreshes_and_revokes_the_live_gateway() {
+        const ACCESS: &str = "test-access-key-0123456789abcdef";
+        const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        const FIREFOX: &str = "moz-extension://01234567-89ab-cdef-0123-456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.remote.access_key = Some(ACCESS.into());
+        s.api.extension_origin = Some(CHROME.into());
+        s.validate().unwrap();
+        *app.settings.lock().unwrap() = s.clone();
+        let gw = Gateway::start(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0), security: SecurityConfig::from_settings(&s).unwrap(), ..GatewayConfig::default() }).await.unwrap();
+        let base = format!("http://{}", gw.addr());
+        *app.slot.lock().await = Slot::Pending(gw);
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let status = |origin: &'static str| {
+            let c = c.clone();
+            let base = base.clone();
+            async move { c.get(format!("{base}/v1/models")).header("origin", origin).bearer_auth(ACCESS).send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(CHROME).await, 200);
+
+        // Replace via the desktop settings patch: next request uses the new origin immediately.
+        super::super::settings::set(&app, json!({"api": {"extension_origin": FIREFOX}})).await.unwrap();
+        assert_eq!(status(CHROME).await, 403);
+        assert_eq!(status(FIREFOX).await, 200);
+
+        // Delete via null: revocation is immediate, and the store is cleared too.
+        super::super::settings::set(&app, json!({"api": {"extension_origin": null}})).await.unwrap();
+        assert_eq!(status(FIREFOX).await, 403);
+        assert_eq!(app.store.load().unwrap().api.extension_origin, None);
+        let slot = {
+            let mut guard = app.slot.lock().await;
+            std::mem::replace(&mut *guard, Slot::Empty)
+        };
+        if let Slot::Pending(gw) = slot {
+            gw.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_save_failure_keeps_old_extension_config_live_store_and_memory() {
+        const ACCESS: &str = "test-access-key-0123456789abcdef";
+        const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        const FIREFOX: &str = "moz-extension://01234567-89ab-cdef-0123-456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(plinth_runtime::secrets::MemorySecrets::default());
+        let mut app = App::for_test(dir.path());
+        app.store = plinth_runtime::SettingsStore::at(dir.path().join("settings.json")).with_secrets(secrets.clone());
+        let app = Arc::new(app);
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.remote.access_key = Some(ACCESS.into());
+        s.api.extension_origin = Some(CHROME.into());
+        s.validate().unwrap();
+        app.store.save(&s).unwrap();
+        *app.settings.lock().unwrap() = s.clone();
+        let mut cfg = gateway_config(&s).unwrap();
+        cfg.listen = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0);
+        let gw = Gateway::start(cfg).await.unwrap();
+        let base = format!("http://{}", gw.addr());
+        *app.slot.lock().await = Slot::Pending(gw);
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let status = |origin: &'static str| {
+            let c = c.clone();
+            let base = base.clone();
+            async move { c.get(format!("{base}/v1/models")).header("origin", origin).bearer_auth(ACCESS).send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(CHROME).await, 200);
+
+        // A failed settings save leaves store, memory and the live gateway on the old origin.
+        // The credential write in the same save fails, so the commit returns before publishing anything.
+        secrets.fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = super::super::settings::set(&app, json!({"api": {"extension_origin": FIREFOX}, "token": "hf_test"})).await.expect_err("save must fail");
+        assert!(!err.is_empty());
+        assert_eq!(app.settings().api.extension_origin.as_deref(), Some(CHROME), "memory kept the old origin");
+        assert_eq!(app.store.load().unwrap().api.extension_origin.as_deref(), Some(CHROME), "store kept the old origin");
+        assert_eq!(status(CHROME).await, 200);
+        assert_eq!(status(FIREFOX).await, 403);
+        secrets.fail_writes.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // An invalid replacement is refused earlier and leaves live/store/memory unchanged too.
+        assert!(super::super::settings::set(&app, json!({"api": {"extension_origin": "chrome-extension://bad"}})).await.is_err());
+        assert_eq!(app.settings().api.extension_origin.as_deref(), Some(CHROME));
+        assert_eq!(status(CHROME).await, 200);
+        assert_eq!(status(FIREFOX).await, 403);
+
+        // After the obstacle is gone the same settings path applies the new origin live.
+        super::super::settings::set(&app, json!({"api": {"extension_origin": FIREFOX}})).await.unwrap();
+        assert_eq!(status(CHROME).await, 403);
+        assert_eq!(status(FIREFOX).await, 200);
+        assert_eq!(app.store.load().unwrap().api.extension_origin.as_deref(), Some(FIREFOX));
+        let slot = {
+            let mut guard = app.slot.lock().await;
+            std::mem::replace(&mut *guard, Slot::Empty)
+        };
+        if let Slot::Pending(gw) = slot {
+            gw.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_during_startup_waits_for_the_installed_gateway_and_is_not_lost() {
+        const ACCESS: &str = "test-access-key-0123456789abcdef";
+        const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.remote.access_key = Some(ACCESS.into());
+        s.api.extension_origin = Some(CHROME.into());
+        s.validate().unwrap();
+        app.store.save(&s).unwrap();
+        *app.settings.lock().unwrap() = s;
+
+        let gate = app.test_gate("gateway.start.after_snapshot");
+        let starter = tokio::spawn({
+            let app = app.clone();
+            async move { super::super::state::start_gateway_with_admin(&app, None).await }
+        });
+        gate.reached().await;
+
+        // The revoke arrives while startup has the old snapshot and has not published a slot yet.
+        let revoker = tokio::spawn({
+            let app = app.clone();
+            async move { super::super::settings::set(&app, json!({"api": {"extension_origin": null}})).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!revoker.is_finished(), "the revoke waits for startup's settings gate instead of returning success against an empty slot");
+        assert_eq!(app.settings().api.extension_origin.as_deref(), Some(CHROME), "startup's snapshot is still current while the gate is held");
+
+        gate.open();
+        assert!(starter.await.unwrap(), "the startup gateway opens");
+        let revoked = revoker.await.unwrap();
+        assert!(revoked.is_ok(), "the queued revoke succeeds after the gateway is published: {revoked:?}");
+        assert_eq!(app.settings().api.extension_origin, None);
+        assert_eq!(app.store.load().unwrap().api.extension_origin, None, "the store holds the revoke");
+
+        let addr = {
+            let g = app.slot.lock().await;
+            match &*g {
+                Slot::Pending(gw) => gw.addr(),
+                _ => panic!("startup must publish its gateway slot"),
+            }
+        };
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = c.get(format!("http://{addr}/v1/models")).header("origin", CHROME).bearer_auth(ACCESS).send().await.unwrap();
+        assert_eq!(r.status(), 403, "the gateway installed by startup refuses the revoked origin at once");
+        let r = c
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/v1/models"))
+            .header("origin", CHROME)
+            .header("access-control-request-method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "and its preflight is refused too");
+        assert_eq!(c.get(format!("http://{addr}/v1/models")).send().await.unwrap().status(), 200, "ordinary local clients stay unchanged");
+        let slot = std::mem::replace(&mut *app.slot.lock().await, Slot::Empty);
+        if let Slot::Pending(gw) = slot {
+            gw.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn access_key_change_during_startup_waits_and_reaches_the_installed_gateway() {
+        const OLD: &str = "test-access-key-old-0123456789abcdef";
+        const NEW: &str = "test-access-key-new-0123456789abcdef";
+        const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.remote.access_key = Some(OLD.into());
+        s.api.extension_origin = Some(CHROME.into());
+        s.validate().unwrap();
+        app.store.save(&s).unwrap();
+        *app.settings.lock().unwrap() = s;
+
+        let gate = app.test_gate("gateway.start.after_snapshot");
+        let starter = tokio::spawn({
+            let app = app.clone();
+            async move { super::super::state::start_gateway_with_admin(&app, None).await }
+        });
+        gate.reached().await;
+        // The same sequence remote_set_access_key runs while holding settings_gate.
+        let changer = tokio::spawn({
+            let app = app.clone();
+            async move {
+                let _gate = app.settings_gate.lock().await;
+                let mut s = app.settings();
+                s.remote.set_access_key(NEW).unwrap();
+                apply_security(&app, s).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!changer.is_finished(), "the key change waits for startup's settings gate");
+        assert_eq!(app.settings().remote.access_key.as_deref(), Some(OLD));
+        gate.open();
+        assert!(starter.await.unwrap());
+        let changed = changer.await.unwrap();
+        assert!(changed.is_ok(), "the queued key change reaches the installed gateway: {changed:?}");
+        assert_eq!(app.settings().remote.access_key.as_deref(), Some(NEW));
+        let addr = {
+            let g = app.slot.lock().await;
+            match &*g {
+                Slot::Pending(gw) => gw.addr(),
+                _ => panic!("startup must publish its gateway slot"),
+            }
+        };
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(c.get(format!("http://{addr}/v1/models")).header("origin", CHROME).bearer_auth(OLD).send().await.unwrap().status(), 401, "the old key stops working");
+        assert_eq!(c.get(format!("http://{addr}/v1/models")).header("origin", CHROME).bearer_auth(NEW).send().await.unwrap().status(), 200, "the new key works on the startup gateway");
+        let slot = std::mem::replace(&mut *app.slot.lock().await, Slot::Empty);
+        if let Slot::Pending(gw) = slot {
+            gw.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn local_access_key_save_with_extension_origin_updates_only_the_extension_gate() {
+        const ACCESS: &str = "test-access-key-0123456789abcdef";
+        const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = plinth_runtime::SettingsStore::at(&path);
+        let mut initial = plinth_runtime::Settings::default();
+        initial.api.extension_origin = Some(CHROME.into());
+        initial.validate().unwrap();
+        store.save(&initial).unwrap();
+        let published = std::sync::Mutex::new(initial.clone());
+        let gw = Gateway::start(GatewayConfig {
+            listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0),
+            security: SecurityConfig::from_settings(&initial).unwrap(),
+            ..GatewayConfig::default()
+        })
+        .await
+        .unwrap();
+        let base = format!("http://{}", gw.addr());
+        let slot = tokio::sync::Mutex::new(Slot::Pending(gw));
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(c.get(format!("{base}/v1/models")).header("origin", CHROME).send().await.unwrap().status(), 401);
+
+        // The existing desktop access-key save path when LAN stays off: only extension_inference_key changes.
+        let mut next = initial.clone();
+        next.remote.set_access_key(ACCESS).unwrap();
+        next.validate().unwrap();
+        persist_security(&store, &published, &slot, next.clone()).await.unwrap();
+        assert!(!published.lock().unwrap().remote.enabled, "saving the extension key never turns LAN on");
+        assert_eq!(c.get(format!("{base}/v1/models")).header("origin", CHROME).send().await.unwrap().status(), 401);
+        assert_eq!(c.get(format!("{base}/v1/models")).header("origin", CHROME).bearer_auth(ACCESS).send().await.unwrap().status(), 200);
+        assert_eq!(c.get(format!("{base}/v1/models")).send().await.unwrap().status(), 200, "ordinary local clients stay no-key");
+        // The saved extension key is not exposed to /admin login/session handling.
+        let session: Value = c.get(format!("{base}/plinth/v1/admin/session")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(session["login_available"], false);
+        assert_eq!(session["management_key_set"], false);
+        assert_eq!(session["read_without_session"], true);
+        let r = c.post(format!("{base}/plinth/v1/admin/login")).header("origin", &base).json(&json!({"key": ACCESS})).send().await.unwrap();
+        assert_eq!(r.status(), 503, "the extension inference key is not a management login key");
+        let pending = {
+            let mut guard = slot.lock().await;
+            std::mem::replace(&mut *guard, Slot::Empty)
+        };
+        if let Slot::Pending(gw) = pending {
+            gw.shutdown().await;
+        }
     }
 
     /// A fake installed llama.cpp build in a throwaway library: the folder and `engine.json`

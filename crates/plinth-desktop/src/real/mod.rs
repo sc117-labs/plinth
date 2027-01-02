@@ -304,6 +304,18 @@ pub fn run() {
             live::agent::cmds::live_agent_access,
             live::agent::cmds::live_agent_draft,
             live::agent::cmds::live_agent_stop,
+            crate::pet::pet_status,
+            crate::pet::pet_set_visible,
+            crate::pet::pet_toggle,
+            crate::pet::pet_set_avatar,
+            crate::pet::pet_set_size,
+            crate::pet::pet_set_position,
+            crate::pet::pet_publish,
+            crate::pet::pet_ready,
+            crate::pet::pet_command,
+            crate::pet::pet_drag,
+            crate::pet::pet_show_main,
+            crate::pet::pet_menu,
             engine::last_good::last_good_config,
             cmds::instance_switch,
             cmds::instance_stop,
@@ -439,8 +451,22 @@ pub fn run() {
             remote::firewall_check,
             remote::firewall_open,
         ])
+        .on_menu_event(|app, ev| {
+            crate::pet::handle_menu_event(app, ev.id().as_ref());
+        })
         // Closing the window keeps the app (and a running model) alive in the tray, unless "close to tray" is off: then it quits.
         .on_window_event(move |w, ev| {
+            if w.label() == crate::pet::PET_LABEL {
+                match ev {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        crate::pet::hide_from_window(w.app_handle());
+                    }
+                    WindowEvent::Moved(pos) => crate::pet::remember_position(pos.x, pos.y),
+                    _ => {}
+                }
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = ev {
                 api.prevent_close();
                 // The size the person leaves is the one the next start comes back at, before the window can be hidden.
@@ -480,6 +506,7 @@ pub fn run() {
                     let _ = w.show();
                 }
             }
+            crate::pet::restore_on_startup(app.handle());
             let (st, h) = (setup_state.clone(), app.handle().clone());
             tauri::async_runtime::spawn(async move {
                 // An AppImage restart hands over the pid of the process it replaced: wait for it, so the gateway port is free.
@@ -490,15 +517,13 @@ pub fn run() {
                 // Wire the pinned Pi executable from the active library before any chat turn can ask for it.
                 pi::refresh_pi_executable_for_library(&st, &root).await;
                 mtp::recover_at_start(&st, &h, root).await;
-                let slot = state::start_gateway(&st, &h).await;
-                match &slot {
-                    Slot::Failed => {
-                        let msg = st.gateway_error.lock().unwrap().clone().map(|c| c.english()).unwrap_or_default();
-                        st.log(&h, "error", "gateway", msg);
-                    }
-                    _ => st.log(&h, "info", "gateway", format!("The unified API is open: http://{}/v1", st.gateway_addr.lock().unwrap())),
+                let started = state::start_gateway(&st, &h).await;
+                if !started {
+                    let msg = st.gateway_error.lock().unwrap().clone().map(|c| c.english()).unwrap_or_default();
+                    st.log(&h, "error", "gateway", msg);
+                } else {
+                    st.log(&h, "info", "gateway", format!("The unified API is open: http://{}/v1", st.gateway_addr.lock().unwrap()));
                 }
-                *st.slot.lock().await = slot;
                 // The page may have asked for the gateway status while the async start was still running (it then saw
                 // "not listening yet"). Publish the settled state — the real port or the coded failure — once, so no
                 // screen keeps a made-up address or an "online" pill from before the listener existed.

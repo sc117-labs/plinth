@@ -176,6 +176,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_tuning(Tuning {
+            parallel: Some(3),
+            devices: Some(Devices::Cards(vec![0])),
+            ..Default::default()
+        })
+    }
+
+    fn new_with_tuning(tuning: Tuning) -> Self {
         plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         let tmp = tempfile::tempdir().expect("isolated fixture folder");
         let lib = Library::new(tmp.path().join("lib"));
@@ -220,16 +228,14 @@ impl Fixture {
         std::fs::create_dir_all(pack_path.parent().unwrap()).unwrap();
         std::fs::write(&pack_path, b"BASALTMF tiny already-converted fixture").unwrap();
 
+        let devices = tuning.devices.clone().unwrap_or_default().to_string();
+        let instance_tuning = serde_json::to_value(&tuning).expect("fixture tuning JSON");
         let options = LaunchOptions {
             alias: Some("basalt-test".into()),
             context: Some(512),
             build: Some(build.build.clone()),
             mmproj: Some(MmprojChoice::Off),
-            tuning: Tuning {
-                parallel: Some(3),
-                devices: Some(Devices::Cards(vec![0])),
-                ..Default::default()
-            },
+            tuning,
             ..Default::default()
         };
         let input_identity = qwen4::basalt_input_identity(&lib, &model, options.mmproj.as_ref());
@@ -269,8 +275,8 @@ impl Fixture {
             },
             LaunchParams {
                 context: Some(512),
-                devices: "0".into(),
-                tuning: Some(json!({"parallel": 3})),
+                devices,
+                tuning: Some(instance_tuning),
                 ..Default::default()
             },
         );
@@ -507,6 +513,74 @@ fn python_recovery_failure_keeps_the_pack_and_previous_launch() {
         first_spec.files[0].contents,
         still_valid.files[0].contents.replace("43112", "43111")
     );
+}
+
+/// The five Basalt resident-expert and launch-safety controls must pass the approved instance
+/// record's validation and reach the generated `basalt_config.json` unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn approved_instance_record_keeps_resident_and_launch_safety_tuning() {
+    let fx = Fixture::new_with_tuning(Tuning {
+        parallel: Some(3),
+        devices: Some(Devices::Cards(vec![0])),
+        resident_experts: Some(true),
+        resident_budget_gib: Some(10),
+        checkpoint_pool_mib: Some(512),
+        fit_max_tokens: Some(true),
+        spec: Some(0),
+        ..Default::default()
+    });
+    let python = fx.python_path.clone();
+    let plan = fx
+        .prepare_with(&|_| Ok(Some(python.clone())))
+        .expect("approved preparation records the instance with all five controls");
+    let registry =
+        InstanceRegistry::new(InstanceStore::new(&fx.lib), Arc::new(PortRegistry::new()));
+    let helper = HelperBasalt(fx.engine());
+    let launch = InstanceLaunch {
+        engine: Arc::new(helper),
+        content: Some(plan.content.clone()),
+        prepared: plan.prepared.clone(),
+        preset: fx.preset(),
+        hw: fx.hardware(),
+        locks: plinth_engines::mtp::lock_paths(&[fx.model_path.clone()]).unwrap(),
+        ready_timeout: Some(Duration::from_secs(15)),
+        poll_interval: Some(Duration::from_millis(25)),
+    };
+    let receipt = store::PublishedLaunch::start_for(
+        &registry,
+        &fx.instance,
+        launch,
+        plan.identity().clone(),
+        &fx.approved,
+        &fx.approved,
+    )
+    .await
+    .expect("the approved instance record starts with all five controls");
+    let outcome = receipt.outcome();
+    assert!(outcome.published);
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            outcome
+                .run_dir
+                .as_ref()
+                .expect("run directory")
+                .join("basalt_config.json"),
+        )
+        .expect("basalt_config.json"),
+    )
+    .unwrap();
+    assert_eq!(config["engine"]["max-running"], 3);
+    assert_eq!(config["engine"]["resident-experts"], true);
+    assert!(
+        config["engine"].get("mmap-experts").is_none(),
+        "the resident copy replaces the plain mapping"
+    );
+    assert_eq!(config["engine"]["resident-budget-gib"], 10);
+    assert_eq!(config["engine"]["checkpoint-pool-mib"], 512);
+    assert_eq!(config["engine"]["fit-max-tokens"], true);
+    assert_eq!(config["engine"]["spec"], 0);
+    let stopped = registry.stop("basalt-test").await.expect("stop succeeds");
+    assert!(stopped.error.is_none());
 }
 
 /// The helper understands the contract's readiness and warm-up requests. Basalt itself supplies
