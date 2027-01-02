@@ -4,7 +4,11 @@ export {
   resolveFrame, cssColor, SHEET_URL, SPRITE_JSON_URL,
 } from './sheet.js';
 export {
-  AVATAR_MODES, LONG_IDLE_MS, TIMING, SPEAK_LEVEL, LISTEN_LEVEL, STATIC_FRAMES, idleFrame, avatarPose,
+  ART_LEFT, ART_TOP, ART_W, ART_H, PLATFORM, RIPPLE, rippleShape, rippleFrameIndex,
+  platformPixels, ripplePixels, PLATFORM_PIXELS, RIPPLE_FRAME_PIXELS, swayCurlPixels, rgba,
+} from './floor.js';
+export {
+  AVATAR_MODES, LONG_IDLE_MS, TIMING, SPEAK_LEVEL, LISTEN_LEVEL, STATIC_FRAMES, idleFrame, blinkFrame, avatarPose,
   fitScale, layoutCanvas, snapCssOffset, avatarLoopActive,
 } from './avatar.js';
 export { createAvatarRenderer } from './render.js';

@@ -90,7 +90,7 @@ async function startCall(page, text = LONG_CAPTION, { tool = true } = {}) {
     await emit(page, { type: 'response.tool_call.done', tool_call_id: 't-web', call: { name: 'web_search' } });
     await emit(page, { type: 'live.tool.result', tool_call_id: 't-web', name: 'web_search', ok: false, summary: { error: { message: 'network down' } } });
   }
-  await page.waitForTimeout(650);
+  await page.waitForTimeout(1850);
 }
 
 async function geometry(page) {
@@ -127,9 +127,11 @@ async function geometry(page) {
     const centerCs = center ? getComputedStyle(center) : null;
     const module = q('#live-orb-module');
     const button = q('#live-orb');
-    const rings = [...(button?.querySelectorAll('.live-orb-ring') || [])].map((el) => ({
-      ...rect(el), transform: getComputedStyle(el).transform,
+    const ringEls = [...(button?.querySelectorAll('.live-orb-ring') || [])];
+    const rings = ringEls.map((el) => ({
+      ...rect(el), transform: getComputedStyle(el).transform, visible: visible(el),
     }));
+    const ringsHidden = ringEls.length > 0 && ringEls.every((el) => !visible(el));
     const canvas = q('#live-avatar-canvas');
     const core = button?.querySelector('.live-orb-core');
     const isChan = stage?.dataset.avatar === 'chan';
@@ -139,7 +141,7 @@ async function geometry(page) {
       stage: { ...rect(stage), scrollH: stage?.scrollHeight, clientH: stage?.clientHeight },
       center: { ...rect(center), scrollH: center?.scrollHeight, clientH: center?.clientHeight, overflowY: centerCs?.overflowY },
       dock: rect(dock), status: rect(status), sub: rect(sub), strip: rect(strip), typeInput: rect(typeInput),
-      orbModule: rect(module), orbButton: rect(button), rings, orbLvl: Number(button?.style.getPropertyValue('--lvl') || 0),
+      orbModule: rect(module), orbButton: rect(button), rings, ringsHidden, orbLvl: Number(button?.style.getPropertyValue('--lvl') || 0),
       drawn: isChan ? (canvas ? rect(canvas) : null) : rect(core),
       canvas: canvas ? { ...rect(canvas), visible: visible(canvas) } : null,
       canvasMeta: canvas ? { scale: canvas.dataset.scale, dpr: canvas.dataset.dpr, backing: canvas.dataset.backing } : null,
@@ -186,7 +188,7 @@ const inside = (inner, outer, slop = 1) => !!inner && !!outer
   && inner.top >= outer.top - slop && inner.bottom <= outer.bottom + slop;
 const intersects = (a, b, slop = 0.5) => !!a && !!b && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
   && a.left < b.right - slop && a.right > b.left + slop && a.top < b.bottom - slop && a.bottom > b.top + slop;
-/** Why the orb/avatar (drawn box and rings) is not whole, not inside the stage or touching text. */
+/** Why the orb rings/avatar or 117 canvas floor is not whole, not inside the stage or touching text. */
 function ringIssues(g) {
   const issues = [];
   if (!g.orbButton || g.orbButton.w < 36 || g.orbButton.h < 36) issues.push(`button ${JSON.stringify(g.orbButton)}`);
@@ -195,39 +197,48 @@ function ringIssues(g) {
   if (!inside(g.orbModule, g.stage)) issues.push('module outside stage');
   if (!inside(g.orbButton, g.center)) issues.push('button outside centre');
   if (!(g.orbLvl >= 0.95)) issues.push(`lvl ${g.orbLvl}`);
-  if (g.rings.length !== 2) issues.push(`rings ${g.rings.length}`);
-  if (g.avatar === 'chan' && (!g.canvas || !g.canvas.visible || g.canvas.w < 32)) issues.push('canvas missing');
   const textRects = [['status', g.status], ['sub', g.sub], ['caption', g.caption], ['strip', g.strip], ['dock', g.dock], ...g.chips.map((c, i) => [`chip${i}`, c])];
-  const scales = g.rings.map((r) => Number((/matrix\(([-\d.]+)/.exec(r.transform) || [])[1] || 0));
-  if (!(Math.max(...scales) >= 1.7)) issues.push(`ring scales ${JSON.stringify(scales)}`);
-  const outer = g.rings.reduce((a, b) => (b.w > a.w ? b : a), g.rings[0] || null);
-  for (const r of g.rings) {
-    if (!inside(r, g.orbModule)) issues.push(`ring outside module ${JSON.stringify(r)} module ${JSON.stringify(g.orbModule)}`);
-    if (!inside(r, g.center)) issues.push('ring outside centre');
-    if (!inside(r, g.stage)) issues.push('ring outside stage');
-    for (const [name, box] of textRects) if (intersects(r, box)) issues.push(`ring overlaps ${name}`);
+  const isChan = g.avatar === 'chan';
+  if (isChan) {
+    // 117-chan has no CSS ring hoop: her floor platform/ripple lives in the canvas art box.
+    if (!g.ringsHidden) issues.push('117 CSS ring layer is still visible');
+    if (!g.canvas || !g.canvas.visible || g.canvas.w < 32) issues.push('canvas missing');
+  } else {
+    if (!g.ringsHidden && g.rings.length !== 2) issues.push(`rings ${g.rings.length}`);
+    const scales = g.rings.map((r) => Number((/matrix\(([-\d.]+)/.exec(r.transform) || [])[1] || 0));
+    if (!(Math.max(...scales) >= 1.7)) issues.push(`ring scales ${JSON.stringify(scales)}`);
+    const outer = g.rings.reduce((a, b) => (b.w > a.w ? b : a), g.rings[0] || null);
+    for (const r of g.rings) {
+      if (!inside(r, g.orbModule)) issues.push(`ring outside module ${JSON.stringify(r)} module ${JSON.stringify(g.orbModule)}`);
+      if (!inside(r, g.center)) issues.push('ring outside centre');
+      if (!inside(r, g.stage)) issues.push('ring outside stage');
+      for (const [name, box] of textRects) if (intersects(r, box)) issues.push(`ring overlaps ${name}`);
+    }
   }
-  // The avatar's drawn box: the orb core for the orb, the pixel canvas for 117-chan.
   const d = g.drawn;
   if (!d || d.w <= 0 || d.h <= 0) {
     issues.push('drawn box missing');
   } else {
-    if (outer && !inside(d, outer)) issues.push(`drawn box outside outer ring ${JSON.stringify(d)} vs ${JSON.stringify(outer)}`);
-    if (outer) {
-      const dx = (d.left + d.right) / 2 - (outer.left + outer.right) / 2;
-      const dy = (d.top + d.bottom) / 2 - (outer.top + outer.bottom) / 2;
-      if (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5) issues.push(`drawn box off-centre ${dx.toFixed(2)},${dy.toFixed(2)}`);
+    if (!isChan) {
+      const outer = g.rings.reduce((a, b) => (b.w > a.w ? b : a), g.rings[0] || null);
+      if (outer && !inside(d, outer)) issues.push(`drawn box outside outer ring ${JSON.stringify(d)} vs ${JSON.stringify(outer)}`);
+      if (outer) {
+        const dx = (d.left + d.right) / 2 - (outer.left + outer.right) / 2;
+        const dy = (d.top + d.bottom) / 2 - (outer.top + outer.bottom) / 2;
+        if (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5) issues.push(`drawn box off-centre ${dx.toFixed(2)},${dy.toFixed(2)}`);
+      }
     }
     if (!inside(d, g.center)) issues.push('drawn box outside centre');
     for (const [name, box] of textRects) if (intersects(d, box)) issues.push(`drawn box overlaps ${name}`);
-    if (g.avatar === 'chan') {
-      // She must fill the ring (not shrink to 1x inside a 2x ring) and stay crisp whole-pixel art.
-      if (outer && d.h < outer.h * 0.85) issues.push(`117 too small in ring drawn ${d.h.toFixed(1)} ring ${outer.h.toFixed(1)}`);
+    if (isChan) {
+      // The canvas is the full 92x97 floor art box around the 72x88 sprite cell; it must stay crisp
+      // whole-pixel art, keep her old 2x desktop size and reserve enough room for every ripple.
+      if (!inside(d, g.orbModule)) issues.push(`117 canvas outside module ${JSON.stringify(d)} vs ${JSON.stringify(g.orbModule)}`);
       const scale = Number(g.canvasMeta?.scale);
       if (!Number.isInteger(scale) || scale < 1) issues.push(`117 scale ${g.canvasMeta?.scale}`);
-      else if (g.canvasMeta.backing !== `${72 * scale}x${88 * scale}`) issues.push(`117 backing ${g.canvasMeta.backing}`);
+      else if (g.canvasMeta.backing !== `${92 * scale}x${97 * scale}`) issues.push(`117 backing ${g.canvasMeta.backing}`);
       if (g.viewport.w === 1280 && g.viewport.h === 900 && !(scale >= 2)) issues.push(`117 1280x900 scale ${scale}`);
-      if (Math.abs(d.w - 72 * scale) > 1 || Math.abs(d.h - 88 * scale) > 1) issues.push(`117 drawn ${d.w.toFixed(1)}x${d.h.toFixed(1)} for scale ${scale}`);
+      if (Math.abs(d.w - 92 * scale) > 1 || Math.abs(d.h - 97 * scale) > 1) issues.push(`117 drawn ${d.w.toFixed(1)}x${d.h.toFixed(1)} for scale ${scale}`);
     }
   }
   return issues;
@@ -287,6 +298,83 @@ for (const [label, lang, theme] of DISPLAYS) {
       await page.screenshot({ path: shot });
       console.log(`     screenshot ${shot}`);
     }
+  } finally {
+    ui.done();
+    await ui.browser.close();
+  }
+}
+
+/* ---------- 1b. caption fade-in sampling: only newly arrived characters animate ---------- */
+{
+  const ui = await openPage('zh-CN', 'dark', { width: 1000, height: 620 });
+  const { page } = ui;
+  try {
+    await page.evaluate(() => {
+      window.events['live://event']({ type: 'live.started', input_mode: 'omni', port: 19095, pid: 4242, model: 'm' });
+      window.events['live://event']({ type: 'session.created' });
+    });
+    const reveal = await page.evaluate(async (text) => {
+      const spans = () => [...document.querySelectorAll('.live-caption-char')];
+      window.events['live://event']({ type: 'response.spoken.delta', steps: [{ kind: 'text', text }] });
+      const out = [];
+      const t0 = performance.now();
+      for (const target of [0, 50, 120, 220, 320, 440, 560]) {
+        const wait = Math.max(0, target - (performance.now() - t0));
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        const list = spans();
+        out.push({
+          t: Math.round(performance.now() - t0),
+          ops: list.map((s) => Number(getComputedStyle(s).opacity)),
+          filters: [...new Set(list.map((s) => getComputedStyle(s).filter))],
+          tops: list.map((s) => s.offsetTop).join(','),
+        });
+      }
+      return out;
+    }, 'Fade in text 逐字淡入 with Latin and 中文 characters.');
+    const first = reveal[0];
+    const last = reveal.at(-1);
+    check('caption fade-in: new characters start transparent and fade in with opacity only',
+      first.ops.some((o) => o < 0.5) && reveal.some((s) => s.ops.some((o) => o > 0.05 && o < 0.95))
+      && reveal.every((s) => s.filters.every((f) => f === 'none')),
+      JSON.stringify(reveal.map((s) => ({ t: s.t, min: Math.min(...s.ops), max: Math.max(...s.ops) }))));
+    check('caption fade-in: the whole chunk is fully visible within about 400 ms without layout shift',
+      last.t <= 600 && last.ops.every((o) => o >= 0.999) && reveal.every((s) => s.tops === first.tops),
+      JSON.stringify({ lastT: last.t, lastOps: last.ops }));
+    const append = await page.evaluate(async () => {
+      const spans = () => [...document.querySelectorAll('.live-caption-char')];
+      const before = spans();
+      const oldOps = before.map((s) => Number(getComputedStyle(s).opacity));
+      window.events['live://event']({ type: 'response.spoken.delta', steps: [{ kind: 'text', text: '!' }] });
+      const immediate = spans().map((s) => Number(getComputedStyle(s).opacity));
+      await new Promise((r) => setTimeout(r, 260));
+      const waited = spans().map((s) => Number(getComputedStyle(s).opacity));
+      return { n: before.length, oldOps, immediate, waited };
+    });
+    check('caption fade-in: a streaming append never replays existing characters; only the new one fades in',
+      append.oldOps.every((o) => o >= 0.999)
+      && append.immediate.slice(0, append.n).every((o) => o >= 0.999)
+      && append.immediate[append.n] < 0.9
+      && append.waited[append.n] >= 0.999,
+      JSON.stringify(append));
+    const final = await page.evaluate(async () => {
+      const spans = () => [...document.querySelectorAll('.live-caption-char')];
+      window.events['live://event']({ type: 'response.spoken.end', reason: 'turn_eos' });
+      window.events['live://event']({ type: 'live.transcript', role: 'user', final: false, text: '用户正在说' });
+      await new Promise((r) => setTimeout(r, 340));
+      const partialOps = spans().map((s) => Number(getComputedStyle(s).opacity));
+      window.events['live://event']({ type: 'live.transcript', role: 'user', final: true, text: '用户正在说完' });
+      const immediate = spans().map((s) => Number(getComputedStyle(s).opacity));
+      await new Promise((r) => setTimeout(r, 260));
+      const waited = spans().map((s) => Number(getComputedStyle(s).opacity));
+      return { partialOps, immediate, waited, text: document.querySelector('#live-subtitle').textContent };
+    });
+    check('caption fade-in: a final transcript replacing the partial keeps existing characters visible and only fades new text',
+      final.partialOps.every((o) => o >= 0.999)
+      && final.immediate.slice(0, 5).every((o) => o >= 0.999)
+      && final.immediate[5] < 0.9
+      && final.waited.every((o) => o >= 0.999)
+      && final.text.endsWith('说完'),
+      JSON.stringify(final));
   } finally {
     ui.done();
     await ui.browser.close();
@@ -509,9 +597,9 @@ for (const [label, lang, theme] of DISPLAYS) {
         && g.strip.bottom <= g.dock.top - 1
         && g.typeInput && g.typeInput.h >= 30 && g.caption.overflowY === 'hidden',
         JSON.stringify({ center: g.center, chips: g.chips, status: g.status, captionTop: g.caption.top, dock: g.dock, scrollers: g.scrollers }));
-      check(`${tag}: the 117 sprite and its loudest rings stay whole inside the stage and clear of the text`,
-        ringIssues(g).length === 0,
-        ringIssues(g).join('; ') || JSON.stringify({ module: g.orbModule, canvas: g.canvas, rings: g.rings.map((r) => r.transform) }));
+      check(`${tag}: 117-chan has no CSS rings and her whole canvas art box stays inside the stage and clear of all text`,
+        g.ringsHidden && ringIssues(g).length === 0,
+        ringIssues(g).join('; ') || JSON.stringify({ module: g.orbModule, canvas: g.canvas }));
       const shot = path.join(out, `live-captions-117-${label}-${size}.png`);
       await page.screenshot({ path: shot });
       console.log(`     screenshot ${shot}`);

@@ -1,9 +1,10 @@
 // Live captions without a scrollbar. The caption keeps only its latest lines: every grapheme is a
 // span in one track, the track slides up as new lines arrive, and the oldest visible characters
-// fade out one by one in reading order before they leave the viewport. Lines above the viewport
-// are dropped from the DOM and their measurements while the full text stays in the transcript
-// sheet (记录), so a long answer keeps only the visible lines in memory and per-frame work.
-// No CSS scroll container is used, so there is never a scrollbar beside the text.
+// fade out one by one in reading order before they leave the viewport. Newly arrived characters
+// fade in one by one when they appear while existing characters are never reset or replayed.
+// Lines above the viewport are dropped from the DOM and their measurements while the full text
+// stays in the transcript sheet (记录), so a long answer keeps only the visible lines in memory
+// and per-frame work. No CSS scroll container is used, so there is never a scrollbar beside it.
 
 /** Splits text into grapheme clusters, so CJK, emoji and accented Latin characters stay whole. */
 export function splitCaptionGraphemes(text) {
@@ -31,6 +32,34 @@ export function captionCharOpacity({ lineIndex, xFraction, overflow, lineHeight,
   return Math.max(0, Math.min(1, t));
 }
 
+export const CAPTION_REVEAL_MS = 160;
+export const CAPTION_REVEAL_TOTAL_MS = 380;
+export const CAPTION_REVEAL_STAGGER_MAX = 24;
+
+/**
+ * Stagger for a batch of newly arrived graphemes so the whole chunk finishes fading in within
+ * about 400 ms even when a large delta arrives at once. Pure.
+ */
+export function captionRevealTiming(count) {
+  const n = Math.max(1, Math.trunc(Number(count) || 1));
+  const stagger = n <= 1
+    ? 0
+    : Math.min(CAPTION_REVEAL_STAGGER_MAX, Math.max(0, (CAPTION_REVEAL_TOTAL_MS - CAPTION_REVEAL_MS) / (n - 1)));
+  return { duration: CAPTION_REVEAL_MS, stagger };
+}
+
+/** Fade-in opacity of one character from its reveal start to end. Pure. */
+export function captionRevealOpacity(now, start, end) {
+  if (!(Number.isFinite(start) && Number.isFinite(end)) || !(end > start)) return 1;
+  if (now <= start) return 0;
+  if (now >= end) return 1;
+  return (now - start) / (end - start);
+}
+
+function nowMs() {
+  return globalThis.performance?.now?.() ?? Date.now();
+}
+
 function parseMs(value, fallback) {
   const m = /(-?[\d.]+)\s*(ms|s)\b/i.exec(String(value || ''));
   if (!m) return fallback;
@@ -43,10 +72,17 @@ function styleOf(node) {
   return win?.getComputedStyle ? win.getComputedStyle(node) : null;
 }
 
+const REVEALED = -Infinity;
+
+function placeholderMetric(revealStart = REVEALED, revealEnd = REVEALED) {
+  return { top: 0, left: 0, width: 0, height: 0, lineIndex: 0, opacity: -1, revealStart, revealEnd };
+}
+
 /**
  * Owns the caption DOM and its fade/slide animation for one Live page. `update` is safe to call on
  * every refresh: an unchanged caption is a no-op, streamed text appends in place, only a replaced
- * caption rebuilds its spans, and old lines are pruned after they leave the visible viewport.
+ * caption rebuilds its spans, existing reveals are preserved across final-transcript replacement,
+ * pruning and resize, and old lines are pruned after they leave the visible viewport.
  */
 export function createCaptionView() {
   let el = null;
@@ -66,6 +102,7 @@ export function createCaptionView() {
   let overflow = 0;
   let targetOverflow = 0;
   let raf = 0;
+  let slideActive = false;
   let animFrom = 0;
   let animTo = 0;
   let animStart = 0;
@@ -73,15 +110,21 @@ export function createCaptionView() {
   let reduced = false;
   let destroyed = false;
 
-  function cancelAnimation() {
+  function cancelFrame() {
     if (raf) {
       try { globalThis.cancelAnimationFrame?.(raf); } catch { /* detached */ }
       raf = 0;
     }
   }
 
+  function stopSlide() {
+    slideActive = false;
+    animDur = 0;
+  }
+
   function reset() {
-    cancelAnimation();
+    cancelFrame();
+    stopSlide();
     spans = [];
     metrics = [];
     lineBounds.clear();
@@ -100,7 +143,7 @@ export function createCaptionView() {
   }
 
   function clearCaption() {
-    cancelAnimation();
+    cancelFrame();
     if (el) {
       try { el.replaceChildren(); } catch { el.textContent = ''; }
     }
@@ -136,32 +179,87 @@ export function createCaptionView() {
     }
   }
 
-  function appendSpans(part) {
+  function makeSpan(grapheme) {
+    const doc = textEl.ownerDocument || globalThis.document;
+    const span = doc.createElement('span');
+    span.className = 'live-caption-char';
+    span.textContent = grapheme;
+    return span;
+  }
+
+  function revealSchedule(graphemes, reveal, start = nowMs()) {
+    if (!reveal || reduced) return graphemes.map(() => ({ start: REVEALED, end: REVEALED }));
+    const { duration, stagger } = captionRevealTiming(graphemes.length);
+    return graphemes.map((_, i) => {
+      const s = start + i * stagger;
+      return { start: s, end: s + duration };
+    });
+  }
+
+  function appendSpans(part, { reveal = false, now = nowMs() } = {}) {
     const graphemes = splitCaptionGraphemes(part);
     if (!graphemes.length) return [];
     const doc = textEl.ownerDocument || globalThis.document;
     const frag = doc.createDocumentFragment();
+    const schedule = revealSchedule(graphemes, reveal, now);
     const added = [];
-    for (const g of graphemes) {
-      const span = doc.createElement('span');
-      span.className = 'live-caption-char';
-      span.textContent = g;
+    for (let i = 0; i < graphemes.length; i += 1) {
+      const span = makeSpan(graphemes[i]);
       frag.append(span);
       added.push(span);
+      spans.push(span);
+      metrics.push(placeholderMetric(schedule[i].start, schedule[i].end));
     }
     if (caretEl && caretEl.parentNode === textEl) textEl.insertBefore(frag, caretEl);
     else textEl.append(frag);
-    for (const span of added) spans.push(span);
     return added;
   }
 
-  function rebuildSpans(nextText, nextCaret) {
+  function truncateSpans(count) {
+    const keep = Math.max(0, Math.min(count, spans.length));
+    for (let i = keep; i < spans.length; i += 1) spans[i]?.remove?.();
+    spans = spans.slice(0, keep);
+    metrics = metrics.slice(0, keep);
+  }
+
+  /**
+   * Rebuilds the full DOM for `nextText`. With `preserve`, characters that remain on screen at the
+   * same suffix position keep their previous reveal timing, so resize/prune rebuilds never replay.
+   */
+  function rebuildSpans(nextText, nextCaret, { reveal = false, preserve = null, now = nowMs() } = {}) {
+    const oldSpans = preserve ? spans.slice() : [];
+    const oldMetrics = preserve ? metrics.slice() : [];
     textEl.replaceChildren();
     spans = [];
     metrics = [];
     lineBounds.clear();
     caretEl = null;
-    appendSpans(nextText);
+    const graphemes = splitCaptionGraphemes(nextText);
+    const offset = preserve ? graphemes.length - oldSpans.length : -1;
+    const fresh = reveal ? revealSchedule(graphemes, true, now) : null;
+    const frag = textEl.ownerDocument?.createDocumentFragment?.() || null;
+    const doc = textEl.ownerDocument || globalThis.document;
+    const host = frag || textEl;
+    for (let i = 0; i < graphemes.length; i += 1) {
+      const span = makeSpan(graphemes[i]);
+      if (frag) frag.append(span); else textEl.append(span);
+      spans.push(span);
+      let meta = null;
+      if (preserve && offset >= 0 && i >= offset) {
+        const oi = i - offset;
+        const old = oldSpans[oi];
+        if (old && old.textContent === graphemes[i]) {
+          const m = oldMetrics[oi];
+          meta = placeholderMetric(m?.revealStart ?? REVEALED, m?.revealEnd ?? REVEALED);
+        }
+      }
+      if (!meta) meta = placeholderMetric(fresh?.[i]?.start ?? REVEALED, fresh?.[i]?.end ?? REVEALED);
+      metrics.push(meta);
+    }
+    if (frag) {
+      if (caret && caretEl) textEl.append(frag);
+      else textEl.append(frag);
+    }
     caret = false;
     setCaret(nextCaret);
     text = nextText;
@@ -188,14 +286,20 @@ export function createCaptionView() {
     if (!track || !textEl) return;
     const trackRect = track.getBoundingClientRect();
     const list = spans;
-    while (metrics.length < list.length) metrics.push({ top: 0, left: 0, width: 0, height: 0, lineIndex: 0, opacity: -1 });
+    while (metrics.length < list.length) metrics.push(placeholderMetric());
     for (let i = Math.max(0, start); i < list.length; i += 1) {
+      const prev = metrics[i];
       const r = list[i].getBoundingClientRect();
       const top = r.top - trackRect.top;
       const left = r.left - trackRect.left;
       const height = r.height;
       const lineIndex = Math.max(0, Math.floor((top + height / 2) / Math.max(1, lineHeight)));
-      metrics[i] = { top, left, width: r.width, height, lineIndex, opacity: -1 };
+      metrics[i] = {
+        top, left, width: r.width, height, lineIndex,
+        opacity: prev?.opacity ?? -1,
+        revealStart: prev?.revealStart ?? REVEALED,
+        revealEnd: prev?.revealEnd ?? REVEALED,
+      };
     }
     metrics.length = list.length;
     recomputeLineBounds();
@@ -214,7 +318,12 @@ export function createCaptionView() {
     }
   }
 
-  function apply(currentOverflow) {
+  function hasPendingReveal(now = nowMs()) {
+    for (const m of metrics) if (m.revealEnd > now) return true;
+    return false;
+  }
+
+  function apply(currentOverflow, now = nowMs()) {
     if (!track || !textEl) return;
     const value = Math.max(0, Number(currentOverflow) || 0);
     track.style.transform = value > 0.5 ? `translateY(${-value.toFixed(2)}px)` : '';
@@ -232,6 +341,7 @@ export function createCaptionView() {
         const xFraction = b ? Math.max(0, Math.min(1, (m.left + m.width / 2 - b.min) / spanW)) : 0;
         opacity = captionCharOpacity({ lineIndex: m.lineIndex, xFraction, overflow: value, lineHeight, active: true });
       }
+      opacity *= captionRevealOpacity(now, m.revealStart, m.revealEnd);
       const rounded = Math.round(opacity * 1000) / 1000;
       if (m.opacity !== rounded) {
         m.opacity = rounded;
@@ -240,9 +350,15 @@ export function createCaptionView() {
     }
   }
 
+  function scheduleFrame(now = nowMs()) {
+    if (destroyed || !track || reduced || raf) return;
+    if (typeof globalThis.requestAnimationFrame !== 'function') return;
+    if (slideActive || hasPendingReveal(now)) raf = globalThis.requestAnimationFrame(tick) || 0;
+  }
+
   /** Drops complete lines that have moved above the viewport, keeping only the visible lines in the DOM. */
-  function pruneHidden() {
-    if (!track || !textEl || raf || !spans.length || !overflowing) return false;
+  function pruneHidden(now = nowMs()) {
+    if (!track || !textEl || slideActive || !spans.length || !overflowing) return false;
     const L = lineHeight;
     if (!(L > 0)) return false;
     const maxRemovedLine = Math.floor((overflow + 0.5) / L) - 1;
@@ -259,34 +375,36 @@ export function createCaptionView() {
     const nextTarget = Math.max(0, trackHeight - maxHeight);
     targetOverflow = nextTarget < 0.5 ? 0 : nextTarget;
     overflow = targetOverflow;
-    cancelAnimation();
-    apply(overflow);
+    apply(overflow, now);
     return true;
   }
 
-  function animate(now) {
+  function tick(now) {
     raf = 0;
     if (destroyed || !track) return;
-    const duration = animDur > 0 ? animDur : 1;
-    const t = Math.min(1, Math.max(0, (now - animStart) / duration));
-    const eased = 1 - Math.pow(1 - t, 3);
-    overflow = animFrom + (animTo - animFrom) * eased;
-    if (t >= 1) {
-      overflow = animTo;
-      apply(overflow);
-      pruneHidden();
-      return;
+    if (slideActive) {
+      const duration = animDur > 0 ? animDur : 1;
+      const t = Math.min(1, Math.max(0, (now - animStart) / duration));
+      const eased = 1 - Math.pow(1 - t, 3);
+      overflow = animFrom + (animTo - animFrom) * eased;
+      if (t >= 1) {
+        overflow = animTo;
+        stopSlide();
+      }
     }
-    apply(overflow);
-    raf = globalThis.requestAnimationFrame?.(animate) || 0;
+    apply(overflow, now);
+    if (!slideActive) pruneHidden(now);
+    if (slideActive || hasPendingReveal(now)) scheduleFrame(now);
   }
 
-  function moveTo(nextOverflow, { instant = false } = {}) {
+  function moveTo(nextOverflow, { instant = false, now = nowMs() } = {}) {
     targetOverflow = Math.max(0, Number(nextOverflow) || 0);
-    cancelAnimation();
+    stopSlide();
+    cancelFrame();
     if (instant || reduced || targetOverflow === overflow) {
       overflow = targetOverflow;
-      apply(overflow);
+      apply(overflow, now);
+      scheduleFrame(now);
       return;
     }
     const doc = el?.ownerDocument || globalThis.document;
@@ -294,20 +412,30 @@ export function createCaptionView() {
     const token = parseMs(css?.getPropertyValue?.('--motion-base'), 220);
     if (!(token > 0) || typeof globalThis.requestAnimationFrame !== 'function') {
       overflow = targetOverflow;
-      apply(overflow);
+      apply(overflow, now);
+      scheduleFrame(now);
       return;
     }
     animFrom = overflow;
     animTo = targetOverflow;
-    animStart = (globalThis.performance?.now?.() ?? Date.now());
+    animStart = now;
     animDur = Math.min(360, Math.max(120, token));
-    apply(overflow);
-    raf = globalThis.requestAnimationFrame(animate) || 0;
+    slideActive = true;
+    apply(overflow, now);
+    scheduleFrame(now);
   }
 
-  function relayout({ reducedMotion = reduced, instant = false, rebuild = false } = {}) {
+  function relayout({ reducedMotion = reduced, instant = false, rebuild = false, now = nowMs() } = {}) {
     if (!el || !track || !textEl || !text) return;
     reduced = !!reducedMotion;
+    if (reduced) {
+      for (const m of metrics) {
+        if (m.revealEnd > REVEALED || m.revealStart > REVEALED) {
+          m.revealStart = REVEALED;
+          m.revealEnd = REVEALED;
+        }
+      }
+    }
     const prev = { lineHeight, maxHeight, width };
     const got = readLayout();
     const changed = rebuild
@@ -319,17 +447,20 @@ export function createCaptionView() {
     width = got.nextWidth;
     if (!width) return;
     if (changed) {
-      // Build from the full caption text so a widened window can show more of it again.
-      rebuildSpans(text, caret);
+      // Build from the full caption text so a widened window can show more of it again, while
+      // preserving the reveal state of the characters already on screen (no replay on resize).
+      rebuildSpans(text, caret, { reveal: false, preserve: true, now });
       measureRange(0);
       const fullHeight = track.offsetHeight || textEl.offsetHeight || 0;
       overflowing = fullHeight > maxHeight + 0.5;
       const nextTarget = Math.max(0, fullHeight - maxHeight);
       targetOverflow = nextTarget < 0.5 ? 0 : nextTarget;
       overflow = targetOverflow;
-      cancelAnimation();
-      apply(overflow);
-      pruneHidden();
+      stopSlide();
+      cancelFrame();
+      apply(overflow, now);
+      pruneHidden(now);
+      scheduleFrame(now);
       return;
     }
     const trackHeight = track.offsetHeight || textEl.offsetHeight || 0;
@@ -339,28 +470,34 @@ export function createCaptionView() {
     targetOverflow = nextTarget < 0.5 ? 0 : nextTarget;
     if (instant) {
       overflow = targetOverflow;
-      cancelAnimation();
-      apply(overflow);
-      pruneHidden();
+      stopSlide();
+      cancelFrame();
+      apply(overflow, now);
+      pruneHidden(now);
+      scheduleFrame(now);
       return;
     }
     if (Math.abs(targetOverflow - overflow) > 0.5) {
       // A streaming update that adds no line must not restart the slide already in flight.
-      if (raf && Math.abs(targetOverflow - prevTarget) <= 0.5) {
-        apply(overflow);
+      if (slideActive && Math.abs(targetOverflow - prevTarget) <= 0.5) {
+        apply(overflow, now);
+        scheduleFrame(now);
         return;
       }
-      moveTo(targetOverflow, { instant: false });
-      if (!raf) pruneHidden();
+      moveTo(targetOverflow, { instant: false, now });
+      if (!slideActive) pruneHidden(now);
+      scheduleFrame(now);
     } else {
       overflow = targetOverflow;
-      cancelAnimation();
-      apply(overflow);
-      pruneHidden();
+      stopSlide();
+      cancelFrame();
+      apply(overflow, now);
+      pruneHidden(now);
+      scheduleFrame(now);
     }
   }
 
-  function update(captionEl, spec, { reducedMotion = false } = {}) {
+  function update(captionEl, spec, { reducedMotion = false, now = nowMs() } = {}) {
     if (destroyed || !captionEl) return;
     reduced = !!reducedMotion;
     if (captionEl !== el) {
@@ -381,10 +518,10 @@ export function createCaptionView() {
       lineHeight = got.nextLineHeight;
       maxHeight = got.nextMaxHeight;
       width = got.nextWidth;
-      rebuildSpans(nextText, nextCaret);
+      rebuildSpans(nextText, nextCaret, { reveal: !reduced, now });
       measureRange(0);
       overflowing = false;
-      relayout({ reducedMotion, instant: true });
+      relayout({ reducedMotion, instant: true, now });
       return;
     }
     if (nextClasses !== classes) {
@@ -404,31 +541,45 @@ export function createCaptionView() {
           if ((metrics[i]?.lineIndex || 0) === lastLine) lastStart = i;
           else break;
         }
-        appendSpans(nextText.slice(text.length));
+        appendSpans(nextText.slice(text.length), { reveal: !reduced, now });
         text = nextText;
         const got = readLayout();
         const dimsChanged = Math.abs(got.nextLineHeight - lineHeight) > 0.01
           || Math.abs(got.nextMaxHeight - maxHeight) > 0.01
           || Math.abs(got.nextWidth - width) > 0.5;
         if (dimsChanged) {
-          relayout({ reducedMotion, instant: true, rebuild: true });
+          relayout({ reducedMotion, instant: true, rebuild: true, now });
           return;
         }
         measureRange(lastStart);
       } else {
-        rebuildSpans(nextText, nextCaret);
+        // Final transcript or a revision replaces a partial: keep every matching prefix character
+        // (and its reveal state) and only fade in the newly arrived suffix.
+        const oldChars = spans.map((span) => span.textContent);
+        const nextChars = splitCaptionGraphemes(nextText);
+        let common = 0;
+        while (common < oldChars.length && common < nextChars.length && oldChars[common] === nextChars[common]) common += 1;
+        if (common === 0) {
+          rebuildSpans(nextText, nextCaret, { reveal: !reduced, now });
+          measureRange(0);
+          overflowing = false;
+          relayout({ reducedMotion, instant: true, now });
+          return;
+        }
+        if (common < spans.length) truncateSpans(common);
+        if (common < nextChars.length) appendSpans(nextChars.slice(common).join(''), { reveal: !reduced, now });
+        text = nextText;
         measureRange(0);
-        overflowing = false;
-        relayout({ reducedMotion, instant: true });
+        relayout({ reducedMotion, instant: true, now });
         return;
       }
     }
-    relayout({ reducedMotion, instant: false });
+    relayout({ reducedMotion, instant: false, now });
   }
 
   function destroy() {
     destroyed = true;
-    cancelAnimation();
+    cancelFrame();
     reset();
     el = null;
   }

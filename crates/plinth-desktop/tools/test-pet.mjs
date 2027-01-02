@@ -47,7 +47,7 @@ test('pet window is allowed core events in the capability and is transparent, fr
   assert.match(css, /\.pet-canvas \{[^}]*image-rendering: pixelated/);
   assert.match(css, /\.pet-canvas \{[^}]*position: relative; z-index: 1/);
   assert.match(css, /\.pet-avatar > \* \{ grid-area: 1 \/ 1; \}/);
-  assert.match(css, /\.pet-root\[data-avatar="chan"\] :is\(\.pet-orb-core, \.pet-orb-ripple\) \{ display: none; \}/, '117-chan keeps only the ring layer behind the sprite');
+  assert.match(css, /\.pet-root\[data-avatar="chan"\] :is\(\.pet-orb-core, \.pet-orb-ripple, \.pet-orb-ring\) \{ display: none; \}/, '117-chan uses her canvas floor ripple and no CSS orb/ring layer');
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
   assert.match(css, /\.pet-root \{[^}]*touch-action: none/);
   assert.match(css, /\.pet-root:focus-visible \{[^}]*outline:/, 'keyboard focus ring');

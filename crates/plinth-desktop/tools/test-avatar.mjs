@@ -9,8 +9,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import {
   CELL_W, CELL_H, BASELINE, COLS, ROWS, FRAMES, DERIVED_FRAMES, MOUTH_PALETTE, hasFrame, resolveFrame,
-  AVATAR_MODES, LONG_IDLE_MS, TIMING, STATIC_FRAMES, avatarPose, idleFrame, fitScale, layoutCanvas,
+  AVATAR_MODES, LONG_IDLE_MS, TIMING, SPEAK_LEVEL, STATIC_FRAMES, avatarPose, idleFrame, blinkFrame, fitScale, layoutCanvas,
   snapCssOffset, avatarLoopActive, TRANSIENT_MS, toolAvatarMode, liveAvatarBaseMode, liveAvatarInput,
+  ART_LEFT, ART_TOP, ART_W, ART_H, PLATFORM, RIPPLE, rippleShape, rippleFrameIndex, platformPixels, ripplePixels,
+  PLATFORM_PIXELS, RIPPLE_FRAME_PIXELS, swayCurlPixels, rgba,
 } from '../ui/js/avatar/index.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -120,20 +122,30 @@ test('every behaviour frame exists in the sheet and mouth frames are small same-
       assert.ok(!seen.has(`${p.x},${p.y}`), `${name} has one change per pixel`);
       seen.add(`${p.x},${p.y}`);
       assert.ok(p.x >= 30 && p.x <= 38 && p.y >= 46 && p.y <= 52, `${name} only touches the mouth (${p.x},${p.y})`);
-      assert.ok(palette.has(p.rgba.join(',')), `${name} colour ${p.rgba} is in the sheet palette`);
+      assert.ok(palette.has(p.rgba.join(',')) || rgbaEqual(p.rgba, MOUTH_PALETTE.pink), `${name} colour ${p.rgba} is in the sheet palette or the approved pink`);
       assert.ok(!rgbaEqual(cellPixel('idle', p.x, p.y), p.rgba), `${name} really changes ${p.x},${p.y}`);
     }
-    // The closed smile is fully replaced: its centre pixels are no longer the closed-mouth colour.
+    // The approved mouths: small clears rows 48-49 x32..36 to skin and inks 4 pixels; big adds
+    // ink edges, the pink inner mouth and the lower ink row.
     const before = cellPixel('idle', 34, 49);
-    const after = [...resolved.overlay].find((p) => p.x === 34 && p.y === 49)?.rgba;
     assert.deepEqual(before, MOUTH_PALETTE.mouth);
-    assert.deepEqual(after, MOUTH_PALETTE.inner);
-    assert.equal(resolveFrame(name).overlay.length, name === 'talk1' ? 6 : 11);
+    if (name === 'talk1') {
+      assert.equal(resolved.overlay.length, 7);
+      assert.equal([...resolved.overlay].some((p) => p.x === 34 && p.y === 49), false, 'small keeps the centre ink pixel');
+      assert.deepEqual(cellPixel('idle', 32, 48), MOUTH_PALETTE.mouth, 'the old ink corner is cleared to skin');
+      assert.ok(resolved.overlay.some((p) => p.x === 32 && p.y === 48 && rgbaEqual(p.rgba, MOUTH_PALETTE.skin)));
+      assert.equal(resolved.overlay.filter((p) => rgbaEqual(p.rgba, MOUTH_PALETTE.mouth)).length, 3);
+    } else {
+      assert.equal(resolved.overlay.length, 11);
+      assert.deepEqual([...resolved.overlay].find((p) => p.x === 34 && p.y === 49)?.rgba, MOUTH_PALETTE.pink);
+      assert.deepEqual([...resolved.overlay].find((p) => p.x === 33 && p.y === 50)?.rgba, MOUTH_PALETTE.mouth);
+      assert.equal(resolved.overlay.filter((p) => rgbaEqual(p.rgba, MOUTH_PALETTE.pink)).length, 3);
+    }
   }
-  // Every overlay colour is literally one of the three named palette colours sampled from the sheet.
+  // Named palette colours: skin and ink are sampled from the sheet, pink is the approved big mouth.
   assert.deepEqual(MOUTH_PALETTE.skin, cellPixel('idle', 34, 47));
   assert.deepEqual(MOUTH_PALETTE.mouth, cellPixel('idle', 34, 49));
-  assert.deepEqual(MOUTH_PALETTE.inner, cellPixel('idle', 41, 48));
+  assert.deepEqual(MOUTH_PALETTE.pink, [224, 112, 124, 255]);
   for (const derived of Object.values(DERIVED_FRAMES)) {
     for (const p of derived.overlay) {
       assert.ok(Object.values(MOUTH_PALETTE).some((c) => rgbaEqual(c, p.rgba)));
@@ -187,65 +199,90 @@ test('mode timelines: call start, downloading, search, thinking, work, sleep, su
   assert.equal(pose('land', TIMING.landMs).frame, 'idle');
 });
 
-test('long idle sleeps; muted uses the same sleep frames; unknown modes fall back to idle', () => {
-  assert.equal(avatarPose({ mode: 'idle', t: LONG_IDLE_MS - 1 }).frame !== 'sleep1', true);
-  const frames = new Set();
-  for (let t = LONG_IDLE_MS; t <= LONG_IDLE_MS + 3000; t += 100) frames.add(avatarPose({ mode: 'idle', t }).frame);
-  assert.deepEqual([...frames].sort(), ['sleep1', 'sleep2', 'sleep3', 'sleep4']);
-  assert.deepEqual([0, 650, 1300, 1950].map((t) => avatarPose({ mode: 'idle', t: LONG_IDLE_MS + t }).frame), ['sleep1', 'sleep2', 'sleep3', 'sleep4']);
+test('idle is a still platform pose; muted keeps sleep frames; unknown modes fall back to idle', () => {
+  for (const t of [0, 123, 1000, LONG_IDLE_MS + 5000, 999999]) {
+    const p = avatarPose({ mode: 'idle', t });
+    assert.equal(p.frame, 'idle', 'idle never runs a frame animation');
+    assert.equal(p.dy, 0); assert.equal(p.sway, 0);
+    assert.deepEqual(p.ripple, []); assert.equal(p.rippleStrength, 0);
+  }
   assert.deepEqual([0, 650, 1300, 1950].map((t) => avatarPose({ mode: 'sleep', t }).frame), ['sleep1', 'sleep2', 'sleep3', 'sleep4']);
   assert.equal(avatarPose({ mode: 'not-a-mode', t: 999999 }).mode, 'idle');
   for (const mode of AVATAR_MODES) {
     for (const t of [0, 123, 700, 1500, 99999]) {
       const p = avatarPose({ mode, t, level: 0.4 });
       assert.ok(hasFrame(p.frame), `${mode}@${t} -> ${p.frame}`);
-      assert.equal(Number.isInteger(p.dx) && Number.isInteger(p.dy), true, 'whole-pixel offsets only');
+      assert.equal(Number.isInteger(p.dx) && Number.isInteger(p.dy) && Number.isInteger(p.sway), true, 'whole-pixel offsets only');
+      assert.ok(Array.isArray(p.ripple));
+      assert.ok(p.rippleStrength >= 0 && p.rippleStrength <= 1);
       assert.equal(p.still, false);
     }
   }
 });
 
-test('listening and speaking react to the audio level; speaking uses the derived mouth frames', () => {
-  const speak = (level) => avatarPose({ mode: 'speaking', t: 0, level });
+test('speaking mouth/bob/curl sway/outward ripple and listening blink/inward ripple follow the level', () => {
+  const speak = (level, t = 0) => avatarPose({ mode: 'speaking', t, level });
   assert.equal(speak(0).frame, 'idle');
   assert.equal(speak(0.1).frame, 'talk1');
   assert.equal(speak(0.3).frame, 'talk1');
   assert.equal(speak(0.45).frame, 'talk2');
   assert.equal(speak(0.9).frame, 'talk2');
   assert.equal(speak(0.1).dy, 0);
-  assert.equal(speak(0.8).dy, -1);
+  assert.equal(speak(0.45).dy, -1, 'the big mouth frame bobs up one art pixel');
+  assert.equal(speak(0.9).dy, -1);
   assert.ok(speak(0.9).dy === Math.trunc(speak(0.9).dy));
+  // Top curl sways 1 art pixel left/right in discrete steps while speaking.
+  assert.deepEqual([0, TIMING.swayMs, TIMING.swayMs * 2, TIMING.swayMs * 3].map((t) => speak(0.2, t).sway), [-1, 0, 1, 0]);
+  // Outward ripple steps through 6 frames over 1.2 s; the second, half a cycle behind, appears only loud.
+  assert.deepEqual([0, 200, 400, 600, 800, 1000, 1200].map((t) => speak(0.2, t).ripple), [[0], [1], [2], [3], [4], [5], [0]]);
+  assert.deepEqual([0, 200, 400, 600].map((t) => speak(0.8, t).ripple), [[0, 3], [1, 4], [2, 5], [3, 0]]);
+  assert.equal(speak(0.2, 0).rippleStrength, 1);
+
   const listen = (level, t = 0) => avatarPose({ mode: 'listening', t, level });
+  assert.ok(blinkFrame(0, 1) === 'idle');
   assert.equal(listen(0, 0).frame, 'idle');
-  assert.equal(listen(0.2).frame, 'half');
-  assert.equal(listen(0.2).dy, 0);
-  assert.equal(listen(0.5).frame, 'half');
-  assert.equal(listen(0.5).dy, -1);
-  assert.equal(listen(0.85).frame, 'lookUp');
-  assert.equal(listen(0.85).dy, -2);
-  assert.equal(Number.isInteger(listen(0.4).dy), true);
-  // Quiet listening still blinks/looks around like idle.
-  const quiet = new Set();
-  for (let t = 0; t <= 30000; t += 100) quiet.add(listen(0, t).frame);
-  assert.ok(quiet.has('blink'));
-  assert.ok(quiet.has('idle'));
+  assert.equal(listen(0.5).frame, 'idle');
+  assert.equal(listen(0.85).frame, 'idle');
+  assert.equal(listen(0.5).dy, 0, 'listening stands still');
+  assert.equal(listen(0.85).dy, 0);
+  assert.equal(listen(0.85).sway, 0);
+  assert.equal(listen(0).rippleStrength, 0);
+  assert.deepEqual(listen(0).ripple, []);
+  assert.equal(listen(0.6).rippleStrength, 0.6, 'ripple strength follows the mic level');
+  // Inward/reverse ripple steps backwards through the 6 frames over 1.5 s.
+  assert.deepEqual([0, 250, 500, 750, 1000, 1250, 1500].map((t) => listen(0.6, t).ripple[0]), [5, 4, 3, 2, 1, 0, 5]);
+  // Listening blinks now and then but never looks around or bobs.
+  const quietFrames = new Set();
+  for (let t = 0; t <= 30000; t += 100) { const p = listen(0, t); quietFrames.add(p.frame); assert.equal(p.dy, 0); }
+  assert.ok(quietFrames.has('blink'));
+  assert.ok(quietFrames.has('idle'));
+  assert.equal([...quietFrames].every((f) => f === 'idle' || f === 'blink'), true);
 });
 
-test('prefers-reduced-motion is one still frame per state at every time and level', () => {
+test('prefers-reduced-motion keeps the platform and mouth only, with no ripple, sway or bob', () => {
   for (const mode of AVATAR_MODES) {
+    if (mode === 'speaking') continue;
     const a = avatarPose({ mode, t: 0, level: 0, reducedMotion: true });
     const b = avatarPose({ mode, t: 54321, level: 1, reducedMotion: true });
     assert.equal(a.still, true, `${mode} still`);
     assert.equal(b.still, true, `${mode} still`);
     assert.equal(a.frame, b.frame, `${mode} frame does not change`);
     assert.equal(a.frame, STATIC_FRAMES[mode], `${mode} uses the static frame`);
-    assert.equal(a.dx, 0); assert.equal(a.dy, 0);
+    assert.equal(a.dx, 0); assert.equal(a.dy, 0); assert.equal(a.sway, 0);
+    assert.deepEqual(a.ripple, []); assert.equal(a.rippleStrength, 0);
     assert.ok(hasFrame(a.frame));
   }
-  // Long idle under reduced motion stays on the plain idle frame instead of starting a sleep loop.
+  // Reduced motion keeps the mouth frames following the level, but no bob/sway/ripple.
+  for (const [level, frame] of [[0, 'idle'], [0.2, 'talk1'], [0.9, 'talk2']]) {
+    const p = avatarPose({ mode: 'speaking', t: 4321, level, reducedMotion: true });
+    assert.equal(p.frame, frame);
+    assert.equal(p.still, true);
+    assert.equal(p.dy, 0); assert.equal(p.sway, 0);
+    assert.deepEqual(p.ripple, []); assert.equal(p.rippleStrength, 0);
+  }
   assert.equal(avatarPose({ mode: 'idle', t: LONG_IDLE_MS + 5000, reducedMotion: true }).frame, 'idle');
-  assert.equal(avatarPose({ mode: 'speaking', t: 0, level: 0.9, reducedMotion: true }).frame, 'talk1');
   assert.equal(avatarPose({ mode: 'error', t: 0, reducedMotion: true }).frame, 'drag4');
+  assert.equal(STATIC_FRAMES.listening, 'idle');
 });
 
 test('integer device-pixel scale at 100%, 125%, 150% and 200% DPR; whole-pixel drag snapping', () => {
@@ -253,14 +290,59 @@ test('integer device-pixel scale at 100%, 125%, 150% and 200% DPR; whole-pixel d
     for (const [boxW, boxH] of [[180, 220], [144, 176], [150, 184], [208, 254], [96, 118]]) {
       const layout = layoutCanvas(boxW, boxH, dpr);
       assert.ok(Number.isInteger(layout.scale) && layout.scale >= 1, `scale integer at ${dpr}`);
-      assert.equal(layout.width, CELL_W * layout.scale);
-      assert.equal(layout.height, CELL_H * layout.scale);
+      assert.equal(layout.width, ART_W * layout.scale);
+      assert.equal(layout.height, ART_H * layout.scale);
+      assert.equal(layout.cellWidth, CELL_W * layout.scale);
+      assert.equal(layout.cellHeight, CELL_H * layout.scale);
       assert.ok(Number.isInteger(layout.width) && Number.isInteger(layout.height));
-      assert.ok(layout.width / dpr <= boxW + 1e-9 && layout.height / dpr <= boxH + 1e-9, 'fits the box');
+      // The 72x88 sprite cell fits the box; the wider art box reserves the floor ripple around it.
+      assert.ok(layout.cellCssWidth <= boxW + 1e-9 && layout.cellCssHeight <= boxH + 1e-9, 'sprite fits the box');
+      assert.ok(layout.cssWidth >= layout.cellCssWidth && layout.cssHeight >= layout.cellCssHeight, 'art box includes the sprite');
       assert.ok(Math.abs(layout.cssWidth * dpr - layout.width) < 1e-9, 'CSS size times DPR is exactly the backing width');
       assert.ok(Math.abs(layout.cssHeight * dpr - layout.height) < 1e-9, 'CSS size times DPR is exactly the backing height');
       assert.ok(layout.width * dpr >= 1 && layout.width % layout.scale === 0);
     }
+  }
+  assert.equal(ART_LEFT, -10); assert.equal(ART_TOP, 0);
+  assert.equal(ART_W, 92); assert.equal(ART_H, 97);
+  assert.equal(ART_W >= CELL_W + 2 * 10 && ART_H >= BASELINE + RIPPLE.ry0 + RIPPLE.dry * (RIPPLE.frames - 1), true, 'art box holds her and the largest ripple');
+  // Floor pixel data: platform ellipse and the six ripple frames sit inside the art box and darken.
+  const plat = platformPixels();
+  assert.ok(plat.fill.length > 100 && plat.rim.length > 0);
+  for (const p of [...plat.fill, ...plat.rim]) assert.ok(p.x >= ART_LEFT && p.x < ART_LEFT + ART_W && p.y >= ART_TOP && p.y < ART_TOP + ART_H, `platform pixel ${p.x},${p.y} inside art box`);
+  assert.equal(JSON.stringify(PLATFORM_PIXELS), JSON.stringify(plat));
+  for (let i = 0; i < RIPPLE.frames; i += 1) {
+    const pixels = ripplePixels(i);
+    assert.ok(pixels.length > 0);
+    const shape = rippleShape(i);
+    assert.equal(shape.rx, 16 + 6 * i);
+    assert.equal(shape.ry, 3 + 1.6 * i);
+    assert.equal(Math.round(shape.alpha * 255), 255 - 40 * i);
+    assert.equal(JSON.stringify(RIPPLE_FRAME_PIXELS[i]), JSON.stringify(pixels));
+    for (const p of pixels) assert.ok(p.x >= ART_LEFT && p.x < ART_LEFT + ART_W && p.y >= ART_TOP && p.y < ART_TOP + ART_H, `ripple ${i} pixel ${p.x},${p.y} inside art box`);
+  }
+  assert.equal(rippleFrameIndex(0, 1200, false), 0);
+  assert.equal(rippleFrameIndex(1199, 1200, false), 5);
+  assert.equal(rippleFrameIndex(0, 1500, true), 5);
+  assert.equal(rippleFrameIndex(1250, 1500, true), 0);
+  assert.equal(RIPPLE.color[0], 19); assert.equal(RIPPLE.lightColor[0] < RIPPLE.color[0], true, 'light theme darkens the cyan');
+  assert.match(rgba([19, 206, 248], 0.5), /^rgba\(19, 206, 248, 0\.5/);
+  // Swaying the top curl 1 art pixel never opens a gap in the head connection at row 17.
+  const src = new Uint8ClampedArray(CELL_W * CELL_H * 4);
+  for (let y = 0; y < CELL_H; y += 1) for (let x = 0; x < CELL_W; x += 1) {
+    const i = (y * CELL_W + x) * 4;
+    if (y <= 17 && (x >= 22 && x <= 44)) { src[i] = 200; src[i + 1] = 100; src[i + 2] = 50; src[i + 3] = 255; }
+  }
+  for (const sway of [-1, 1]) {
+    const out = swayCurlPixels(src, CELL_W, CELL_H, sway);
+    assert.equal(out.length, src.length);
+    const alphaAt = (x, y) => out[(y * CELL_W + x) * 4 + 3];
+    for (let y = 0; y <= 17; y += 1) {
+      for (let x = 23; x <= 42; x += 1) assert.ok(alphaAt(x, y) > 0, `sway ${sway} keeps row ${y} x${x} filled`);
+    }
+    // Pixels outside the curl region are untouched.
+    const below = (18 * CELL_W + 30) * 4;
+    assert.deepEqual([...out.subarray(below, below + 4)], [...src.subarray(below, below + 4)]);
   }
   assert.equal(fitScale(180, 220, 1), 2);
   assert.equal(fitScale(180, 220, 1.25), 3);
@@ -272,7 +354,7 @@ test('integer device-pixel scale at 100%, 125%, 150% and 200% DPR; whole-pixel d
   assert.equal(fitScale(144, 176, 2), 4);
   // Device pixels shown are 72*scale even when CSS pixels are fractional at 125/150%.
   const at125 = layoutCanvas(180, 220, 1.25);
-  assert.equal(at125.width, 216); assert.equal(at125.cssWidth, 172.8);
+  assert.equal(at125.width, 276); assert.equal(at125.cssWidth, 220.8); assert.equal(at125.cellWidth, 216);
   for (const [scale, dpr] of [[2, 1], [2, 1.25], [3, 1.5], [3, 1.25], [4, 2]]) {
     for (const raw of [0, 1.1, 2.9, -3.4, 13.7, 25]) {
       const snapped = snapCssOffset(raw, scale, dpr);
@@ -450,7 +532,7 @@ test('Live wiring: Personalize entry and sheet, avatar prompt placement, hidden/
   assert.match(screen, /'live-orb': \(\) => \{[\s\S]*?readAvatarChoice\(\) === 'chan'[\s\S]*?view\.avatar\?\.trigger\('jump'\)/);
   assert.match(screen, /const avatar = view\.avatar;[\s\S]*?avatar\.paint\(root, \{[\s\S]*?orbMode: mode[\s\S]*?setupMode: setup\.mode[\s\S]*?level: view\.lvl[\s\S]*?reducedMotion: prefersReducedMotion\(\)/);
   assert.match(screen, /function leaveView\(\)[\s\S]*?old\.avatar\?\.destroy\?\.\(\)[\s\S]*?old\.mediaOff\?\.\(\)/);
-  assert.match(screen, /function loopNeeded\(\)[\s\S]*?globalThis\.document\?\.hidden[\s\S]*?session\.isActive\(\) \|\| session\.isDeploying\(\)[\s\S]*?readAvatarChoice\(\) === 'chan' && !prefersReducedMotion\(\)/);
+  assert.match(screen, /function loopNeeded\(\)[\s\S]*?globalThis\.document\?\.hidden[\s\S]*?return session\.isActive\(\) \|\| session\.isDeploying\(\);/);
   assert.match(screen, /addEventListener\('visibilitychange', onVisibility\)/);
   assert.match(screen, /media\?\.addEventListener\?\.\('change', onReduced\)/);
   assert.match(screen, /if \(globalThis\.document\?\.hidden\) \{[\s\S]*?cancelAnimationFrame\?\.\(view\.raf\)/);
@@ -472,16 +554,20 @@ test('Live wiring: Personalize entry and sheet, avatar prompt placement, hidden/
   assert.match(css, /\.live-avatar-canvas \{[^}]*image-rendering: pixelated/);
   assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb \{[^}]*width: 9rem[^}]*aspect-ratio: 72 \/ 88/);
   assert.doesNotMatch(css, /data-avatar="chan"[^{]*\{[^}]*width: 4\.5rem/);
-  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-module \{ padding: 4px 20px; \}/);
-  // The 117-chan effect reuses the orb rings behind the sprite and follows --lvl and theme colours.
+  // 117-chan has no CSS ring layer: her pixel floor ripple is drawn in the canvas; the module
+  // reserves the 92x97 art box around the 72x88 sprite cell.
   assert.match(css, /\.live-room\[data-avatar="chan"\] :is\(\.live-orb-core, \.live-orb-progress, \.live-orb-ripple\) \{ display: none; \}/);
-  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-ring \{[^}]*left: 50%; top: 50%; width: calc\(9rem \* 0\.72\); height: calc\(9rem \* 0\.72\); translate: -50% -50%; background: transparent;[^}]*transform: scale\(calc\(1\.16 \+ var\(--lvl\) \* 0\.4\)\)/);
-  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-ring\.outer \{[^}]*transform: scale\(calc\(1\.3 \+ var\(--lvl\) \* 0\.42\)\)[^}]*opacity: 0\.55/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-ring \{ display: none; \}/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-module \{[^}]*width: calc\(var\(--live-chan-width\) \* 92 \/ 72\);\s*height: calc\(var\(--live-chan-width\) \* 97 \/ 72\);\s*padding: 0/);
+  assert.match(css, /\.live-room:not\(\[data-avatar="chan"\]\)[^{]*\.live-orb-module \{[^}]*width: calc\(var\(--live-orb-size\) \* 1\.32\)/);
   assert.match(css, /\.live-room\[data-orb="hearing"\] \.live-orb-ring \{ border-color: var\(--color-badge-sand\); \}/);
   assert.match(css, /\.live-room\[data-orb="speaking"\] \.live-orb-ring \{ border-color: var\(--color-badge-mist\); \}/);
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-room\[data-avatar="chan"\] \.live-orb-ring \{[^}]*transition: none; transform: scale\(1\.16\)[^}]*opacity: calc\(0\.35 \+ var\(--lvl\) \* 0\.65\)/);
-  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-ring\.outer \{[^}]*transform: scale\(1\.32\)[^}]*opacity: 0\.55/);
   assert.doesNotMatch(css, /data-avatar="chan"[^{]*\.live-orb-ring[^{]*\{[^}]*filter:\s*blur/);
+  // Idle no longer spins the rAF loop for the 117 pixel sprite; only active calls loop.
+  assert.match(screen, /function loopNeeded\(\) \{[\s\S]*?return session\.isActive\(\) \|\| session\.isDeploying\(\);\s*\}/);
+  const loopBody = /function loopNeeded\(\) \{[\s\S]*?\n\}/.exec(screen)?.[0] || '';
+  assert.ok(loopBody, 'loopNeeded is defined');
+  assert.doesNotMatch(loopBody, /readAvatarChoice\(\) === 'chan'/);
   // A task card shares the stage: the 117 sprite keeps 2x and the status stays visible at every supported size.
   assert.match(css, /@media \(min-height: 701px\) \{[\s\S]*?\.live-room:has\(:is\(\.live-agent-run, \.live-confirm-card, \.live-deploy-card, \.live-agent-task\)\) \.live-overlay \{ flex: 1 1 0;/);
   assert.match(css, /@media \(max-height: 700px\) \{[\s\S]*?\.live-room\[data-avatar="chan"\]:has\(:is\(\.live-agent-run, \.live-confirm-card, \.live-deploy-card, \.live-agent-task\)\) \{ display: grid;/);
@@ -501,11 +587,19 @@ test('Live wiring: Personalize entry and sheet, avatar prompt placement, hidden/
   assert.match(stage, /dragCandidate = null;[\s\S]*?releasePointerCapture/);
 });
 
-test('renderer and demo enforce pixelated drawing', () => {
+test('renderer and demo enforce pixelated drawing and draw the pixel floor behind her', () => {
   const render = readFileSync(path.join(ui, 'js/avatar/render.js'), 'utf8');
   assert.match(render, /canvas\.style\.imageRendering = 'pixelated'/);
   assert.match(render, /ctx\.imageSmoothingEnabled = false/);
   assert.match(render, /layoutCanvas\(box\.width, box\.height, globalThis\.devicePixelRatio \|\| 1\)/);
+  assert.match(render, /function paintFloor\(ctx, pose, scale, lightBackground\)/);
+  assert.match(render, /PLATFORM_PIXELS\.fill/);
+  assert.match(render, /PLATFORM_PIXELS\.rim/);
+  assert.match(render, /RIPPLE_FRAME_PIXELS\[i\]/);
+  assert.match(render, /lightBackground \? RIPPLE\.lightColor : RIPPLE\.color/);
+  assert.match(render, /swayCurlPixels\(/);
+  assert.match(render, /paintFloor\(ctx, pose, scale, [^)]+\);\s*const cell = frameCanvas\(pose\.frame, pose\.sway/);
+  assert.doesNotMatch(render, /filter\s*=|blur\(/);
   const demoHtml = readFileSync(path.join(ui, 'avatar-demo/index.html'), 'utf8');
   const demoCss = readFileSync(path.join(ui, 'avatar-demo/demo.css'), 'utf8');
   assert.match(demoHtml, /type="module" src="\.\/demo\.js"/);

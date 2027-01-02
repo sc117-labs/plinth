@@ -7,6 +7,7 @@
 // number of device pixels for devicePixelRatio 1, 1.25, 1.5 and 2.
 
 import { CELL_W, CELL_H, hasFrame } from './sheet.js';
+import { ART_W, ART_H, RIPPLE, rippleFrameIndex } from './floor.js';
 
 export const AVATAR_MODES = Object.freeze([
   'idle', 'callStart', 'downloading', 'listening', 'speaking', 'search', 'thinking', 'work',
@@ -33,9 +34,12 @@ export const TIMING = Object.freeze({
   jumpMs: 110,
   dragMs: 170,
   landMs: 450,
+  swayMs: 180,
+  speakRippleMs: 1200,
+  listenRippleMs: 1500,
 });
 
-export const SPEAK_LEVEL = Object.freeze({ mouth: 0.06, wide: 0.45, bob: 0.7 });
+export const SPEAK_LEVEL = Object.freeze({ mouth: 0.06, wide: 0.45, loud: 0.7, bob: 0.7 });
 export const LISTEN_LEVEL = Object.freeze({ awake: 0.06, loud: 0.75, bob: 0.3, bobHigh: 0.65 });
 
 /** One fixed, still frame per state for prefers-reduced-motion. */
@@ -43,7 +47,7 @@ export const STATIC_FRAMES = Object.freeze({
   idle: 'idle',
   callStart: 'wave1',
   downloading: 'chip1',
-  listening: 'half',
+  listening: 'idle',
   speaking: 'talk1',
   search: 'lookL',
   thinking: 'think',
@@ -101,9 +105,31 @@ function sleepFrame(t) {
   return SLEEP_FRAMES[Math.floor(Math.max(0, finite(t, 0)) / TIMING.sleepMs) % SLEEP_FRAMES.length];
 }
 
-function fixedPose(mode, frame, dx = 0, dy = 0, still = false) {
+function fixedPose(mode, frame, dx = 0, dy = 0, still = false, extra = {}) {
   if (!hasFrame(frame)) throw new RangeError(`avatarPose produced unknown frame: ${frame}`);
-  return { mode, frame, dx: Math.trunc(finite(dx, 0)), dy: Math.trunc(finite(dy, 0)), still };
+  return {
+    mode,
+    frame,
+    dx: Math.trunc(finite(dx, 0)),
+    dy: Math.trunc(finite(dy, 0)),
+    still,
+    sway: Math.trunc(finite(extra.sway, 0)),
+    ripple: Array.isArray(extra.ripple) ? extra.ripple : [],
+    rippleStrength: Math.max(0, Math.min(1, finite(extra.rippleStrength, 0))),
+  };
+}
+
+function mouthFrame(level) {
+  if (level < SPEAK_LEVEL.mouth) return 'idle';
+  if (level < SPEAK_LEVEL.wide) return 'talk1';
+  return 'talk2';
+}
+
+/** Listening stands still and only blinks now and then (no looks or bob). */
+export function blinkFrame(t, seed = 117) {
+  const time = Math.max(0, finite(t, 0));
+  const s = finite(seed, 117) >>> 0;
+  return cycleWindow(time, TIMING.blinkCycle, TIMING.blinkJitter, TIMING.blinkDuration, s, 0x51f15e).active ? 'blink' : 'idle';
 }
 
 /**
@@ -124,6 +150,8 @@ export function avatarPose(input = {}) {
   const level = clamp01(input.level);
 
   if (input.reducedMotion) {
+    if (mode === 'speaking') return fixedPose(mode, mouthFrame(level), 0, 0, true);
+    if (mode === 'listening') return fixedPose(mode, 'idle', 0, 0, true);
     return fixedPose(mode, STATIC_FRAMES[mode], 0, 0, true);
   }
 
@@ -159,20 +187,22 @@ export function avatarPose(input = {}) {
     case 'land':
       return fixedPose(mode, t < TIMING.landMs ? 'drag4' : 'idle');
     case 'speaking': {
-      const frame = level < SPEAK_LEVEL.mouth ? 'idle' : level < SPEAK_LEVEL.wide ? 'talk1' : 'talk2';
-      const dy = level >= SPEAK_LEVEL.bob ? -1 : 0;
-      return fixedPose(mode, frame, 0, dy);
+      const frame = mouthFrame(level);
+      const sway = [-1, 0, 1, 0][Math.floor(t / TIMING.swayMs) % 4];
+      const i = rippleFrameIndex(t, TIMING.speakRippleMs, false);
+      const ripple = [i];
+      if (level >= SPEAK_LEVEL.loud) ripple.push((i + 3) % RIPPLE.frames);
+      return fixedPose(mode, frame, 0, frame === 'talk2' ? -1 : 0, false, { sway, ripple, rippleStrength: 1 });
     }
     case 'listening': {
-      if (level < LISTEN_LEVEL.awake) return fixedPose(mode, idleFrame(t, seed));
-      const frame = level >= LISTEN_LEVEL.loud ? 'lookUp' : 'half';
-      const dy = level >= LISTEN_LEVEL.bobHigh ? -2 : level >= LISTEN_LEVEL.bob ? -1 : 0;
-      return fixedPose(mode, frame, 0, dy);
+      const strength = clamp01(level);
+      const ripple = strength > 0 ? [rippleFrameIndex(t, TIMING.listenRippleMs, true)] : [];
+      return fixedPose(mode, blinkFrame(t, seed), 0, 0, false, { ripple, rippleStrength: strength });
     }
     case 'idle':
     default:
-      if (t >= LONG_IDLE_MS) return fixedPose('idle', sleepFrame(t - LONG_IDLE_MS));
-      return fixedPose('idle', idleFrame(t, seed));
+      // Idle stays still with only the platform: no running animation, so idle CPU stays near zero.
+      return fixedPose('idle', 'idle');
   }
 }
 
@@ -192,9 +222,15 @@ export function fitScale(availWidthCss, availHeightCss, dpr = 1, cellW = CELL_W,
 export function layoutCanvas(availWidthCss, availHeightCss, dpr = 1) {
   const ratio = finite(dpr, 1) > 0 ? finite(dpr, 1) : 1;
   const scale = fitScale(availWidthCss, availHeightCss, ratio);
-  const width = CELL_W * scale;
-  const height = CELL_H * scale;
-  return { scale, width, height, cssWidth: width / ratio, cssHeight: height / ratio, dpr: ratio };
+  // Scale still fits the 72x88 sprite cell in the box; the canvas art box adds room around it
+  // for the floor platform and the largest ripple so nothing is clipped.
+  const width = ART_W * scale;
+  const height = ART_H * scale;
+  return {
+    scale, width, height, cssWidth: width / ratio, cssHeight: height / ratio, dpr: ratio,
+    cellWidth: CELL_W * scale, cellHeight: CELL_H * scale,
+    cellCssWidth: (CELL_W * scale) / ratio, cellCssHeight: (CELL_H * scale) / ratio,
+  };
 }
 
 /**

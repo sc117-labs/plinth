@@ -14,7 +14,10 @@ import {
   noteAudioUnitSent,
   visibleTools,
 } from '../ui/js/live/protocol.js';
-import { splitCaptionGraphemes, captionCharOpacity } from '../ui/js/live/captions.js';
+import {
+  splitCaptionGraphemes, captionCharOpacity, captionRevealTiming, captionRevealOpacity, createCaptionView,
+  CAPTION_REVEAL_MS, CAPTION_REVEAL_TOTAL_MS,
+} from '../ui/js/live/captions.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const desktop = path.join(here, '..');
@@ -51,6 +54,24 @@ test('caption fade is progressive per character, reaches zero for old lines and 
   assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 0, overflow: 0, lineHeight: 30, active: true }), 0);
   assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 0.5, overflow: 0, lineHeight: 30, active: true }), 0.5);
   assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 0, overflow: 0, lineHeight: 30, active: true }), 1);
+});
+
+test('caption fade-in timing staggers small batches and keeps large chunks within about 400 ms', () => {
+  assert.deepEqual(captionRevealTiming(1), { duration: CAPTION_REVEAL_MS, stagger: 0 });
+  assert.deepEqual(captionRevealTiming(5), { duration: CAPTION_REVEAL_MS, stagger: 24 });
+  for (const n of [2, 10, 40, 200, 1000]) {
+    const { duration, stagger } = captionRevealTiming(n);
+    const total = duration + stagger * (n - 1);
+    assert.ok(stagger >= 0 && stagger <= 24, `stagger ${n}`);
+    assert.ok(total <= CAPTION_REVEAL_TOTAL_MS + 1e-9, `whole chunk ${n} visible within ~400ms (${total})`);
+    if (n <= 5) assert.ok(total >= CAPTION_REVEAL_MS, `small batches keep the base fade (${total})`);
+  }
+  assert.equal(captionRevealOpacity(0, 100, 260), 0);
+  assert.equal(captionRevealOpacity(100, 100, 260), 0);
+  assert.equal(captionRevealOpacity(180, 100, 260), 0.5);
+  assert.equal(captionRevealOpacity(260, 100, 260), 1);
+  assert.equal(captionRevealOpacity(999, 100, 260), 1);
+  assert.equal(captionRevealOpacity(50, -Infinity, -Infinity), 1);
 });
 
 test('tool chips belong to the turn that used them; running tools stay until they finish and the record keeps all tools', () => {
@@ -177,6 +198,162 @@ test('tool chips belong to the turn that used them; running tools stay until the
   assert.equal(state.transcript.at(-1).text, '请用中文回答');
 });
 
+function captionTestDom() {
+  const layout = { width: 640, lineHeight: 30.4, maxLines: 3, charsPerLine: 40 };
+  const doc = {};
+  const walk = (node, out = []) => { for (const child of node.childNodes || []) { if (child.nodeType === 1) { out.push(child); walk(child, out); } } return out; };
+  const isChar = (n) => n.nodeType === 1 && n.className.split(/\s+/).includes('live-caption-char');
+  const lineCount = (node) => Math.max(1, Math.ceil(walk(node).filter(isChar).length / layout.charsPerLine));
+  class E {
+    constructor(tag) {
+      this.nodeName = String(tag).toUpperCase();
+      this.nodeType = tag === '#fragment' ? 11 : 1;
+      this.ownerDocument = doc;
+      this.childNodes = [];
+      this.parentNode = null;
+      this._className = '';
+      this._text = '';
+      this.style = {};
+      this.attrs = new Map();
+    }
+    get className() { return this._className; }
+    set className(v) { this._className = String(v); }
+    get textContent() { return this.childNodes.length ? this.childNodes.map((c) => c.textContent).join('') : this._text; }
+    set textContent(v) { this._text = String(v); this.childNodes = []; }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n.nodeType === 11) { for (const c of n.childNodes.slice()) this.append(c); n.childNodes = []; continue; }
+        if (n.parentNode) n.remove();
+        n.parentNode = this;
+        this.childNodes.push(n);
+      }
+    }
+    insertBefore(n, before) {
+      if (n.nodeType === 11) { for (const c of n.childNodes.slice()) this.insertBefore(c, before); n.childNodes = []; return n; }
+      if (n.parentNode) n.remove();
+      const i = before ? this.childNodes.indexOf(before) : -1;
+      if (i < 0) this.childNodes.push(n); else this.childNodes.splice(i, 0, n);
+      n.parentNode = this;
+      return n;
+    }
+    replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); }
+    remove() { if (this.parentNode) { const i = this.parentNode.childNodes.indexOf(this); if (i >= 0) this.parentNode.childNodes.splice(i, 1); this.parentNode = null; } }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    get clientWidth() { return layout.width; }
+    get offsetHeight() { return this.nodeName === 'P' || this.className.includes('live-caption-track') ? lineCount(this) * layout.lineHeight : 0; }
+    getBoundingClientRect() {
+      if (this.className.includes('live-caption-track')) {
+        const h = lineCount(this) * layout.lineHeight;
+        return { top: 0, left: 0, width: layout.width, height: h, right: layout.width, bottom: h, x: 0, y: 0 };
+      }
+      if (isChar(this)) {
+        const chars = this.parentNode.childNodes.filter(isChar);
+        const idx = chars.indexOf(this);
+        const top = Math.floor(idx / layout.charsPerLine) * layout.lineHeight;
+        const left = (idx % layout.charsPerLine) * 14;
+        return { top, left, width: 14, height: 19, right: left + 14, bottom: top + 19, x: left, y: top };
+      }
+      return { top: 0, left: 0, width: layout.width, height: 0, right: layout.width, bottom: 0, x: 0, y: 0 };
+    }
+  }
+  doc.createElement = (tag) => new E(tag);
+  doc.createDocumentFragment = () => new E('#fragment');
+  doc.documentElement = {};
+  let outer = null;
+  const styleFor = (node) => {
+    if (node === outer) return { maxHeight: `${layout.lineHeight * layout.maxLines}px`, getPropertyValue: (n) => (n === '--live-caption-lines' ? String(layout.maxLines) : '') };
+    if (node?.nodeName === 'P') return { lineHeight: `${layout.lineHeight}px`, fontSize: '19px', getPropertyValue: (n) => (n === '--live-caption-lines' ? String(layout.maxLines) : '') };
+    return { getPropertyValue: () => '' };
+  };
+  doc.defaultView = { getComputedStyle: styleFor };
+  outer = new E('div');
+  outer.className = 'live-caption';
+  return {
+    el: outer, layout,
+    chars: () => walk(outer).filter(isChar),
+  };
+}
+
+test('caption fade-in only animates newly arrived characters and never replays existing ones', () => {
+  const oldRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = undefined;
+  try {
+    // Streaming: old character keeps its fade progress; only the appended character starts at 0.
+    {
+      const dom = captionTestDom();
+      const view = createCaptionView();
+      const spec = (text, more = {}) => ({ text, className: 'live-subtitle-text', caret: true, ...more });
+      view.update(dom.el, spec('hello'), { reducedMotion: false, now: 1000 });
+      const old = dom.chars();
+      assert.equal(old.length, 5);
+      assert.equal(old[0].style.opacity, '0');
+      view.update(dom.el, spec('hello!'), { reducedMotion: false, now: 1080 });
+      const after = dom.chars();
+      assert.equal(after.length, 6);
+      for (let i = 0; i < old.length; i += 1) assert.equal(after[i], old[i], 'existing spans are the same nodes');
+      assert.equal(after[0].style.opacity, '0.5', 'existing character continues its original fade instead of replaying');
+      assert.equal(after[5].style.opacity, '0', 'the new character starts its fade');
+      // Final transcript replacing a partial with a revised suffix keeps the common prefix untouched.
+      const view2 = createCaptionView();
+      const dom2 = captionTestDom();
+      view2.update(dom2.el, spec('hello x'), { reducedMotion: false, now: 1000 });
+      const before = dom2.chars();
+      view2.update(dom2.el, { text: 'hello y.', className: 'live-subtitle-text is-past', caret: false }, { reducedMotion: false, now: 1080 });
+      const revised = dom2.chars();
+      assert.equal(revised.length, 8);
+      for (let i = 0; i < 6; i += 1) assert.equal(revised[i], before[i], `common prefix char ${i} is kept`);
+      assert.equal(revised[0].style.opacity, '0.5', 'kept prefix does not restart its fade');
+      assert.equal(revised[6].style.opacity, '0', 'replaced suffix characters fade in as new');
+      // Same text with a class/caret change (final transcript equals the partial) changes nothing on the spans.
+      view2.update(dom2.el, { text: 'hello y.', className: 'live-subtitle-text is-past', caret: false }, { reducedMotion: false, now: 1200 });
+      const same = dom2.chars();
+      for (let i = 0; i < revised.length; i += 1) assert.equal(same[i], revised[i], 'class/caret update keeps spans');
+      assert.equal(same[0].style.opacity, '', 'a finished character is fully visible');
+    }
+    // Pruning old lines keeps the reveal state of the visible suffix; only the appended text fades in.
+    {
+      const dom = captionTestDom();
+      const view = createCaptionView();
+      const first = 'a'.repeat(150);
+      view.update(dom.el, { text: first, className: 'live-subtitle-text', caret: true }, { reducedMotion: false, now: 1000 });
+      view.update(dom.el, { text: first, className: 'live-subtitle-text', caret: true }, { reducedMotion: false, now: 2000 });
+      const before = dom.chars();
+      assert.ok(before.length < 150, 'old full lines were pruned from the DOM');
+      const kept = before.at(-1);
+      const next = `${first}${'b'.repeat(20)}`;
+      view.update(dom.el, { text: next, className: 'live-subtitle-text', caret: true }, { reducedMotion: false, now: 2050 });
+      const after = dom.chars();
+      assert.ok(after.includes(kept), 'a visible old span survives pruning');
+      assert.ok(Number(kept.style.opacity === '' ? 1 : kept.style.opacity) >= 0.999, 'retained old text does not reset to the fade-in start');
+      const newest = after.at(-1);
+      assert.equal(newest.style.opacity, '0', 'newly appended characters still fade in after a prune');
+    }
+    // Resize rebuilds layout from the full text but never replays the fade-in.
+    {
+      const dom = captionTestDom();
+      const view = createCaptionView();
+      const spec = { text: 'hello', className: 'live-subtitle-text', caret: true };
+      view.update(dom.el, spec, { reducedMotion: false, now: 1000 });
+      view.update(dom.el, spec, { reducedMotion: false, now: 2000 });
+      dom.layout.width = 320;
+      view.update(dom.el, spec, { reducedMotion: false, now: 2100 });
+      const spans = dom.chars();
+      assert.equal(spans.length, 5);
+      assert.ok(spans.every((s) => s.style.opacity === ''), 'no character replays its fade on resize');
+    }
+    // Reduced motion: text appears at once without any reveal opacity.
+    {
+      const dom = captionTestDom();
+      const view = createCaptionView();
+      view.update(dom.el, { text: 'hello', className: 'live-subtitle-text', caret: true }, { reducedMotion: true, now: 1000 });
+      assert.ok(dom.chars().every((s) => s.style.opacity === ''), 'reduced motion shows every character at once');
+    }
+  } finally {
+    if (oldRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = oldRaf;
+  }
+});
+
 test('Live page and CSS: no stage/caption scrollbar, accessible non-live captions, card scrolling and scrollbar style kept', () => {
   const screen = read('js/screens/live.js');
   const captions = read('js/live/captions.js');
@@ -213,14 +390,14 @@ test('Live page and CSS: no stage/caption scrollbar, accessible non-live caption
   assert.match(css, /\.live-orb-progress \{ inset: calc\(var\(--live-orb-size\) \* 0\.16\); width: auto; height: auto; \}/);
   assert.match(css, /\.live-orb-ripple \{ inset: calc\(var\(--live-orb-size\) \* 0\.30\); \}/);
   assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb \{ width: var\(--live-chan-width\); \}/);
-  assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb-ring \{ width: calc\(var\(--live-chan-width\) \* 0\.72\); height: calc\(var\(--live-chan-width\) \* 0\.72\); \}/);
   assert.match(css, /@media \(max-height: 900px\) \{[\s\S]*?--live-orb-size: clamp\(7rem, 19vmin, 12rem\)/);
   assert.match(css, /@media \(max-height: 770px\) \{[\s\S]*?\.live-room \{ --live-chan-width: 4\.5rem; \}/);
   assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room \{ --live-orb-size: 2\.625rem; --live-chan-width: 4\.5rem; \}/);
   assert.match(css, /grid-template-areas: "\. orb info \." "caption caption caption caption" "strip strip strip strip";/);
   // 117-chan at 400px keeps the 1x crisp sprite inside its ring and puts the chip beside the status line.
   assert.match(css, /grid-template-areas: "\. orb info strip \." "caption caption caption caption caption";/);
-  assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-orb-module \{ padding: 2px 10px; \}/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-ring \{ display: none; \}/);
+  assert.match(css, /\.live-room\[data-avatar="chan"\] \.live-orb-module \{[^}]*width: calc\(var\(--live-chan-width\) \* 92 \/ 72\);\s*height: calc\(var\(--live-chan-width\) \* 97 \/ 72\);\s*padding: 0/);
   assert.match(css, /\.live-room\[data-avatar="chan"\][^{]*\.live-type \{ display: flex; \}/);
   assert.match(css, /\.live-room\[data-setup="true"\][^{]*\.live-orb-module \{ display: none; \}/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-caption-track, \.live-caption-char, \.live-caption \.caret \{ transition: none !important; animation: none !important; \}/);
@@ -230,8 +407,15 @@ test('Live page and CSS: no stage/caption scrollbar, accessible non-live caption
   assert.match(captions, /createDocumentFragment/);
   assert.match(captions, /instant \|\| reduced/);
   assert.match(captions, /m\.lineIndex < lastLine/);
-  assert.match(captions, /raf && Math\.abs\(targetOverflow - prevTarget\) <= 0\.5/);
-  assert.match(captions, /function pruneHidden\(\)/);
+  assert.match(captions, /slideActive && Math\.abs\(targetOverflow - prevTarget\) <= 0\.5/);
+  assert.match(captions, /export const CAPTION_REVEAL_MS = 160;/);
+  assert.match(captions, /export const CAPTION_REVEAL_TOTAL_MS = 380;/);
+  assert.match(captions, /export function captionRevealTiming\(count\)/);
+  assert.match(captions, /function revealSchedule\(graphemes, reveal, start = nowMs\(\)\)/);
+  assert.match(captions, /preserve: true/);
+  assert.match(captions, /captionRevealOpacity\(now, m\.revealStart, m\.revealEnd\)/);
+  assert.match(captions, /only fade in the newly arrived suffix/);
+  assert.match(captions, /function pruneHidden\(/);
   assert.match(captions, /spans = spans\.slice\(cut\)/);
   assert.match(captions, /const active = overflowing \|\| value > 0\.5/);
   assert.match(screen, /const confirms = \$\('#live-cards', root\);[\s\S]*?paintAgentSettings\(root, call\.agents, call\.agentConnect\);[\s\S]*?view\.caption\?\.update\(caption, captionSpec\(state\)/);

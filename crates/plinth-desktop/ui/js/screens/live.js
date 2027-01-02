@@ -1002,9 +1002,8 @@ function paintOrb(root) {
 
 function loopNeeded() {
   if (!view || globalThis.document?.hidden || typeof globalThis.requestAnimationFrame !== 'function') return false;
-  // A call still needs its status/level updates even with a still avatar; idle pixel art animates.
-  if (session.isActive() || session.isDeploying()) return true;
-  return readAvatarChoice() === 'chan' && !prefersReducedMotion();
+  // A call needs its status/level updates; idle is a still sprite with only the platform, so no loop runs.
+  return session.isActive() || session.isDeploying();
 }
 
 function ensureLoop() {
