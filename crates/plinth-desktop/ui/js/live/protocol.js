@@ -85,6 +85,7 @@ export function initialState() {
     turnHasReply: false,
     toolFollowup: false,
     speechActive: false,
+    freshSpeech: false,
     confirms: [],
     downloadProgress: {},
     bargeCount: 0,
@@ -134,6 +135,7 @@ function findTool(state, id) {
 export function startUserTurn(state) {
   state.turn = (Number(state.turn) || 0) + 1;
   state.toolFollowup = false;
+  state.freshSpeech = false;
   return state.turn;
 }
 
@@ -198,6 +200,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.turnHasReply = false;
     state.toolFollowup = false;
     state.speechActive = false;
+    state.freshSpeech = false;
     state.transcript = [];
     state.userPartial = '';
     state.currentText = '';
@@ -258,6 +261,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.turnHasReply = false;
     state.toolFollowup = false;
     state.speechActive = false;
+    state.freshSpeech = false;
     state.confirms = [];
     state.contextNotice = { kind: 'renewed', summary: typeof event.summary === 'string' ? event.summary : '', at: now };
     return state;
@@ -315,6 +319,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.awaitingFirstAudio = false;
     // The next reply or transcript is a new user turn after the interrupted answer.
     state.awaitingUser = true;
+    state.freshSpeech = true;
     return state;
   }
   if (type === 'response.tool_call.begin') {
@@ -388,23 +393,25 @@ export function reduceLiveEvent(state, event, meta = {}) {
     if (event.role === 'user' || !event.role) {
       if (event.final) {
         // A late final belongs to the utterance already open (from a partial or from a reply
-        // that started before the asynchronous ASR final); only a final seen while no utterance
-        // is open and no reply has taken the turn can start a new turn by itself.
+        // that started before the asynchronous ASR final); only a fresh speech onset, or a final
+        // seen while no utterance is open and no reply has taken the turn, starts a new turn.
         const hadOpen = !!state.userTurnOpen;
+        const fresh = !!state.freshSpeech;
         state.userPartial = '';
         state.userTurnOpen = false;
         if (text) {
-          if (!hadOpen && (state.awaitingUser || !state.turnHasReply)) {
+          if (fresh || (!hadOpen && (state.awaitingUser || !state.turnHasReply))) {
             startUserTurn(state);
             state.awaitingUser = false;
             state.turnHasReply = false;
           }
+          state.freshSpeech = false;
           pushTranscript(state, text, false, null, { kind: 'user', user: true });
         }
       } else {
-        // A partial arriving after the assistant already replied in the open turn is the user
-        // speaking the next turn (barge-in); ordinary partial growth stays in the same turn.
-        if (text && (!state.userTurnOpen || state.turnHasReply)) {
+        // A delayed partial for the still-open utterance stays in the same turn; only a new speech
+        // onset (audio VAD/barge-in) or a closed utterance starts another turn.
+        if (text && (!state.userTurnOpen || state.freshSpeech)) {
           startUserTurn(state);
           state.awaitingUser = false;
           state.turnHasReply = false;
@@ -479,10 +486,12 @@ export function noteAudioUnitSent(state, atMs, hasSpeech) {
     state.lastSpeechSentAt = atMs;
     state.awaitingFirstAudio = true;
     state.firstAudioMs = null;
-    if (!state.speechActive && state.toolFollowup) {
-      // A fresh spoken utterance after a tool result starts a new turn, not a continuation.
+    if (!state.speechActive) {
+      // A fresh spoken onset is what marks a genuinely new utterance, not the assistant having
+      // replied: delayed ASR partials of an old utterance must stay in the open turn.
+      state.freshSpeech = true;
+      if (state.toolFollowup || state.turnHasReply) state.awaitingUser = true;
       state.toolFollowup = false;
-      state.awaitingUser = true;
     }
   }
   state.speechActive = !!hasSpeech;

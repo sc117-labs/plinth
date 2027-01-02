@@ -84,7 +84,8 @@ test('tool chips belong to the turn that used them; running tools stay until the
   assert.equal(visibleTools(state).length, 1);
   assert.equal(visibleTools(state)[0].status, 'error');
 
-  // The next user turn (speech partial) hides the finished tool chip, not the record.
+  // The next user turn (new speech onset then partial) hides the finished tool chip, not the record.
+  noteAudioUnitSent(state, 590, true);
   reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: false, text: '下一个问题' }, { now: 6 });
   assert.equal(visibleTools(state).length, 0, 'old finished tool chip leaves when the next user turn starts');
   assert.equal(state.tools.length, 1, 'the tool stays in the call record for 记录');
@@ -137,7 +138,29 @@ test('tool chips belong to the turn that used them; running tools stay until the
     assert.equal(late.tools.length, 1);
   }
 
-  // Backend ordering for a short spoken request with no ASR partial: reply starts -> tool begins ->
+  // Backend ordering: partial -> spoken delta -> tool begin -> delayed partial of the SAME utterance
+  // -> final -> tool result. The delayed partial must stay in the open turn, not hide the chip.
+  {
+    const delayed = initialState();
+    reduceLiveEvent(delayed, { type: 'live.started', input_mode: 'omni' }, { now: 1 });
+    reduceLiveEvent(delayed, { type: 'live.transcript', role: 'user', final: false, text: '帮我' }, { now: 2 });
+    const turnBefore = delayed.turn;
+    reduceLiveEvent(delayed, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '好的' }] }, { now: 3 });
+    reduceLiveEvent(delayed, { type: 'response.tool_call.begin', tool_call_id: 'delayed-tool' }, { now: 4 });
+    reduceLiveEvent(delayed, { type: 'response.tool_call.done', tool_call_id: 'delayed-tool', call: { name: 'web_search' } }, { now: 5 });
+    reduceLiveEvent(delayed, { type: 'live.transcript', role: 'user', final: false, text: '帮我查一下' }, { now: 6 });
+    assert.equal(delayed.turn, turnBefore, 'a delayed partial of the open utterance does not start a new turn');
+    reduceLiveEvent(delayed, { type: 'live.transcript', role: 'user', final: true, text: '帮我查一下' }, { now: 7 });
+    assert.equal(delayed.turn, turnBefore, 'the final of the same utterance stays in the same turn');
+    reduceLiveEvent(delayed, { type: 'live.tool.result', tool_call_id: 'delayed-tool', name: 'web_search', ok: true, summary: { status: 'ok' } }, { now: 8 });
+    assert.deepEqual(visibleTools(delayed).map((t) => t.id), ['delayed-tool'], 'the completed chip stays visible after a delayed partial and final');
+    // New speech onset + partial still starts the next turn and hides it.
+    noteAudioUnitSent(delayed, 850, true);
+    reduceLiveEvent(delayed, { type: 'live.transcript', role: 'user', final: false, text: '新问题' }, { now: 9 });
+    assert.equal(visibleTools(delayed).length, 0);
+  }
+
+  // Backend ordering for a short spoken request with no ASR partial: reply starts -> tool begins ->  // Backend ordering for a short spoken request with no ASR partial: reply starts -> tool begins ->
   // final-only user transcript arrives late. The tool belongs to that same turn and stays visible
   // after its result; the next utterance (even another final-only one) starts a new turn.
   {

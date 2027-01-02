@@ -389,6 +389,7 @@ for (const [label, lang, theme] of DISPLAYS) {
     await startCall(page, LONG_CAPTION);
     let g = await geometry(page);
     check('turn chips: failed tool chip shows during its own turn', g.chips.length === 1 && g.stripText.includes('联网搜索'));
+    await emit(page, { type: 'live.barge_in' });
     await emit(page, { type: 'live.transcript', role: 'user', final: false, text: '下一个问题' });
     await page.waitForTimeout(120);
     g = await geometry(page);
