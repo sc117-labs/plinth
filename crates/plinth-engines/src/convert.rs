@@ -177,6 +177,33 @@ fn write_cap_reached(written: u64, cap: u64) -> Error {
     )
 }
 
+/// A cap refusal from the pre-check that runs before the work folder is created or locked. Unlike a mid-run stop, no
+/// program was started and no folder was removed; `retained` names an existing folder that was left in place (it may
+/// belong to another running conversion or an earlier stopped run).
+fn write_cap_precheck_reached(written: u64, cap: u64, retained: Option<&Path>) -> Error {
+    let mut params = serde_json::Map::new();
+    params.insert("written".into(), written.into());
+    params.insert("cap".into(), cap.into());
+    params.insert("precheck".into(), true.into());
+    let message = match retained {
+        Some(folder) => {
+            params.insert("retained_folder".into(), folder.display().to_string().into());
+            format!(
+                "The conversion was not started: {} already holds {:.2} GB, over the {:.2} GB cap. Plinth left that folder in place (it may belong to another running conversion or an earlier stopped run); nothing was changed.",
+                folder.display(),
+                written as f64 / 1e9,
+                cap as f64 / 1e9
+            )
+        }
+        None => format!(
+            "The conversion was refused before it started: it would write {:.2} GB, over the {:.2} GB cap. Nothing was written.",
+            written as f64 / 1e9,
+            cap as f64 / 1e9
+        ),
+    };
+    Error::refused(plinth_core::msg::Code::ConvertWriteCapReached, message, params)
+}
+
 /// The drive's free space cannot be read: the reserve cannot be kept by a run that does not know it.
 fn free_space_unreadable(dir: &Path) -> Error {
     let mut params = serde_json::Map::new();
@@ -1218,8 +1245,13 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
     let todo = if reopen { job.todo_after_reopen() } else if partial_owned { job.todo_bytes(&partial) } else { job.total_bytes() };
     if let Some(cap) = limits.cap {
         if existing > cap || (job.write_exact && existing.saturating_add(todo) > cap) {
-            // the sizes are exact, or the folder is full already: refused before a program starts or a file is hashed
-            return Err(write_cap_reached(existing.saturating_add(if job.write_exact { todo } else { 0 }), cap));
+            // the sizes are exact, or the folder is full already: refused before a program starts or a file is hashed.
+            // No converter is running under this call and no lock is held, so never delete anything here; name the
+            // existing folder that is left in place when there is one.
+            let existing_path = if reopen { Some(final_dir.as_path()) } else if partial_owned { Some(partial.as_path()) } else { None };
+            let retained = existing_path.filter(|p| existing > 0 && p.exists());
+            let written = existing.saturating_add(if job.write_exact { todo } else { 0 });
+            return Err(write_cap_precheck_reached(written, cap, retained));
         }
     }
     if let Some(b) = budget {
@@ -1989,6 +2021,49 @@ mod tests {
         let e = run_capped_hard_ceiling(&lib, &existing, &NoProgress, Some(100_000)).unwrap_err();
         assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
         assert!(partial.join("a.bin").is_file() && marker(&partial, "first").is_file(), "a pre-check before the lock never deletes existing work");
+    }
+
+    #[test]
+    fn a_cap_precheck_reports_that_nothing_was_started_and_names_a_retained_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let noop = |out: &'static str| Step {
+            name: "noop",
+            label: "native noop".into(),
+            program: PathBuf::new(),
+            args: vec![],
+            env: vec![],
+            est_bytes: 10,
+            outputs: vec![out],
+            accept: Accept::ExitZero,
+            script: None,
+            native: Some(NativeStep::new(|_ctx| Ok("done".into()))),
+        };
+        // Exact estimate above the cap with no folder: refused before anything is created.
+        let mut exact = job(vec![noop("out.bin")], vec!["out.bin"]);
+        exact.write_exact = true;
+        exact.steps[0].est_bytes = 2_000;
+        let e = run_with_limits(&lib, &exact, &NoProgress, None, &WriteLimits::capped(1_000).with_reserve(0)).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
+        let c = e.coded();
+        assert_eq!(c.params["precheck"], true);
+        assert!(c.params.get("retained_folder").is_none());
+        assert!(e.to_string().contains("refused before it started"), "{e}");
+        assert!(!exact.partial_dir(&lib).unwrap().exists());
+
+        // An existing marked folder over the cap: pre-check leaves it untouched and names it.
+        let existing = job(vec![noop("out.bin")], vec!["out.bin"]);
+        let partial = existing.partial_dir(&lib).unwrap();
+        std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        create_owned_partial(&partial).unwrap();
+        std::fs::write(partial.join("big.bin"), vec![0u8; 500]).unwrap();
+        let e = run_with_limits(&lib, &existing, &NoProgress, None, &WriteLimits::capped(100).with_reserve(0)).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
+        let c = e.coded();
+        assert_eq!(c.params["precheck"], true);
+        assert_eq!(c.params["retained_folder"], partial.display().to_string());
+        assert!(e.to_string().contains("was not started") && e.to_string().contains("left that folder in place"), "{e}");
+        assert!(partial.join("big.bin").is_file(), "the existing folder is left in place");
     }
 
     #[test]

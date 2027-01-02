@@ -572,6 +572,39 @@ impl PolyStrataAdapter {
     }
 }
 
+/// The user-facing sentence for a hard-ceiling cap refusal of the automatic PolyStrata tokenizer. Returns `None` for
+/// errors that are not `ConvertWriteCapReached` (so ordinary converter failures keep their own message). Distinguishes
+/// a pre-check refusal (nothing started, an existing folder may be retained), a mid-run stop whose cleanup failed (folder
+/// named and left in place), and a mid-run hard-ceiling stop whose marked folder was removed under the conversion lock.
+fn hard_tokenizer_limit_message(model_name: &str, cap: u64, hard: u64, e: &Error) -> Option<String> {
+    let params = match e {
+        Error::Refused { code: plinth_core::msg::Code::ConvertWriteCapReached, params, .. } => params,
+        _ => return None,
+    };
+    let written = params.get("written").and_then(|v| v.as_u64()).unwrap_or(cap);
+    let written_mib = written as f64 / (1024.0 * 1024.0);
+    let hard_mib = hard >> 20;
+    if params.get("precheck").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if let Some(folder) = params.get("retained_folder").and_then(|v| v.as_str()) {
+            return Some(format!(
+                "The PolyStrata tokenizer for {model_name} has an unfinished work folder {folder} holding {written_mib:.1} MiB, above the {hard_mib} MiB hard limit for automatic tokenizer preparation. Nothing was converted and that folder was left in place (it may belong to another running conversion or an earlier stopped run); existing tokenizer files and the model were left unchanged."
+            ));
+        }
+        return Some(format!(
+            "The PolyStrata tokenizer for {model_name} was refused before it started: it would write {written_mib:.1} MiB, above the {hard_mib} MiB hard limit for automatic tokenizer preparation. Nothing was written; existing tokenizer files and the model were left unchanged."
+        ));
+    }
+    if let Some(why) = params.get("cleanup_failed").and_then(|v| v.as_str()) {
+        let folder = params.get("unfinished_folder").and_then(|v| v.as_str()).unwrap_or("the work folder");
+        return Some(format!(
+            "The PolyStrata tokenizer for {model_name} wrote {written_mib:.1} MiB, above the {hard_mib} MiB hard limit for automatic tokenizer preparation. The converter was stopped, but the unfinished work folder {folder} could not be removed ({why}); it was left in place. Existing tokenizer files and the model were left unchanged."
+        ));
+    }
+    Some(format!(
+        "The PolyStrata tokenizer for {model_name} wrote {written_mib:.1} MiB, above the {hard_mib} MiB hard limit for automatic tokenizer preparation. The converter was stopped, its unfinished folder was removed, and existing tokenizer files and the model were left unchanged."
+    ))
+}
+
 /// The folder (one level in or two) that holds `tokenizer.json`.
 fn resolve_tokenizer(dir: &Path) -> Option<PathBuf> {
     [dir.join("tokenizer").join("tokenizer"), dir.join("tokenizer")].into_iter().find(|p| p.join("tokenizer.json").is_file())
@@ -1056,29 +1089,10 @@ impl EngineAdapter for PolyStrataAdapter {
                 convert::run_capped(&self.library, &job, sink, Some(cap))
             };
             if let Err(e) = result {
-                if hard_ceiling && matches!(&e, Error::Refused { code: plinth_core::msg::Code::ConvertWriteCapReached, .. }) {
-                    // The converter crossed the hard automatic ceiling. The executor removed Plinth's marked unfinished
-                    // work folder while holding the conversion lock (never another run's folder and never an existing
-                    // finished tokenizer folder); report a cleanup failure honestly instead of claiming removal.
-                    let params = match &e {
-                        Error::Refused { params, .. } => params,
-                        _ => unreachable!("checked above"),
-                    };
-                    let written = params.get("written").and_then(|v| v.as_u64()).unwrap_or(cap);
-                    let written_mib = written as f64 / (1024.0 * 1024.0);
-                    if let Some(why) = params.get("cleanup_failed").and_then(|v| v.as_str()) {
-                        let folder = params.get("unfinished_folder").and_then(|v| v.as_str()).unwrap_or("the work folder");
-                        return Err(Error::Unsupported(format!(
-                            "The PolyStrata tokenizer for {} wrote {written_mib:.1} MiB, above the {} MiB hard limit for automatic tokenizer preparation. The converter was stopped, but the unfinished work folder {folder} could not be removed ({why}); it was left in place. Existing tokenizer files and the model were left unchanged.",
-                            plan.model.name,
-                            hard >> 20
-                        )));
+                if hard_ceiling {
+                    if let Some(message) = hard_tokenizer_limit_message(&plan.model.name, cap, hard, &e) {
+                        return Err(Error::Unsupported(message));
                     }
-                    return Err(Error::Unsupported(format!(
-                        "The PolyStrata tokenizer for {} wrote {written_mib:.1} MiB, above the {} MiB hard limit for automatic tokenizer preparation. The converter was stopped, its unfinished folder was removed, and existing tokenizer files and the model were left unchanged.",
-                        plan.model.name,
-                        hard >> 20
-                    )));
                 }
                 return Err(e);
             }
@@ -2091,5 +2105,34 @@ mod tests {
         assert!(dirs.contains(&rocm), "the run config gives the control server the package's rocm/bin: {dirs:?}");
         assert!(!dirs.iter().any(|d| d.starts_with(&outside)), "a lib_dir outside the package is never written into the run config: {dirs:?}");
         assert_eq!(dirs, crate::engine_build::dll_search_dirs(&prepared.build), "the run config carries dll_search_dirs exactly");
+    }
+
+    #[test]
+    fn hard_tokenizer_limit_messages_distinguish_precheck_cleanup_failure_and_removal() {
+        let refused = |params: serde_json::Map<String, Value>| Error::Refused {
+            code: plinth_core::msg::Code::ConvertWriteCapReached,
+            message: "cap".into(),
+            params,
+        };
+        let mut base = serde_json::Map::new();
+        base.insert("written".into(), (130u64 << 20).into());
+        let mut precheck_retained = base.clone();
+        precheck_retained.insert("precheck".into(), true.into());
+        precheck_retained.insert("retained_folder".into(), "C:/lib/derived/polystrata/tokenizer-x.partial".into());
+        let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(precheck_retained)).unwrap();
+        assert!(message.contains("unfinished work folder") && message.contains("left in place") && message.contains("128 MiB"), "{message}");
+        assert!(!message.contains("was stopped") && !message.contains("its unfinished folder was removed"), "{message}");
+        let mut precheck_none = base.clone();
+        precheck_none.insert("precheck".into(), true.into());
+        let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(precheck_none)).unwrap();
+        assert!(message.contains("refused before it started") && message.contains("Nothing was written"), "{message}");
+        let mut cleanup_failed = base.clone();
+        cleanup_failed.insert("cleanup_failed".into(), "access denied".into());
+        cleanup_failed.insert("unfinished_folder".into(), "/tmp/work.partial".into());
+        let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(cleanup_failed)).unwrap();
+        assert!(message.contains("could not be removed (access denied)") && message.contains("/tmp/work.partial") && message.contains("left in place"), "{message}");
+        let message = hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &refused(base)).unwrap();
+        assert!(message.contains("unfinished folder was removed") && message.contains("left unchanged"), "{message}");
+        assert!(hard_tokenizer_limit_message("m.gguf", 128 << 20, 128 << 20, &Error::Cancelled).is_none());
     }
 }
