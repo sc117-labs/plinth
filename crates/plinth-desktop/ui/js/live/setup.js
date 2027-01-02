@@ -96,7 +96,8 @@ export function setupView({ status, task: liveTask = null, tier = '', busy = fal
   let modelExact = s?.model ? s.model.exact !== false && !s.model.approx : true;
   if (s?.model?.needed && tierChoice) {
     const companionsBytes = Number(s.model.companions_bytes) || 0;
-    modelBytes = (s.model.main_present ? 0 : Number(tierChoice.bytes) || 0) + companionsBytes;
+    const mainReused = !!s.model.main_present && s.model.main_tier === tierChoice.id;
+    modelBytes = (mainReused ? 0 : Number(tierChoice.bytes) || 0) + companionsBytes;
     modelExact = !!tierChoice.exact && s.model.approx !== true;
   }
 

@@ -521,6 +521,21 @@ pub fn summary(
     let variant = engine::selected_model_variant(app);
     let variant_matches = model_status["variant"].as_str().map(|v| v == variant.id()).unwrap_or(true);
     let main_present = variant_matches && model_status["file"].as_str().is_some_and(|s| !s.is_empty());
+    let main_tier = if main_present {
+        model_status["file"].as_str().and_then(|name| {
+            engine::FIT_TIERS
+                .iter()
+                .find(|t| {
+                    name.eq_ignore_ascii_case(variant.tier_file(t))
+                        || (variant == engine::ModelVariant::Original
+                            && name.eq_ignore_ascii_case(engine::LEGACY_FIT_MODEL_FILE)
+                            && t.id == "Q4_K_S")
+                })
+                .map(|t| t.id)
+        })
+    } else {
+        None
+    };
     let (model_bytes, model_main_bytes, model_companions_bytes, model_approx) = if !model_needed {
         (0, 0, 0, false)
     } else {
@@ -597,6 +612,7 @@ pub fn summary(
             "tier": tier.id,
             "variant": variant.id(),
             "main_present": main_present,
+            "main_tier": main_tier,
         },
         "pi": {
             "needed": pi_needed,
@@ -2025,6 +2041,7 @@ mod tests {
         assert_eq!(st["model"]["file_variant"], Value::Null);
         assert_eq!(st["model"]["missing"], json!([engine::ABLITERATED_FIT_MODEL_FILE]));
         assert_eq!(st["setup"]["model"]["main_present"], false);
+        assert_eq!(st["setup"]["model"]["main_tier"], Value::Null);
         assert_eq!(st["setup"]["model"]["companions_bytes"], 0, "all nine original F16 companions are reusable");
         assert_eq!(st["setup"]["model"]["bytes"], 18_391_250_208u64, "only the missing abliterated main is left");
 
@@ -2102,6 +2119,7 @@ mod tests {
         let st = status(&app).await;
         assert_eq!(st["model"]["installed"], true);
         assert_eq!(st["model"]["file"], engine::FIT_MODEL_FILE);
+        assert_eq!(st["setup"]["model"]["main_tier"], "Q4_K_S");
         assert_eq!(st["setup"]["model"]["bytes"], 0);
 
         engine::remember_selected_model_variant(&app, engine::ModelVariant::Abliterated);

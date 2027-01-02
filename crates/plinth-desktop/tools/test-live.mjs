@@ -1417,9 +1417,12 @@ test('one-click setup: one primary button, one size line, one progress view, can
       exact: false,
       approx: true,
       main_present: true,
+      main_tier: 'Q4_K_S',
     };
     const companionsOnly = setupPanelHtml(setupView({ status: mainReused, tier: '' }));
     assert.match(companionsOnly, /Model ~3\.5 GB/);
+    assert.match(setupPanelHtml(setupView({ status: mainReused, tier: 'Q4_K_S' })), /Model ~3\.5 GB/);
+    assert.match(setupPanelHtml(setupView({ status: mainReused, tier: 'Q3_K_M' })), /Model ~19\.0 GB/);
 
     // Reuse: an installed engine/model and a compatible local Pi are left out of the line.
     const reused = setupStatus();
