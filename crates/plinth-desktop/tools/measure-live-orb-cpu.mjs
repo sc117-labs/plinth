@@ -35,11 +35,15 @@ const TYPES = {
 };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
-  const rel = decodeURIComponent(url.pathname).slice(1) || 'index.html';
-  const file = Object.hasOwn(VENDOR, rel) ? path.join(design, VENDOR[rel]) : path.join(ui, rel);
+  let rel;
+  try { rel = decodeURIComponent(url.pathname).slice(1) || 'index.html'; } catch { res.writeHead(400); res.end('bad path'); return; }
+  const mapped = Object.hasOwn(VENDOR, rel) ? path.join(design, VENDOR[rel]) : path.resolve(ui, rel);
+  const allowed = Object.hasOwn(VENDOR, rel)
+    || mapped === ui || mapped.startsWith(`${ui}${path.sep}`);
+  if (!allowed) { res.writeHead(403); res.end('forbidden'); return; }
   try {
-    const body = readFileSync(file);
-    res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' });
+    const body = readFileSync(mapped);
+    res.writeHead(200, { 'content-type': TYPES[path.extname(mapped)] || 'application/octet-stream' });
     res.end(body);
   } catch { res.writeHead(404); res.end('not found'); }
 });
@@ -194,8 +198,9 @@ try {
 
   // Hidden window: visibilitychange pauses every CSS animation; no GPU work should remain.
   await page.evaluate(() => {
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    window.__forceHidden = true;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__forceHidden === true });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (window.__forceHidden === true ? 'hidden' : 'visible') });
     document.dispatchEvent(new Event('visibilitychange'));
   });
   const paused = await page.evaluate(() => ({
@@ -205,6 +210,17 @@ try {
   await page.waitForTimeout(300);
   const hidden = await measure(edge.pid, 'hidden (paused)');
   console.log('hidden pause:', JSON.stringify(paused));
+  // Visible again: the same visibilitychange handler must remove the pause and resume every orb animation.
+  await page.evaluate(() => {
+    window.__forceHidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(500);
+  const resumed = await page.evaluate(() => ({
+    stagePaused: document.querySelector('#live-stage')?.classList.contains('is-paused') || false,
+    plays: document.getAnimations().map((a) => `${a.animationName}:${a.playState}`),
+  }));
+  console.log('visible again:', JSON.stringify(resumed));
   const beforeTotal = median(before.map((x) => x.total));
   const afterTotal = median(after.map((x) => x.total));
   const beforeGpu = median(before.map((x) => x.gpu));
@@ -213,6 +229,7 @@ try {
   console.log(`median stepped: total ${afterTotal.toFixed(1)}%, gpu ${afterGpu.toFixed(1)}%`);
   const ok = offLive.liveStage === false && offLive.liveAnims === 0
     && paused.stagePaused && paused.plays.length > 0 && paused.plays.every((p) => p.endsWith(':paused'))
+    && resumed.stagePaused === false && resumed.plays.length > 0 && resumed.plays.every((p) => p.endsWith(':running'))
     && afterGpu < beforeGpu * 0.5 && hidden.gpu < 1.5;
   console.log(ok ? 'PASS' : 'FAIL');
   if (!ok) process.exitCode = 1;
