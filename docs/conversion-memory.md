@@ -110,7 +110,13 @@ A person can start it again; nothing is retried without limits.
 
 Plinth starts no conversion by itself: `run`, `serve`, `quickstart` and a restart after an engine update never convert. The single exception is **PolyStrata's tokenizer**: about 14 MB, a few seconds, made from the model's own GGUF
 header by the PolyStrata tokenizer converter into the library. PolyStrata makes it again at the first start after an update
-changes the control bundle. It goes through the same launcher and limits as any other step.
+changes the control bundle. It goes through the same launcher and limits as any other step. Its input and output are also
+bounded (#863): before starting the converter Plinth checks the first GGUF header read-only (at most 64 MiB metadata in
+total, 16 MiB for one string, 1,000,000 `tokenizer.ggml.tokens` entries, 2,000,000 `tokenizer.ggml.merges` entries and
+2,000,000 entries for any other array) and refuses an oversized/abnormal input without writing; the work/output folder is
+held to a hard 128 MiB ceiling (a user-approved cap may only be smaller), and crossing it stops the converter and removes
+only Plinth's marked unfinished folder, leaving existing tokenizer folders and the GGUF file unchanged. Unknown tokenizer
+rules are still refused by the pinned converter itself, and Plinth never edits GGUF tokenizer tags.
 
 The tokenizer of a Strata **native pack** (`.strata`) is not part of that exception. It is a conversion like the others (job
 `native-tokenizer`): the plan lists it as a conversion that needs approval (an upper bound of about three times the tokenizer files

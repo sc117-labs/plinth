@@ -452,6 +452,26 @@ fn partial_is_owned(partial: &Path) -> bool {
     std::fs::read(&marker).is_ok_and(|bytes| bytes == WORK_MARKER_TEXT)
 }
 
+/// Removes the unfinished work folder of a conversion that was refused at a hard limit, when (and only when) it is
+/// Plinth's own marked `.partial` folder. A folder that is not marked as Plinth's, a link, or a finished folder is
+/// left untouched; empty parent directories left behind by this run are removed too. Never touches the final
+/// `derived` folder of any job.
+pub fn discard_owned_partial(lib: &Library, job: &Job) -> Result<()> {
+    let partial = job.partial_dir(lib)?;
+    if partial_is_owned(&partial) {
+        std::fs::remove_dir_all(&partial).at(&partial)?;
+    }
+    // `derived/polystrata` (or the engine's derived parent) is created before the work folder; remove it only when empty.
+    // An unmarked folder or a link at `partial` keeps its parent non-empty, so `remove_dir` refuses without touching it.
+    if let Some(parent) = partial.parent() {
+        let _ = std::fs::remove_dir(parent);
+        if let Some(root) = parent.parent().filter(|p| p.file_name().is_some_and(|n| n == "derived")) {
+            let _ = std::fs::remove_dir(root);
+        }
+    }
+    Ok(())
+}
+
 fn write_work_marker(partial: &Path) -> Result<()> {
     if partial_is_owned(partial) {
         return Ok(());

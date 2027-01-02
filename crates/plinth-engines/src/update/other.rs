@@ -1652,6 +1652,12 @@ impl Updater {
 
     /// PolyStrata already on the target release (for example an engine updated by an older Plinth that kept the old
     /// `461eeedf` Control) but whose recorded Control folder is not the target release's verified pair.
+    ///
+    /// This checks only the active build (`builds.first()`): Control repair is per active build, so a non-active build
+    /// (for example the build a pinned instance resolves) keeps its own recorded `control_dir`, engine.json, manifest and
+    /// Control folder untouched. Rolling back to it therefore returns its original Control, and updating again reuses the
+    /// already repaired same-release build without a download. See `repair_poly_control` and the #863 regression in
+    /// `tests/engine_update.rs`.
     fn poly_needs_control_repair(&self, current: &InstalledBuild, t: &EngineTarget) -> bool {
         t.engine == EngineId::Polystrata
             && current.mode == InstallMode::Downloaded
@@ -3211,6 +3217,12 @@ impl Updater {
     /// the destination lock.
     /// The engine folder, the old Control folder and the previous build are kept; a failed repair leaves the old
     /// records and Control untouched and removes only this repair's own private generation.
+    ///
+    /// Only `current` (the active build) is rewritten. No other installed build's engine.json, manifest or Control
+    /// reference is changed, so a pinned non-active build resolves its own recorded Control; rollback chooses the
+    /// previous build and its original Control, and a later update reuses this repaired build and its verified Control
+    /// without downloading it again. The window/instance-level staged repair snapshots and restores these same records;
+    /// this function never walks or migrates other build folders.
     fn repair_poly_control(&self, current: &InstalledBuild, t: &EngineTarget, opts: &UpdateOptions, sink: &dyn Progress, t0: Instant) -> Result<UpdateReport> {
         let fail = |f: OFail, log: Option<PathBuf>| self.failed_other(current, Some(t), f, t0, log);
         if current.mode != InstallMode::Downloaded || !current.root.starts_with(self.lib.engines_dir(EngineId::Polystrata)) {

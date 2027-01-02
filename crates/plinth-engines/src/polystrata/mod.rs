@@ -30,6 +30,12 @@ use crate::supervisor::free_port;
 use crate::types::*;
 
 pub mod bridge;
+mod tokenizer_limits;
+
+pub use tokenizer_limits::{
+    tokenizer_output_cap, TOKENIZER_MAX_CONFIG_STRING_BYTES, TOKENIZER_MAX_MERGES, TOKENIZER_MAX_METADATA_BYTES,
+    TOKENIZER_MAX_OUTPUT_BYTES, TOKENIZER_MAX_TOKENS,
+};
 
 const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
 /// The gate is informational for the memory figures: a shortfall is a warning, never `Unsupported`, because the free-memory
@@ -465,7 +471,14 @@ impl PolyStrataAdapter {
 
     /// The conversion that extracts the tokenizer from shard 1 with the PolyStrata fork's own
     /// `strata_tokenizer.py`. About 14 MB; takes seconds.
+    ///
+    /// The first GGUF file's tokenizer/config header is checked here, before any converter process is started, against the
+    /// bounded limits in [`tokenizer_limits`]: an abnormal or oversized header is refused with nothing written. The check is
+    /// read-only and never changes the GGUF file or its tokenizer tags; unknown tokenizer rules stay the pinned converter's
+    /// own refusal (`UnknownPreTokenizer`).
     pub fn tokenizer_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
+        let first = model.shards.first().ok_or_else(|| Error::Unsupported("PolyStrata tokenizer preparation needs the model's first GGUF file, but this model names none.".into()))?;
+        tokenizer_limits::check_gguf_tokenizer_input(first)?;
         let env = PyEnv::from_build(build)?;
         let tool = env.tools_dir().join("strata_tokenizer.py").to_string_lossy().into_owned();
         let tok_est = crate::write_estimate::polystrata_tokenizer_bytes(&self.library, model);
@@ -477,7 +490,7 @@ impl PolyStrataAdapter {
                 name: "tokenizer",
                 label: "Extract the tokenizer from the first GGUF file (strata_tokenizer.py)".into(),
                 program: env.python.clone(),
-                args: vec!["-u".into(), tool, "--gguf".into(), model.shards[0].to_string_lossy().into_owned(), "--out".into(), "{work}/tokenizer".into()],
+                args: vec!["-u".into(), tool, "--gguf".into(), first.to_string_lossy().into_owned(), "--out".into(), "{work}/tokenizer".into()],
                 env: vec![],
                 est_bytes: tok_est.bytes,
                 outputs: vec!["tokenizer"],
@@ -1028,7 +1041,32 @@ impl EngineAdapter for PolyStrataAdapter {
         qwen4::check_approved_inputs(&self.library, plan)?;
         // only a tokenizer that is not there yet is converted; everything else is looked up by `prepared_readonly`
         if matches!(self.tokenizer_status_for(&plan.build, &plan.model)?.1, Status::Missing) {
-            convert::run_capped(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
+            let job = self.tokenizer_job(&plan.build, &plan.model)?;
+            let hard = tokenizer_limits::TOKENIZER_MAX_OUTPUT_BYTES;
+            // A person's approved cap can only lower the ceiling; with no approved cap (or one above the hard ceiling) the
+            // automatic tokenizer path is still bounded by `TOKENIZER_MAX_OUTPUT_BYTES`.
+            let cap = tokenizer_limits::tokenizer_output_cap(plan.write_cap);
+            let hard_ceiling = plan.write_cap.is_none_or(|approved| approved >= hard);
+            if let Err(e) = convert::run_capped(&self.library, &job, sink, Some(cap)) {
+                if hard_ceiling && matches!(&e, Error::Refused { code: plinth_core::msg::Code::ConvertWriteCapReached, .. }) {
+                    // The converter crossed the hard automatic ceiling. No approval can ever be larger for this path, so
+                    // remove the unfinished work folder (only when it is Plinth's own marked folder) instead of leaving a
+                    // half-written tokenizer or the retry note; old finished tokenizer folders are never touched.
+                    let _ = convert::discard_owned_partial(&self.library, &job);
+                    let written = match &e {
+                        Error::Refused { params, .. } => params.get("written").and_then(|v| v.as_u64()),
+                        _ => None,
+                    }
+                    .unwrap_or(cap);
+                    return Err(Error::Unsupported(format!(
+                        "The PolyStrata tokenizer for {} wrote {:.1} MiB, above the {} MiB hard limit for automatic tokenizer preparation. The converter was stopped, its unfinished folder was removed, and existing tokenizer files and the model were left unchanged.",
+                        plan.model.name,
+                        written as f64 / (1024.0 * 1024.0),
+                        hard >> 20
+                    )));
+                }
+                return Err(e);
+            }
         }
         self.prepared_readonly(plan)
     }
