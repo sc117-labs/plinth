@@ -91,6 +91,7 @@ function leaveView() {
   generation += 1;
   const old = view;
   if (!old) return;
+  el()?.querySelector?.('#live-stage')?.classList.add('is-paused');
   view = null;
   if (old.raf) globalThis.cancelAnimationFrame?.(old.raf);
   if (old.deckRefreshTimer) globalThis.clearTimeout?.(old.deckRefreshTimer);
@@ -171,6 +172,7 @@ async function syncMainWindowHidden(mine) {
   if (hidden) {
     clearShownReport();
     if (view.raf) { globalThis.cancelAnimationFrame?.(view.raf); view.raf = 0; }
+    syncPaused(el());
   } else if (was) {
     refresh(el());
   }
@@ -239,8 +241,22 @@ function applyDeckArm(root) {
 /** Leaving the page does not end the call: only End, or hiding the window, does. */
 export function destroy() {
   leaveView();
-  el()?.replaceChildren();
+  const root = el();
+  root?.querySelector?.('#live-stage')?.classList.add('is-paused');
+  root?.replaceChildren();
   paintPill();
+}
+
+/** Pauses every CSS orb animation while the window is hidden or another page is shown. */
+function syncPaused(root = el()) {
+  const stage = root?.querySelector?.('#live-stage');
+  if (!stage) return false;
+  const section = el();
+  const onLive = !!view && !!section && !section.hidden
+    && String(globalThis.location?.hash || '').startsWith('#/live');
+  const paused = !!globalThis.document?.hidden || !!view?.deckHidden || !onLive;
+  stage.classList.toggle('is-paused', paused);
+  return paused;
 }
 
 /** A speaker with a stop square: "stop talking". Drawn here because the shared icon set has no such symbol. */
@@ -1446,6 +1462,7 @@ function refresh(root) {
     tickAudioLevel();
   }
   paintOrb(root);
+  syncPaused(root);
   ensureLoop();
   const lost = focused && (!focused.isConnected || !focused.getClientRects().length);
   const kept = document.activeElement && document.activeElement !== document.body && root?.contains(document.activeElement);
@@ -2263,7 +2280,7 @@ export async function render() {
   };
   const onDeckPointerMove = () => { if (view?.deckPending) scheduleDeckRefresh(DECK_REFRESH_MS); };
   const onDeckFocusOut = () => { if (view?.deckPending) scheduleDeckRefresh(0); };
-  const onPageHide = () => { if (view) view.deckHidden = true; clearShownReport(); };
+  const onPageHide = () => { if (view) view.deckHidden = true; el()?.querySelector?.('#live-stage')?.classList.add('is-paused'); clearShownReport(); };
   const onWinBlur = () => { if (view?.deckPending) scheduleDeckRefresh(0); if (view) void syncMainWindowHidden(view); };
   const onDialogToggle = () => { if (view) refresh(el()); };
   document.addEventListener('toggle', onDialogToggle, true);
@@ -2277,6 +2294,7 @@ export async function render() {
   globalThis.addEventListener?.('blur', onWinBlur);
   const onVisibility = () => {
     if (!view) return;
+    syncPaused(el());
     if (globalThis.document?.hidden) {
       view.deckHidden = true;
       if (view.raf) { globalThis.cancelAnimationFrame?.(view.raf); view.raf = 0; }
@@ -2308,10 +2326,12 @@ export async function render() {
   }
   const onReduced = () => { if (view) refresh(el()); };
   globalThis.document?.addEventListener('visibilitychange', onVisibility);
+  globalThis.addEventListener?.('pagehide', onPageHide);
   media?.addEventListener?.('change', onReduced);
   view.mediaOff = () => {
     offWindowEvents?.();
     globalThis.document?.removeEventListener('visibilitychange', onVisibility);
+    globalThis.removeEventListener?.('pagehide', onPageHide);
     media?.removeEventListener?.('change', onReduced);
     globalThis.removeEventListener?.('resize', onResize);
     document.removeEventListener('pointerdown', onDeckPointerDown, true);
@@ -2319,7 +2339,6 @@ export async function render() {
     document.removeEventListener('pointercancel', onDeckPointerUp, true);
     document.removeEventListener('pointermove', onDeckPointerMove);
     root.removeEventListener('focusout', onDeckFocusOut);
-    globalThis.removeEventListener?.('pagehide', onPageHide);
     globalThis.removeEventListener?.('blur', onWinBlur);
     document.removeEventListener('toggle', onDialogToggle, true);
     document.removeEventListener('close', onDialogToggle, true);
