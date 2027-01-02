@@ -1308,7 +1308,7 @@ pub const SYSTEM_PREFIX_ZH_VIDEO: &str = "你处于双工 Agent 模式，时间�
 
 pub fn system_prompt_for(selected: Option<&str>) -> String {
     let persona = selected.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(super::super::chats::prompts::LIVE_DEFAULT_PROMPT);
-    super::super::chats::prompts::live_system(persona)
+    format!("{}\n\n{}", super::super::chats::prompts::live_system(persona), super::cua::prompt::system_appendix())
 }
 
 /// The built-in Live system prompt: default persona plus the fixed code-appended rules.

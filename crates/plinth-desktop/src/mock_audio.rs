@@ -181,6 +181,7 @@ fn mock_live_status() -> Value {
         },
         "session": null,
         "defaults": { "mode": "full_gpu", "full_gpu": true, "n_cpu_moe": 0, "no_mmap": false, "ngl": 99, "threads": 8, "context": 32768, "max_spoken_tokens": 24, "threshold_gib": 27.5, "vram_free_gb": 24.0, "gpu": { "index": 0, "name": "NVIDIA GeForce RTX 5070 Ti", "uuid": null, "free_gib": 24.0 }, "notes": [] },
+        "cua": { "supported": false, "state": { "enabled": false, "state": "off", "target": null, "task": null, "paused": false, "esc_down": false, "pending_card": null, "confirm_ready": false, "quiet_ms": 650, "action_log": [] } },
         "confirm_generation": 0,
         "downloads": [],
         "setup": {
@@ -233,6 +234,31 @@ pub async fn live_barge_in() -> R<Value> {
 #[tauri::command]
 pub async fn live_confirm(_req: Value) -> R<Value> {
     Err(json!({ "code": "live_confirmation_expired", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_cua_set_enabled(_req: Value) -> R<Value> {
+    Ok(mock_live_status()["cua"].clone())
+}
+
+#[tauri::command]
+pub async fn live_cua_windows() -> R<Value> {
+    Ok(json!({ "windows": [] }))
+}
+
+#[tauri::command]
+pub async fn live_cua_choose_target(_req: Value) -> R<Value> {
+    Err(json!({ "code": "cua_windows_only", "params": { "detail": "demo backend" } }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_cua_clear_target() -> R<Value> {
+    Ok(mock_live_status()["cua"].clone())
+}
+
+#[tauri::command]
+pub async fn live_cua_stop() -> R<Value> {
+    Ok(mock_live_status()["cua"].clone())
 }
 
 #[tauri::command]

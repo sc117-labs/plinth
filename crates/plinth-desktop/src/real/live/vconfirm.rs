@@ -122,6 +122,9 @@ fn is_open(app: &App, id: &str) -> bool {
     if id.starts_with("agent-") {
         return app.live.agent.has_card(id);
     }
+    if id.starts_with("cua-") {
+        return app.live.cua.pending_card().is_some_and(|c| c["id"].as_str() == Some(id));
+    }
     let st = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
     st.pending.get(id).is_some_and(|p| p.generation == st.generation)
 }
@@ -164,6 +167,8 @@ pub async fn answer(app: &Arc<App>, handle: &AppHandle, arguments: Option<&Value
             Some(r) => r,
             None => Err("not an agent card".into()),
         }
+    } else if id.starts_with("cua-") {
+        super::cua::bridge::confirm(app, handle, &id, allow).await
     } else {
         tools::confirm(app, handle, &id, allow, false).await
     };

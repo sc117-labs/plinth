@@ -114,6 +114,9 @@ export const call = {
   componentDl: null,
   /** The selected preset voice's download: voice id, state, percentage and bytes. Survives a page reload through live_status.downloads. */
   voiceDl: null,
+  /** Pilot command mode status (off by default; one confirmed target window; action record). */
+  cua: null,
+  cuaSupported: false,
 };
 
 /** Cards already answered: a slow snapshot must not bring one back. */
@@ -260,6 +263,8 @@ export function connect() {
 export function setStatusInfo(status) {
   call.statusInfo = status;
   call.engineHeld = !!status?.engine?.running;
+  call.cuaSupported = !!status?.cua?.supported;
+  call.cua = status?.cua?.state || null;
   changed();
 }
 
@@ -497,6 +502,52 @@ async function refreshAudioDevicesOnce({ skipMicSwitch = false } = {}) {
   changed('audio');
 }
 
+export function cuaSupportedInfo() {
+  return call.cuaSupported || !!call.statusInfo?.cua?.supported;
+}
+
+export function cuaState() {
+  return call.cua || call.statusInfo?.cua?.state || null;
+}
+
+function applyCuaStatus(res) {
+  if (!res) return;
+  call.cuaSupported = !!res.supported;
+  call.cua = res.state || null;
+  if (call.statusInfo) call.statusInfo = { ...call.statusInfo, cua: res };
+  changed('cua');
+}
+
+export async function setCuaEnabled(enabled) {
+  try {
+    applyCuaStatus(await api.liveCuaSetEnabled(!!enabled));
+  } catch (e) {
+    changed('cua');
+    throw e;
+  }
+}
+
+export async function cuaWindows() {
+  const res = await api.liveCuaWindows();
+  return res?.windows || [];
+}
+
+export async function setCuaTarget(hwnd) {
+  const target = await api.liveCuaChooseTarget(Number(hwnd), true);
+  const status = await api.liveStatus().catch(() => null);
+  if (status) setStatusInfo(status);
+  else changed('cua');
+  return target;
+}
+
+export async function clearCuaTarget() {
+  applyCuaStatus(await api.liveCuaClearTarget());
+}
+
+export async function stopCua() {
+  applyCuaStatus(await api.liveCuaStop());
+}
+
 /** Picks a microphone (empty = system default); a live call switches its capture without restarting. */
 export async function setMic(id) {
   const deviceId = id || '';
@@ -523,6 +574,7 @@ export async function setMic(id) {
     return;
   }
   micSwitchBusy += 1;
+
   try {
     if (deviceId && call.micMissing) {
       const result = await switchCaptureMic(capture, null, 'lost');
@@ -836,6 +888,8 @@ export async function stop() {
   if (next) {
     call.statusInfo = next;
     call.engineHeld = !!next?.engine?.running;
+    call.cuaSupported = !!next?.cua?.supported;
+    call.cua = next?.cua?.state || null;
   }
   changed('stopped');
 }
@@ -1180,6 +1234,13 @@ function onLiveEvent(ev) {
   if (onAgentEvent(ev)) return;
   rememberName(ev);
   reduceLiveEvent(call.state, ev, { now: performance.now() });
+  if (ev.type === 'live.cua.status') {
+    call.cuaSupported = ev.supported !== false;
+    call.cua = ev.status || null;
+    if (call.statusInfo) call.statusInfo = { ...call.statusInfo, cua: { supported: call.cuaSupported, state: call.cua } };
+    changed(ev.type);
+    return;
+  }
   if (ev.type === 'response.spoken.delta' && typeof ev.audio === 'string' && ev.audio.length > 0) {
     playReply(ev.audio);
   }

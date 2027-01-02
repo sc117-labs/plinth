@@ -486,6 +486,30 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-orb-progress-fill { transition: none !important; }
 }
 
+/* Pilot command mode: compact controls in rows, visible Stop and a short action record. */
+.live-cua { width: min(100%, 38rem); }
+.live-cua[hidden] { display: none; }
+.live-cua-panel { display: grid; gap: var(--space-8); padding: var(--space-10) var(--space-12); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-day-box); background: var(--color-on-slab-hover); color: var(--color-on-slab); }
+.live-cua-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-8); }
+.live-cua-title { font: var(--type-meta); color: var(--color-on-slab); }
+.live-cua-chip { display: inline-flex; align-items: center; min-height: var(--layout-control-h-sm); padding: 0 var(--space-10); border-radius: var(--radius-full); background: var(--color-on-slab-hair); color: var(--color-on-slab); font: var(--type-meta); }
+.live-cua .live-setup-chip { min-height: var(--layout-control-h-sm); }
+.live-cua .live-setup-chip[aria-pressed="true"] { border-color: var(--color-on-slab); background: var(--color-on-slab); color: var(--color-slab-top); }
+.live-cua .live-setup-chip:disabled { opacity: 0.45; cursor: default; }
+.live-cua-target { max-width: 20rem; }
+.live-cua-target span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-cua-stop { border-color: var(--color-badge-rose); }
+.live-cua-log { display: grid; gap: 2px; max-height: 7.5rem; overflow-y: auto; padding: var(--space-4) var(--space-8); border-radius: var(--radius-day-box); background: var(--color-slab-top); }
+.live-cua-entry { margin: 0; font: var(--type-meta); color: var(--color-on-slab); overflow-wrap: anywhere; }
+.live-cua-entry.is-empty { color: var(--color-on-slab-meta); }
+.live-cua-windows { display: grid; gap: var(--space-8); }
+.live-cua-window { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); width: 100%; min-height: var(--layout-control-h-sm); padding: var(--space-8) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-ink); text-align: start; cursor: pointer; }
+.live-cua-window[aria-pressed="true"] { border-color: var(--color-ink); background: var(--color-chip); }
+.live-cua-window .t-meta { flex: none; }
+.live-cua-pick-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-8); margin-top: var(--space-10); }
+.live-cua-pick-error { display: inline-flex; align-items: center; gap: var(--space-8); margin: 0; font: var(--type-meta); color: var(--color-ink); }
+.live-cua-empty { margin: 0; font: var(--type-meta); color: var(--color-secondary); }
+.live-room .live-cua-empty { color: var(--color-on-slab-meta); }
 /* Personalize sheet: appearance previews and the Live prompt picker. No explanation text. */
 .live-avatar-setting { display: block; }
 .live-pet-switch { width: fit-content; justify-content: flex-start; }

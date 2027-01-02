@@ -96,6 +96,7 @@ function seed(cfg) {
       confirm_generation: 0,
       downloads: downloading,
       setup,
+      cua: window.__mockLive.cua ? { supported: true, state: window.__mockLive.cua } : { supported: false, state: null },
       privacy: { loopback_only: true, audio_saved: false, frames_saved: false, logs_media: false },
     };
   }
@@ -146,6 +147,7 @@ function seed(cfg) {
     asrSeq: 0,
     lastAsrId: null,
     lastAsrText: '今天下午三点提醒我给妈妈打电话',
+    cua: cfg.cua || null,
   };
   const msg = (code, params = {}) => JSON.stringify({ code, params });
   function emit(name, payload) {
@@ -181,6 +183,34 @@ function seed(cfg) {
     live_confirm: (req) => {
       emit('live://event', { type: 'live.confirm.resolved', id: req.id, status: req.allow ? 'confirmed' : 'declined', reason: 'clicked' });
       return { ok: true };
+    },
+    live_cua_set_enabled: (req) => {
+      const cur = window.__mockLive.cua || { enabled: false, state: 'off', target: null, task: null, paused: false, esc_down: false, pending_card: null, confirm_ready: false, quiet_ms: 650, action_log: [] };
+      const next = { ...cur, enabled: !!req.enabled, state: req.enabled ? (cur.target ? 'running' : 'idle') : 'off', target: req.enabled ? cur.target : null, task: null, pending_card: null, confirm_ready: false };
+      window.__mockLive.cua = next;
+      emit('live://event', { type: 'live.cua.status', supported: true, status: next });
+      return { supported: true, state: next };
+    },
+    live_cua_windows: () => ({ windows: [{ hwnd: 10, pid: 4242, title: 'Pilot bench.', process: 'fixture.exe' }, { hwnd: 20, pid: 4243, title: 'Notes', process: 'notepad.exe' }] }),
+    live_cua_choose_target: (req) => {
+      if (!req?.confirmed) throw msg('live_cua_unconfirmed_target');
+      const target = { hwnd: req.hwnd, pid: req.hwnd === 20 ? 4243 : 4242, title: req.hwnd === 20 ? 'Notes' : 'Pilot bench.', process_name: req.hwnd === 20 ? 'notepad.exe' : 'fixture.exe' };
+      const next = { ...(window.__mockLive.cua || { enabled: true, paused: false, esc_down: false, pending_card: null, confirm_ready: false, quiet_ms: 650, action_log: [], task: null }), enabled: true, target, state: 'idle' };
+      window.__mockLive.cua = next;
+      emit('live://event', { type: 'live.cua.status', supported: true, status: next });
+      return target;
+    },
+    live_cua_clear_target: () => {
+      const next = { ...(window.__mockLive.cua || { enabled: true, quiet_ms: 650, action_log: [] }), target: null, task: null, pending_card: null, confirm_ready: false, state: 'idle' };
+      window.__mockLive.cua = next;
+      emit('live://event', { type: 'live.cua.status', supported: true, status: next });
+      return { supported: true, state: next };
+    },
+    live_cua_stop: () => {
+      const next = { ...(window.__mockLive.cua || { enabled: true, quiet_ms: 650, action_log: [] }), task: null, pending_card: null, confirm_ready: false, state: window.__mockLive.cua?.target ? 'idle' : 'off' };
+      window.__mockLive.cua = next;
+      emit('live://event', { type: 'live.cua.status', supported: true, status: next });
+      return { supported: true, state: next };
     },
     live_history_list: () => {
       if (window.__mockLive.historyMode === 'error') throw msg('live_history_invalid_data');
@@ -920,8 +950,59 @@ for (const { lang, theme } of L) {
   await u.browser.close();
 }
 
+/* ---------- 11. Pilot command mode: compact controls, picker and deny-default confirmation ---------- */
+{
+  const log = [
+    { seq: 1, ts_ms: 1, action: 'click', target_role: 'button', target_name: 'Refresh', target_aid: 'Refresh', status: 'ok', reason: null, outcome: null, pattern: 'Invoke', text_chars: null, dispatched: true },
+    { seq: 2, ts_ms: 2, action: 'type', target_role: 'edit', target_name: 'Name', target_aid: 'Name', status: 'pending_confirmation', reason: 'overwrite', outcome: null, pattern: null, text_chars: 5, dispatched: false },
+  ];
+  const cua = {
+    enabled: true, state: 'running', target: { hwnd: 10, pid: 4242, title: 'Pilot bench.', process_name: 'fixture.exe' },
+    task: { id: 1, generation: 1, transcript: 'Click Refresh', source: 'typed', started_ms: 1 },
+    paused: false, esc_down: false, pending_card: null, confirm_ready: false, quiet_ms: 650, action_log: log,
+  };
+  const u = await open('en', 'light', [1280, 900], { status: 'ready', history: 'empty', cua });
+  await shot(u, '59-cua-running-en-light');
+  await u.page.click('[data-action="live-cua-choose"]');
+  await u.page.waitForSelector('#dlg-live-cua[open]');
+  await u.page.waitForSelector('.live-cua-window');
+  await u.page.click('.live-cua-window[data-hwnd="10"]');
+  await u.page.waitForSelector('#live-cua-use:not([disabled])');
+  await shot(u, '60-cua-picker-en-light');
+  await u.page.click('#live-cua-use');
+  await u.page.waitForTimeout(220);
+  assert.equal(await u.page.evaluate(() => window.__mockLive.cua.target.hwnd), 10, 'Use window confirms the chosen window');
+  await emit(u.page, { type: 'live.confirm.request', card: { id: 'cua-1', kind: 'cua_action', action: 'click', reason: 'send', target: 'Send', window: 'Pilot bench.', default: 'deny' } });
+  await u.page.waitForSelector('[data-confirm-id="cua-1"]');
+  assert.equal(await u.page.evaluate(() => document.activeElement?.dataset?.action), 'live-confirm-decline', 'a CUA confirmation card defaults to deny focus');
+  await shot(u, '61-cua-confirm-en-light');
+  await u.page.click('[data-confirm-id="cua-1"] [data-action="live-confirm-decline"]');
+  await u.page.waitForTimeout(160);
+  u.done();
+  await u.browser.close();
+}
+{
+  const cua = {
+    enabled: true, state: 'paused', target: { hwnd: 10, pid: 4242, title: 'Pilot bench.', process_name: 'fixture.exe' },
+    task: { id: 1, generation: 1, transcript: 'Type Name', source: 'typed', started_ms: 1 },
+    paused: true, esc_down: false, pending_card: null, confirm_ready: false, quiet_ms: 650,
+    action_log: [{ seq: 1, ts_ms: 1, action: 'type', target_role: 'edit', target_name: 'Name', target_aid: 'Name', status: 'ok', reason: null, outcome: null, pattern: 'Value', text_chars: 4, dispatched: true }],
+  };
+  const u = await open('zh-CN', 'dark', [720, 900], { status: 'ready', history: 'empty', cua });
+  const text = await u.page.locator('.live-cua-panel').innerText();
+  assert.match(text, /电脑操作/);
+  assert.match(text, /已暂停/);
+  assert.match(text, /停止/);
+  assert.match(text, /输入 Name · 完成/);
+  assert.equal(await u.page.locator('.live-cua-log').getAttribute('aria-label'), '最近操作');
+  await shot(u, '62-cua-paused-zh-dark-narrow');
+  u.done();
+  await u.browser.close();
+}
+
 console.log(`\n${shots.length} screenshots in ${out}`);
 if (findings.length) {
-  console.log(`${findings.length} screenshots had geometry findings`);
+  
+console.log(`${findings.length} screenshots had geometry findings`);
   process.exitCode = 1;
 }

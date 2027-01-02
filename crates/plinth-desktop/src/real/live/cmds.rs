@@ -189,8 +189,8 @@ pub struct LiveTextReq {
 /// A typed user turn: recorded as the user, sent into the session's input_event_slot as a standalone event, and in typing
 /// mode followed by one on-demand silent unit. It counts as a spoken answer for the newest confirmation card.
 #[tauri::command]
-pub async fn live_send_text(app: A<'_>, req: LiveTextReq) -> R<Value> {
-    super::send_text(app.inner(), &req.text, req.video_frame.as_deref(), req.typing).await
+pub async fn live_send_text(handle: AppHandle, app: A<'_>, req: LiveTextReq) -> R<Value> {
+    super::send_text_with_handle(app.inner(), &handle, &req.text, req.video_frame.as_deref(), req.typing).await
 }
 
 #[derive(Deserialize)]
@@ -239,7 +239,51 @@ pub async fn live_confirm(handle: AppHandle, app: A<'_>, req: LiveConfirmReq) ->
     if let Some(res) = super::agent::try_confirm(app.inner(), &handle, &req.id, req.allow, req.text.as_deref()).await {
         return res;
     }
+    if req.id.starts_with("cua-") {
+        return super::cua::bridge::confirm(app.inner(), &handle, &req.id, req.allow).await;
+    }
     tools::confirm(app.inner(), &handle, &req.id, req.allow, req.offline_pilot).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveCuaEnabledReq {
+    enabled: bool,
+}
+
+#[tauri::command]
+pub async fn live_cua_set_enabled(handle: AppHandle, app: A<'_>, req: LiveCuaEnabledReq) -> R<Value> {
+    Ok(super::cua::bridge::set_enabled(app.inner(), &handle, req.enabled).await)
+}
+
+#[tauri::command]
+pub async fn live_cua_windows(app: A<'_>) -> R<Value> {
+    super::cua::bridge::list_windows(app.inner()).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveCuaTargetReq {
+    hwnd: i64,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[tauri::command]
+pub async fn live_cua_choose_target(handle: AppHandle, app: A<'_>, req: LiveCuaTargetReq) -> R<Value> {
+    super::cua::bridge::choose_target(app.inner(), &handle, req.hwnd, req.confirmed).await
+}
+
+#[tauri::command]
+pub async fn live_cua_clear_target(handle: AppHandle, app: A<'_>) -> R<Value> {
+    super::cua::bridge::clear_target(app.inner(), &handle);
+    Ok(super::cua::bridge::status_json(app.inner()))
+}
+
+#[tauri::command]
+pub async fn live_cua_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
+    super::cua::bridge::stop(app.inner(), &handle);
+    Ok(super::cua::bridge::status_json(app.inner()))
 }
 
 #[tauri::command]
