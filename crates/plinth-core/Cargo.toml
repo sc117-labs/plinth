@@ -17,6 +17,7 @@ hex.workspace = true
 thiserror.workspace = true
 same-file.workspace = true
 fs4.workspace = true
+getrandom = "0.4"
 minisign-verify.workspace = true
 
 [dev-dependencies]

@@ -1347,4 +1347,161 @@ mod tests {
         assert!(stored["engine_scan"].as_array().unwrap().contains(&json!(desktop_scan.display().to_string())), "{stored}");
     }
 
+    /// #817: an ordinary save must not silently overwrite an existing corrupt desktop-ui.json.
+    /// The failed write is reported as settings_not_saved, both the corrupt bytes and the runtime
+    /// half stay untouched, and memory is not changed.
+    #[tokio::test]
+    async fn an_ordinary_save_refuses_to_overwrite_a_corrupt_desktop_ui_file() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        for corrupt in [b"{ not json".as_slice(), b"[1,2]".as_slice(), b"\"text\"".as_slice(), b"".as_slice()] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("desktop-ui.json"), corrupt).unwrap();
+            let app = Arc::new(App::for_test(d.path()));
+            app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+            let before_ui = app.ui.lock().unwrap().clone();
+            let refused = set(&app, json!({ "theme": "dark", "source_order": "modelscope_first" }))
+                .await
+                .expect_err("a corrupt desktop-ui.json is not overwritten");
+            assert!(refused.contains("settings_not_saved"), "the refusal is reported as settings_not_saved: {refused}");
+            assert_eq!(std::fs::read(d.path().join("desktop-ui.json")).unwrap(), corrupt.to_vec(), "the corrupt bytes are preserved exactly");
+            assert!(!d.path().join("settings.json").exists(), "the runtime half is not committed either");
+            assert_eq!(app.settings().source_order.as_str(), "huggingface_only", "runtime memory is unchanged");
+            assert_eq!(*app.ui.lock().unwrap(), before_ui, "desktop memory is unchanged");
+            assert!(!d.path().join("desktop-ui.json.tmp").exists());
+        }
+        // A fresh process whose baseline is None (no file at startup) also refuses a corrupt file
+        // that another writer created before its first save.
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        std::fs::write(d.path().join("desktop-ui.json"), b"{ not json").unwrap();
+        let refused = set(&app, json!({ "theme": "dark" })).await.expect_err("corrupt file is refused even without a baseline");
+        assert!(refused.contains("settings_not_saved"), "{refused}");
+        assert_eq!(std::fs::read(d.path().join("desktop-ui.json")).unwrap(), b"{ not json");
+    }
+
+    /// #817: rollback also refuses to replace a current file that became corrupt, preserving its
+    /// bytes and reporting the failure instead of overwriting it.
+    #[tokio::test]
+    async fn a_failed_save_rollback_leaves_a_corrupt_desktop_ui_file_unchanged() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("desktop-ui.json"), OLD_UI).unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let before = std::fs::read(d.path().join("desktop-ui.json")).ok();
+        let mut next = app.ui.lock().unwrap().clone();
+        next["theme"] = json!("dark");
+        let write = app.write_ui_commit(&next).expect("the desktop save writes");
+        std::fs::write(d.path().join("desktop-ui.json"), b"{ broken after the save").unwrap();
+        let err = app.restore_ui_if_unchanged(&before, Some(&write.written)).expect_err("corrupt current file is not overwritten during rollback");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        assert_eq!(std::fs::read(d.path().join("desktop-ui.json")).unwrap(), b"{ broken after the save");
+        assert_eq!(app.ui.lock().unwrap()["theme"], "light");
+    }
+
+    /// #817: `clear_model_references` running after this save wrote `desktop-ui.json` but before
+    /// the failed save's rollback removes the same keys. Rollback must keep the concurrent
+    /// deletion instead of restoring the pre-save selections.
+    #[tokio::test]
+    async fn a_failed_save_rollback_keeps_a_concurrent_clear_model_references_deletion() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let initial = json!({
+            "theme": "light",
+            "current_model": { "repo": "local/OLD", "file": "old.gguf", "engine": "llama_cpp" },
+            "onboarding": { "choices": { "model": { "repo": "local/OLD" } } }
+        });
+        std::fs::write(d.path().join("desktop-ui.json"), serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let before = std::fs::read(d.path().join("desktop-ui.json")).ok();
+        let mut next = app.ui.lock().unwrap().clone();
+        next["current_model"] = json!({ "repo": "local/A", "file": "a.gguf", "engine": "llama_cpp" });
+        next["onboarding"]["choices"]["model"] = json!({ "repo": "local/A" });
+        let write = app.write_ui_commit(&next).expect("the desktop save writes the new selection");
+
+        // The CLI removes the model after the desktop write and before the failed save rolls back.
+        let cleared = plinth_runtime::settings::clear_model_references(d.path(), "local/A").unwrap();
+        assert_eq!(cleared, ["current_model", "onboarding.choices.model"]);
+        app.restore_ui_if_unchanged(&before, Some(&write.written)).expect("the rollback succeeds");
+
+        let stored = stored_ui(&app);
+        assert!(stored.get("current_model").is_none(), "the concurrent deletion of current_model is preserved: {stored}");
+        assert!(stored["onboarding"]["choices"].get("model").is_none(), "the concurrent nested deletion is preserved: {stored}");
+        assert_eq!(stored["theme"], "light");
+        // A following save from memory must not resurrect keys the CLI removed.
+        app.save_ui();
+        let after = stored_ui(&app);
+        assert!(after.get("current_model").is_none(), "{after}");
+        assert!(after["onboarding"]["choices"].get("model").is_none(), "{after}");
+    }
+
+    /// #817: rollback of a failed save whose local change touched the same scalar and object keys
+    /// as a concurrent writer keeps the concurrent changes (external wins same-key conflicts and
+    /// still merges non-conflicting object fields).
+    #[tokio::test]
+    async fn a_failed_save_rollback_keeps_concurrent_same_key_scalar_and_object_changes() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let initial = json!({
+            "theme": "light",
+            "current_model": { "repo": "acme/old", "file": "old.gguf", "engine": "llama_cpp" }
+        });
+        std::fs::write(d.path().join("desktop-ui.json"), serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let before = std::fs::read(d.path().join("desktop-ui.json")).ok();
+        let mut next = app.ui.lock().unwrap().clone();
+        next["theme"] = json!("dark");
+        next["current_model"]["repo"] = json!("acme/written");
+        next["current_model"]["file"] = json!("written.gguf");
+        let write = app.write_ui_commit(&next).expect("the desktop save writes");
+
+        let mut concurrent = next.clone();
+        concurrent["theme"] = json!("system");
+        concurrent["current_model"]["repo"] = json!("acme/concurrent");
+        std::fs::write(d.path().join("desktop-ui.json"), serde_json::to_vec_pretty(&concurrent).unwrap()).unwrap();
+        app.restore_ui_if_unchanged(&before, Some(&write.written)).expect("the rollback succeeds");
+
+        let stored = stored_ui(&app);
+        assert_eq!(stored["theme"], "system", "the concurrent scalar change is preserved: {stored}");
+        assert_eq!(stored["current_model"]["repo"], "acme/concurrent", "the concurrent object leaf is preserved: {stored}");
+        assert_eq!(stored["current_model"]["file"], "old.gguf", "the failed local leaf change is rolled back: {stored}");
+        assert_eq!(stored["current_model"]["engine"], "llama_cpp");
+    }
+
+    /// #817: object arrays are treated as atomic leaves. A concurrent change to `update_sources`
+    /// during rollback is kept instead of being reverted to the pre-save local list.
+    #[tokio::test]
+    async fn a_failed_save_rollback_keeps_a_concurrent_object_array_change() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let initial_sources = json!([{ "label": "before", "manifest": "https://updates.invalid/before.json", "package_base": "" }]);
+        let written_sources = json!([
+            { "label": "before", "manifest": "https://updates.invalid/before.json", "package_base": "" },
+            { "label": "failed", "manifest": "https://updates.invalid/failed.json", "package_base": "" }
+        ]);
+        let concurrent_sources = json!([
+            { "label": "concurrent", "manifest": "https://updates.invalid/concurrent.json", "package_base": "" }
+        ]);
+        let initial = json!({ "theme": "light", "update_sources": initial_sources });
+        std::fs::write(d.path().join("desktop-ui.json"), serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let before = std::fs::read(d.path().join("desktop-ui.json")).ok();
+        let mut next = app.ui.lock().unwrap().clone();
+        next["update_sources"] = written_sources;
+        let write = app.write_ui_commit(&next).expect("the desktop save writes");
+
+        let mut concurrent = next.clone();
+        concurrent["update_sources"] = concurrent_sources.clone();
+        std::fs::write(d.path().join("desktop-ui.json"), serde_json::to_vec_pretty(&concurrent).unwrap()).unwrap();
+        app.restore_ui_if_unchanged(&before, Some(&write.written)).expect("the rollback succeeds");
+
+        let stored = stored_ui(&app);
+        assert_eq!(stored["update_sources"], concurrent_sources, "the concurrent object array is preserved: {stored}");
+        assert_eq!(stored["theme"], "light");
+    }
+
 }

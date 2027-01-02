@@ -1,10 +1,11 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use common::*;
-use plinth_core::cas::{Cas, CopyPolicy, GcKind, ImportOptions, Placement, Storage};
+use plinth_core::cas::{Cas, CopyPolicy, GcKind, ImportOptions, Linker, Placement, Storage};
 use plinth_core::Error;
 
 fn opts() -> ImportOptions {
@@ -738,6 +739,85 @@ fn materialize_copy_fallback_does_not_touch_a_preexisting_partial_file() {
     assert_eq!(fs::read(&dest).unwrap(), data);
     assert_eq!(fs::read(&user_partial).unwrap(), b"user notes left here", "pre-existing partial file untouched");
     assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 2, "only dest and the user's file remain");
+}
+
+#[test]
+fn materialize_copy_fallback_does_not_touch_a_preexisting_partial_directory() {
+    let s = Scratch::new();
+    let data = bytes(70_000, 10);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+    let dest = s.engine("copy/a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let user_partial = dest.with_file_name("a.bin.plinth-partial");
+    fs::create_dir(&user_partial).unwrap();
+    fs::write(user_partial.join("note.txt"), b"user notes in a folder").unwrap();
+
+    let out = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap();
+    assert_eq!(out.placement, Placement::Copied);
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert_eq!(fs::read(user_partial.join("note.txt")).unwrap(), b"user notes in a folder", "pre-existing partial directory untouched");
+    assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 2, "only dest and the user's directory remain");
+}
+
+/// A linker that reports a cross-volume failure but also creates a directory at the destination
+/// between materialize's existence check and its final rename, forcing the copy-fallback failure
+/// path after the temporary file was created.
+struct CreateDestOnLinkFailure {
+    dest: PathBuf,
+}
+
+impl Linker for CreateDestOnLinkFailure {
+    fn hard_link(&self, _: &Path, _: &Path) -> io::Result<()> {
+        fs::create_dir_all(&self.dest).unwrap();
+        fs::write(self.dest.join("marker.txt"), b"racing user folder").unwrap();
+        #[cfg(windows)]
+        let code = 17; // ERROR_NOT_SAME_DEVICE
+        #[cfg(not(windows))]
+        let code = 18; // EXDEV
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+#[test]
+fn materialize_copy_failure_keeps_preexisting_partial_file_and_directory_and_cleans_own_temp() {
+    for as_dir in [false, true] {
+        let s = Scratch::new();
+        let data = bytes(20_000, 11);
+        let src = s.write_src("a.bin", &data);
+        let hash = {
+            let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+            cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+        };
+        let dest = s.engine("copy/a.bin");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let user_partial = dest.with_file_name("a.bin.plinth-partial");
+        if as_dir {
+            fs::create_dir(&user_partial).unwrap();
+            fs::write(user_partial.join("note.txt"), b"user folder note").unwrap();
+        } else {
+            fs::write(&user_partial, b"user file note").unwrap();
+        }
+        let cas = Cas::open_with_linker(s.store(), Box::new(CreateDestOnLinkFailure { dest: dest.clone() })).unwrap();
+        let err = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "the final rename fails: {err:?}");
+        assert_eq!(fs::read(dest.join("marker.txt")).unwrap(), b"racing user folder", "the racing destination is untouched");
+        if as_dir {
+            assert_eq!(fs::read(user_partial.join("note.txt")).unwrap(), b"user folder note", "the pre-existing partial directory is untouched");
+        } else {
+            assert_eq!(fs::read(&user_partial).unwrap(), b"user file note", "the pre-existing partial file is untouched");
+        }
+        let names: Vec<String> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.starts_with(".plinth-partial-")), "this invocation's partial is cleaned up: {names:?}");
+        assert_eq!(names.len(), 2, "only the racing destination and the user's partial entry remain: {names:?}");
+    }
 }
 
 #[cfg(unix)]

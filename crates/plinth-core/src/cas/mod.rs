@@ -466,11 +466,11 @@ impl Cas {
                     });
                 }
                 ensure_space(parent, meta.len(), copy.reserve_bytes)?;
-                // Copy into a fresh hidden sibling instead of a predictable `<dest>.plinth-partial`:
-                // a pre-existing file with that name may be the person's and is never touched.
-                let partial_path = unique_partial_beside(dest);
-                let (actual, n) = copy_hashing(&blob, &partial_path).at(&blob)?;
-                let mut partial = TmpGuard::new(partial_path, None);
+                // Copy into a fresh, owned hidden sibling in the same folder instead of a predictable
+                // `<dest>.plinth-partial`: an existing user file or directory is never opened, overwritten
+                // or removed, and cleanup only removes the exact file this invocation created.
+                let mut partial = create_partial_beside(dest).at(dest)?;
+                let (actual, n) = copy_hashing_to(&blob, partial.file_mut()).at(&blob)?;
                 if actual != hash {
                     return Err(Error::CorruptBlob {
                         hash: hash.into(),
@@ -899,16 +899,83 @@ fn path_under_plain_dirs(root: &Path, path: &Path) -> bool {
     true
 }
 
-/// A fresh hidden partial file next to `dest` for materialize's copy fallback. The file is never
-/// created here; the copy uses `create_new`, so an existing entry is never overwritten or removed.
-fn unique_partial_beside(dest: &Path) -> PathBuf {
+/// An owned temporary file created beside `dest` for materialize's copy fallback. It holds the
+/// created file's identity, so dropping it removes the path only while it still names this exact
+/// file; a pre-existing entry (including `<dest>.plinth-partial`) is never touched.
+struct PartialFile {
+    path: PathBuf,
+    owner: Option<same_file::Handle>,
+    armed: bool,
+}
+
+impl PartialFile {
+    fn create(path: PathBuf, file: File) -> std::io::Result<Self> {
+        let owner = match same_file::Handle::from_file(file) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // `create_new` made this path exclusively for us; remove that fresh file again.
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        Ok(PartialFile { path, owner: Some(owner), armed: true })
+    }
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    fn file_mut(&mut self) -> &mut File {
+        self.owner.as_mut().expect("partial file is owned").as_file_mut()
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(owner) = &self.owner else { return };
+        let still_ours = same_file::Handle::from_path(&self.path).is_ok_and(|current| &current == owner);
+        if still_ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Choose a fresh hidden partial name in `dest`'s own folder (so the final rename is atomic). The
+/// name is random plus process/time/counter and independent of the destination basename, so a valid
+/// long destination never fails with a too-long temporary component.
+fn partial_candidate_beside(dest: &Path, attempt: u64) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut random = [0u8; 8];
+    let _ = getrandom::fill(&mut random);
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    // Short fixed-length hidden name, independent of the destination basename so a valid long
-    // destination never fails with a too-long temporary component.
-    parent.join(format!(".plinth-partial-{}-{nanos:x}-{n}", std::process::id()))
+    parent.join(format!(".plinth-partial-{}-{nanos:x}-{n}-{attempt}-{}", std::process::id(), hex::encode(random)))
+}
+
+/// Create the hidden partial file beside `dest`, retrying with a fresh name if a concurrent or
+/// pre-existing entry already occupies a candidate. `create_new` never opens or truncates an
+/// existing file or directory.
+fn create_partial_beside(dest: &Path) -> std::io::Result<PartialFile> {
+    create_owned_partial(|attempt| partial_candidate_beside(dest, attempt))
+}
+
+fn create_owned_partial(mut candidate: impl FnMut(u64) -> PathBuf) -> std::io::Result<PartialFile> {
+    for attempt in 0..64u64 {
+        let path = candidate(attempt);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return PartialFile::create(path, file),
+            // Windows reports an existing directory as PermissionDenied, so retry whenever the
+            // candidate path already exists, not only on AlreadyExists.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || fs::symlink_metadata(&path).is_ok() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not choose a fresh temporary file beside the destination"))
 }
 
 /// Normalize a store root lexically (drop `.` and trailing separators) without resolving links or
@@ -987,32 +1054,42 @@ fn ensure_space(dir: &Path, needed: u64, reserve: u64) -> Result<()> {
 }
 
 /// Copy `src` to a new file `dst`, hashing the bytes as they pass. Returns `(sha256, length)`.
-/// On error the partial `dst` is removed.
+/// On error the partial `dst` is removed (only if this call created it).
 fn copy_hashing(src: &Path, dst: &Path) -> std::io::Result<(String, u64)> {
     let mut created = false;
     let result = (|| {
         let mut input = File::open(src)?;
         let mut output = OpenOptions::new().write(true).create_new(true).open(dst)?;
         created = true;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; BUF_SIZE];
-        let mut total = 0u64;
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            output.write_all(&buf[..n])?;
-            total += n as u64;
-        }
-        output.sync_all()?;
-        Ok((hex::encode(hasher.finalize()), total))
+        copy_hashing_to_file(&mut input, &mut output)
     })();
     if result.is_err() && created {
         let _ = fs::remove_file(dst);
     }
     result
+}
+
+/// Copy `src` into an already-created, invocation-owned file, hashing the bytes as they pass.
+fn copy_hashing_to(src: &Path, dst: &mut File) -> std::io::Result<(String, u64)> {
+    let mut input = File::open(src)?;
+    copy_hashing_to_file(&mut input, dst)
+}
+
+fn copy_hashing_to_file(input: &mut File, output: &mut File) -> std::io::Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    output.sync_all()?;
+    Ok((hex::encode(hasher.finalize()), total))
 }
 
 #[cfg(test)]
@@ -1043,11 +1120,54 @@ mod tests {
     fn materialize_copy_temp_name_is_short_even_for_a_long_destination_name() {
         let name = format!("{}.bin", "a".repeat(248));
         let dest = PathBuf::from("dir").join(&name);
-        let tmp = unique_partial_beside(&dest);
+        let tmp = partial_candidate_beside(&dest, 0);
         let tmp_name = tmp.file_name().unwrap().to_string_lossy();
         assert!(tmp_name.len() <= 255, "temp component must fit the common filename limit: {} bytes", tmp_name.len());
         assert!(tmp_name.starts_with(".plinth-partial-"), "{tmp_name}");
         assert_eq!(tmp.parent(), dest.parent());
+    }
+
+    #[test]
+    fn partial_file_creation_retries_file_and_directory_collisions_without_removing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken_file = dir.path().join("taken-file");
+        fs::write(&taken_file, b"user file").unwrap();
+        let taken_dir = dir.path().join("taken-dir");
+        fs::create_dir(&taken_dir).unwrap();
+        fs::write(taken_dir.join("note.txt"), b"user note").unwrap();
+        let fresh = dir.path().join("fresh-partial");
+        let mut attempts = 0;
+        let partial = create_owned_partial(|attempt| {
+            attempts += 1;
+            match attempt {
+                0 => taken_file.clone(),
+                1 => taken_dir.clone(),
+                _ => fresh.clone(),
+            }
+        })
+        .expect("a free candidate is chosen after collisions");
+        assert_eq!(attempts, 3, "both an existing file and an existing directory are skipped");
+        assert_eq!(partial.path(), fresh.as_path());
+        assert_eq!(fs::read(&taken_file).unwrap(), b"user file");
+        assert_eq!(fs::read(taken_dir.join("note.txt")).unwrap(), b"user note");
+        drop(partial);
+        assert!(!fresh.exists(), "the owned partial is cleaned up on drop");
+        assert_eq!(fs::read(&taken_file).unwrap(), b"user file", "the pre-existing file is untouched");
+        assert_eq!(fs::read(taken_dir.join("note.txt")).unwrap(), b"user note", "the pre-existing directory is untouched");
+    }
+
+    #[test]
+    fn partial_file_drop_does_not_remove_a_replaced_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = create_owned_partial(|attempt| dir.path().join(format!("partial-{attempt}"))).unwrap();
+        let path = partial.path().to_path_buf();
+        // Simulate another writer moving our temporary path away and putting its own file there.
+        let moved = dir.path().join("moved-away");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"replacement user file").unwrap();
+        drop(partial);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement user file", "cleanup must not delete a different file at the path");
+        assert_eq!(fs::read(&moved).unwrap(), b"", "our own empty temporary file was only moved");
     }
 
     #[test]

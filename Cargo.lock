@@ -3262,6 +3262,7 @@ name = "plinth-core"
 version = "0.1.11"
 dependencies = [
  "fs4",
+ "getrandom 0.4.4",
  "hex",
  "minisign-verify",
  "ring",

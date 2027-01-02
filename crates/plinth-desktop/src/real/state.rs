@@ -21,11 +21,15 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
-/// Three-way merge of JSON preferences: a key the local side did not change takes the external value
-/// (including a deletion), a key the external side did not change takes the local value, and when both
-/// changed the same object/different leaf the recursion keeps every non-conflicting field. Lists that
-/// both sides appended to, such as engine_scan, are merged as a union so two added folders are not lost.
-/// A genuine scalar conflict keeps the local value.
+/// Three-way merge of JSON preferences for an ordinary desktop save: base is the last synced document,
+/// external is the current disk document and local is the desktop's new value. A key the local side did
+/// not change takes the external value (including a deletion); a key the external side did not change
+/// takes the local value; when both changed the same object the recursion keeps every non-conflicting
+/// field. Only additive all-string lists (such as `engine_scan`) are merged by union: when both sides
+/// added to the same base list, or both added the same new key, neither writer's strings are dropped.
+/// Other arrays (for example object arrays such as `update_sources`), scalars and type changes are
+/// atomic leaves and a genuine conflict keeps the local (desktop) value. This is the forward-save
+/// policy; rollback's conflict policy is the inverse and documented on [`merge_ui_rollback`].
 fn merge_ui(base: &Value, external: &Value, local: &Value) -> Value {
     if local == base {
         return external.clone();
@@ -104,9 +108,15 @@ fn merge_ui(base: &Value, external: &Value, local: &Value) -> Value {
 }
 
 /// Inverse three-way merge for rolling back a failed save: base is what this save wrote,
-/// external is the current disk document, and local is the state before this save. For additive
-/// string lists it removes this save's additions, restores this save's removals and keeps any
-/// elements a concurrent writer added after this save (and applies concurrent base removals).
+/// external is the current disk document, and local is the state before this save. A key local did
+/// not change from base keeps the external value (including a concurrent deletion such as
+/// `clear_model_references`); a key external did not change restores local. When both changed the
+/// same object, distinct fields are merged recursively, while a non-mergeable conflict — the same
+/// scalar leaf, a type change, a deletion/addition of that key, or a non-string array (for example
+/// an object array such as `update_sources`, treated as one atomic value) — keeps the external
+/// (concurrent writer's) value instead of silently reverting it to the pre-save local value.
+/// Additive all-string lists remove this save's additions, restore this save's removals and keep
+/// elements a concurrent writer added after this save (including when local had no list at all).
 fn merge_ui_rollback(base: &Value, external: &Value, local: &Value) -> Value {
     if local == base {
         return external.clone();
@@ -133,25 +143,36 @@ fn merge_ui_rollback(base: &Value, external: &Value, local: &Value) -> Value {
                     if let Some(v) = lv {
                         out.insert(k, v.clone());
                     }
-                } else if let (Some(bv), Some(ev), Some(lv)) = (bv, ev, lv) {
-                    out.insert(k.clone(), merge_ui_rollback(bv, ev, lv));
-                } else if let (Some(Value::Array(b)), Some(Value::Array(e)), None) = (bv, ev, lv) {
-                    // The pre-save document had no such key: treat the absent local list as empty
-                    // so this save's additions are removed while a concurrent writer's additions
-                    // are kept (for example a fresh profile engine_scan).
-                    if b.iter().chain(e).all(Value::is_string) {
-                        let mut remaining: Vec<Value> = Vec::new();
-                        for value in e {
-                            if !b.contains(value) && !remaining.contains(value) {
-                                remaining.push(value.clone());
+                } else {
+                    match (bv, ev, lv) {
+                        (Some(bv @ Value::Object(_)), Some(ev @ Value::Object(_)), Some(lv @ Value::Object(_))) => {
+                            out.insert(k, merge_ui_rollback(bv, ev, lv));
+                        }
+                        (Some(bv @ Value::Array(_)), Some(ev @ Value::Array(_)), Some(lv @ Value::Array(_))) => {
+                            out.insert(k, merge_ui_rollback(bv, ev, lv));
+                        }
+                        (Some(Value::Array(b)), Some(Value::Array(e)), None) if b.iter().chain(e).all(Value::is_string) => {
+                            // The pre-save document had no such key: treat the absent local list as
+                            // empty so this save's additions are removed while a concurrent writer's
+                            // additions are kept (for example a fresh profile engine_scan).
+                            let mut remaining: Vec<Value> = Vec::new();
+                            for value in e {
+                                if !b.contains(value) && !remaining.contains(value) {
+                                    remaining.push(value.clone());
+                                }
+                            }
+                            if !remaining.is_empty() {
+                                out.insert(k, Value::Array(remaining));
                             }
                         }
-                        if !remaining.is_empty() {
-                            out.insert(k, Value::Array(remaining));
+                        // Both sides changed this key to non-mergeable values (scalars, type
+                        // changes, deletions/additions, non-string arrays): preserve external.
+                        (_, ev, _) => {
+                            if let Some(v) = ev {
+                                out.insert(k, v.clone());
+                            }
                         }
                     }
-                } else if let Some(v) = lv {
-                    out.insert(k, v.clone());
                 }
             }
             Value::Object(out)
@@ -171,11 +192,84 @@ fn merge_ui_rollback(base: &Value, external: &Value, local: &Value) -> Value {
                         out.push(v.clone());
                     }
                 }
-                return Value::Array(out);
+                Value::Array(out)
+            } else {
+                // Object arrays and mixed arrays are atomic leaves; keep the concurrent external value.
+                external.clone()
             }
-            local.clone()
         }
-        _ => local.clone(),
+        _ => external.clone(),
+    }
+}
+
+#[cfg(test)]
+mod ui_merge_tests {
+    use super::{merge_ui, merge_ui_rollback};
+    use serde_json::json;
+
+    #[test]
+    fn forward_merge_keeps_local_on_scalar_and_non_string_array_conflicts() {
+        // Both sides changed the same scalar leaf: the desktop's local value wins.
+        let base = json!({ "theme": "remind" });
+        let external = json!({ "theme": "auto" });
+        let local = json!({ "theme": "system" });
+        assert_eq!(merge_ui(&base, &external, &local), local);
+
+        // Object arrays are atomic leaves, not element-wise merged: local wins a conflict.
+        let base = json!({ "update_sources": [{ "label": "base" }] });
+        let external = json!({ "update_sources": [{ "label": "cli" }] });
+        let local = json!({ "update_sources": [{ "label": "desktop" }] });
+        assert_eq!(merge_ui(&base, &external, &local), local);
+    }
+
+    #[test]
+    fn rollback_keeps_external_on_same_key_scalar_object_and_non_string_array_conflicts() {
+        // The failed save's local change is undone, but a concurrent external change to the same
+        // leaf is preserved rather than reverted to the pre-save local value.
+        let base = json!({ "theme": "dark" });
+        let external = json!({ "theme": "system" });
+        let local = json!({ "theme": "light" });
+        assert_eq!(merge_ui_rollback(&base, &external, &local), external);
+
+        // A concurrent deletion is a change too: rollback must not resurrect the deleted key.
+        let base = json!({ "current_model": { "repo": "local/A" }, "theme": "dark" });
+        let external = json!({ "theme": "dark" });
+        let local = json!({ "current_model": { "repo": "local/OLD" }, "theme": "light" });
+        assert_eq!(merge_ui_rollback(&base, &external, &local), json!({ "theme": "light" }));
+
+        // Non-string arrays (update_sources objects) are atomic leaves; rollback keeps the
+        // concurrent external array instead of restoring the pre-save local array.
+        let base = json!({ "update_sources": [{ "label": "written" }] });
+        let external = json!({ "update_sources": [{ "label": "concurrent" }] });
+        let local = json!({ "update_sources": [{ "label": "before" }] });
+        assert_eq!(merge_ui_rollback(&base, &external, &local), external);
+    }
+
+    #[test]
+    fn rollback_merges_distinct_object_fields_and_keeps_external_leaf_conflicts() {
+        let base = json!({ "model": { "repo": "acme/base", "file": "written.gguf", "engine": "llama_cpp" } });
+        let external = json!({ "model": { "repo": "acme/concurrent", "file": "written.gguf", "engine": "other" } });
+        let local = json!({ "model": { "repo": "acme/old", "file": "old.gguf", "engine": "llama_cpp" } });
+        let merged = merge_ui_rollback(&base, &external, &local);
+        assert_eq!(merged["model"]["repo"], "acme/concurrent", "external same-field change wins: {merged}");
+        assert_eq!(merged["model"]["file"], "old.gguf", "the failed local file change is rolled back: {merged}");
+        assert_eq!(merged["model"]["engine"], "other", "a concurrent leaf conflict keeps external: {merged}");
+    }
+}
+
+/// Refuse to merge or overwrite a desktop preferences file that is not a JSON object. Used by
+/// ordinary saves and rollback: a corrupt file is left exactly as it is so the person can recover it.
+fn ensure_ui_object(path: &Path, bytes: &[u8], state: &str) -> std::io::Result<()> {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(_)) => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} {state} is not a JSON object; leaving it unchanged", path.display()),
+        )),
+        Err(e) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} {state} is not valid JSON ({e}); leaving it unchanged", path.display()),
+        )),
     }
 }
 
@@ -953,7 +1047,9 @@ impl App {
     /// command line changed another field since the baseline this process read or wrote, a three-way merge
     /// keeps those external changes instead of overwriting them with the stale in-memory snapshot. A fresh
     /// profile that has no desktop-ui.json yet (no baseline) still merges with the current disk document so
-    /// CLI-written fields such as engine_scan and disk-only fields survive the desktop's first save.
+    /// CLI-written fields such as engine_scan and disk-only fields survive the desktop's first save. If an
+    /// existing desktop-ui.json is not a valid JSON object (corrupt), the write is refused with an
+    /// `InvalidData` error and the file is left untouched instead of being silently overwritten.
     /// Returns the value actually saved so the caller can publish the merged value.
     pub fn write_ui(&self, v: &Value) -> std::io::Result<Value> {
         self.write_ui_commit(v).map(|write| write.merged)
@@ -968,6 +1064,9 @@ impl App {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        if let Some(bytes) = &disk {
+            ensure_ui_object(&self.ui_path, bytes, "on disk")?;
+        }
         let baseline = self.ui_baseline.lock().unwrap().clone();
         let mut out = v.clone();
         match (&disk, &baseline) {
@@ -997,11 +1096,14 @@ impl App {
     /// Roll back a desktop write after the runtime half of the same save failed. The file lock is
     /// taken and the current bytes are compared with the bytes this save wrote. If no other writer
     /// changed the file since, the exact previous bytes are restored (or the file removed when it
-    /// did not exist). If a concurrent writer (for example the CLI adding engine_scan) changed the
-    /// file after this write, the failed local change is backed out of the current document by an
-    /// inverse three-way merge, keeping the concurrent write. The merge baseline is kept aligned
-    /// with the unpublished in-memory preferences passed by the caller, so a following save_ui
-    /// still merges with (and keeps) the concurrent disk fields instead of overwriting them.
+    /// did not exist). If a concurrent writer (for example the CLI adding engine_scan or clearing a
+    /// removed model) changed the file after this write, the failed local change is backed out of the
+    /// current document by an inverse three-way merge, keeping the concurrent write; same-key
+    /// conflicts preserve the concurrent external value (see `merge_ui_rollback`). A current file
+    /// that is corrupt (not a valid JSON object) is left untouched and reported as `InvalidData`.
+    /// The merge baseline is kept aligned with the unpublished in-memory preferences passed by the
+    /// caller, so a following save_ui still merges with (and keeps) the concurrent disk fields
+    /// instead of overwriting them.
     pub fn restore_ui_if_unchanged(&self, before: &Option<Vec<u8>>, expected_written: Option<&[u8]>) -> std::io::Result<()> {
         let memory = self.ui.lock().unwrap_or_else(|p| p.into_inner()).clone();
         self.restore_ui_inner(before, expected_written, Some(&memory))
@@ -1029,6 +1131,9 @@ impl App {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        if let Some(bytes) = &current {
+            ensure_ui_object(&self.ui_path, bytes, "during rollback")?;
+        }
         if let Some(expected) = expected_written {
             if current.as_deref() == Some(expected) {
                 return self.restore_ui_exact(before, unpublished_memory);
@@ -1046,15 +1151,6 @@ impl App {
                 let Some(expected) = expected_written else {
                     return self.restore_ui_exact(before, unpublished_memory);
                 };
-                match serde_json::from_slice::<Value>(&cur_bytes) {
-                    Ok(Value::Object(_)) => {}
-                    _ => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("{} changed to a document that is not a JSON object during rollback; leaving it as it is", self.ui_path.display()),
-                        ))
-                    }
-                }
                 let base = super::settings::load_ui_from_bytes(expected);
                 let external = super::settings::load_ui_from_bytes(&cur_bytes);
                 let local = match before {
