@@ -38,8 +38,53 @@ async function showModelRow(page) {
   await page.waitForTimeout(120);
 }
 
-for (const theme of ['dark', 'light']) {
-  const u = await open('zh-CN', theme);
+async function assertCentered(page, expectedLabels, context) {
+  const metrics = await page.evaluate(() => [...document.querySelectorAll('.live-model-option')].map((b) => {
+    const r = b.getBoundingClientRect();
+    const cs = getComputedStyle(b);
+    const range = document.createRange();
+    range.selectNodeContents(b);
+    const text = range.getBoundingClientRect();
+    const lines = [...range.getClientRects()].filter((x) => x.width > 0 && x.height > 0);
+    const frameX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
+    return {
+      variant: b.dataset.variant,
+      label: b.textContent.trim(),
+      width: r.width,
+      height: r.height,
+      dx: Math.abs((text.left + text.right) / 2 - (r.left + r.right) / 2),
+      dy: Math.abs((text.top + text.bottom) / 2 - (r.top + r.bottom) / 2),
+      textWidth: text.width,
+      availableTextWidth: r.width - frameX,
+      lineRects: lines.length,
+      textAlign: cs.textAlign,
+      whiteSpace: cs.whiteSpace,
+      alignItems: cs.alignItems,
+      justifyContent: cs.justifyContent,
+      overflowX: b.scrollWidth - b.clientWidth,
+      overflowY: b.scrollHeight - b.clientHeight,
+    };
+  }));
+  assert.deepEqual(metrics.map((x) => x.label), expectedLabels, `${context}: short labels`);
+  for (const m of metrics) {
+    assert.equal(m.whiteSpace, 'nowrap', `${context}: ${m.variant} never wraps`);
+    assert.equal(m.textAlign, 'center', `${context}: ${m.variant} text centered`);
+    assert.equal(m.alignItems, 'center', `${context}: ${m.variant} vertically centered`);
+    assert.equal(m.justifyContent, 'center', `${context}: ${m.variant} horizontally centered`);
+    assert.ok(m.dx <= 1.01, `${context}: ${m.variant} centered horizontally (dx ${m.dx.toFixed(2)})`);
+    assert.ok(m.dy <= 1.01, `${context}: ${m.variant} centered vertically (dy ${m.dy.toFixed(2)})`);
+    assert.equal(m.lineRects, 1, `${context}: ${m.variant} stays on one line`);
+    assert.ok(m.textWidth <= m.availableTextWidth + 0.5, `${context}: ${m.variant} label ${m.textWidth.toFixed(1)}px fits inside ${m.availableTextWidth.toFixed(1)}px without squeezing`);
+    assert.ok(m.overflowX <= 1 && m.overflowY <= 1, `${context}: ${m.variant} no overflow`);
+    assert.ok(m.height >= 28 && m.height <= 40, `${context}: ${m.variant} keeps its small framed height`);
+  }
+  assert.ok(Math.abs(metrics[0].width - metrics[1].width) <= 1, `${context}: both framed options keep equal width`);
+}
+
+for (const [lang, theme] of [['zh-CN', 'dark'], ['zh-CN', 'light'], ['en', 'dark'], ['en', 'light']]) {
+  const zh = lang === 'zh-CN';
+  const labels = zh ? ['原版', 'Abliterated'] : ['Original', 'Abliterated'];
+  const u = await open(lang, theme);
   const page = u.page;
   const initial = await page.evaluate(() => [...document.querySelectorAll('[data-action="live-model-variant"]')].map((b) => ({
     variant: b.dataset.variant,
@@ -48,13 +93,12 @@ for (const theme of ['dark', 'light']) {
     hasParagraph: !!b.querySelector('p'),
     height: Math.round(b.getBoundingClientRect().height),
   })));
-  assert.deepEqual(initial.map((x) => x.label), ['原版', 'Abliterated']);
+  assert.deepEqual(initial.map((x) => x.label), labels);
   assert.deepEqual(initial.map((x) => x.pressed), ['true', 'false']);
   assert.ok(initial.every((x) => !x.hasParagraph), 'only short labels, no explanatory paragraph');
   assert.ok(initial.every((x) => x.height >= 28 && x.height <= 40), `small framed options: ${JSON.stringify(initial)}`);
   const group = await page.evaluate(() => {
     const g = document.querySelector('.live-model-choice');
-    const style = g ? getComputedStyle(g) : null;
     return {
       role: g?.getAttribute('role'),
       aria: g?.getAttribute('aria-label'),
@@ -65,8 +109,9 @@ for (const theme of ['dark', 'light']) {
   assert.equal(group.role, 'group');
   assert.equal(group.options, 2);
   assert.notEqual(group.border, 'none');
+  await assertCentered(page, labels, `${lang} ${theme} original`);
   await showModelRow(page);
-  await page.screenshot({ path: path.join(out, `live-model-choice-zh-${theme}.png`) });
+  if (zh) await page.screenshot({ path: path.join(out, `live-model-choice-zh-${theme}.png`) });
 
   await page.click('[data-action="live-model-variant"][data-variant="abliterated"]');
   await page.waitForFunction(() => document.querySelector('[data-action="live-model-variant"][data-variant="abliterated"]')?.getAttribute('aria-pressed') === 'true');
@@ -80,15 +125,21 @@ for (const theme of ['dark', 'light']) {
   assert.ok(selected.originalStillThere);
   // Switching keeps the dialog open and the tier picker present for the chosen model.
   assert.equal(await page.locator('#live-model-tier').count(), 1);
+  await assertCentered(page, labels, `${lang} ${theme} abliterated`);
   await showModelRow(page);
-  await page.screenshot({ path: path.join(out, `live-model-choice-abliterated-zh-${theme}.png`) });
+  if (zh) await page.screenshot({ path: path.join(out, `live-model-choice-abliterated-zh-${theme}.png`) });
 
+  // A narrow panel keeps both labels centered on one line without squeezing or overflow.
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.waitForTimeout(160);
+  await assertCentered(page, labels, `${lang} ${theme} narrow abliterated`);
   // Back to the default model: the choice is explicit and does not remove either state.
   await page.click('[data-action="live-model-variant"][data-variant="original"]');
   await page.waitForFunction(() => document.querySelector('[data-action="live-model-variant"][data-variant="original"]')?.getAttribute('aria-pressed') === 'true');
   assert.equal(await page.evaluate(() => window.__mockLive?.variant), 'original');
+  await assertCentered(page, labels, `${lang} ${theme} narrow original`);
   u.done();
   await u.browser.close();
-  console.log(`ok ${theme}: ${out}`);
+  console.log(`ok ${lang} ${theme}: ${out}`);
 }
 console.log('live model choice proof ok');
