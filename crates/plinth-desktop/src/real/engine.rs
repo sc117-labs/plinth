@@ -1924,7 +1924,7 @@ pub fn engine_scan_remove(app: &App, path: &str) -> Result<Value, String> {
 
 /// Publish a validated build and only then update the active pointer. A failure
 /// remains in the temporary library until the caller drops it.
-fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smoke: &plinth_engines::update::smoke::SmokeReport, previous: Option<String>, staged: bool) -> Value {
+fn switch_after_smoke(lib: &EngLibrary, id: EngineId, mut build: InstalledBuild, smoke: &plinth_engines::update::smoke::SmokeReport, previous: Option<String>, staged: bool) -> Value {
     let name = plinth_engines::active::dir_name(&build);
     let now = plinth_engines::active::read(lib, id).map(|p| p.active);
     let mut build_json = json!({
@@ -1936,20 +1936,19 @@ fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smo
         return json!({ "ok": false, "build": build_json, "smoke": smoke, "active": now, "previous": previous, "kept": previous });
     }
     if staged {
-        let dest = lib.build_dir(id, &name);
-        let publish = || -> std::io::Result<()> {
-            std::fs::create_dir_all(lib.engines_dir(id))?;
-            if dest.exists() {
-                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "an engine build with that version and backend is already installed"));
+        // The staged folder lives in a private temp library. Publish it through the shared
+        // managed-parent validation, destination lock and atomic no-replace move so an existing
+        // target is never overwritten and a failure leaves it untouched; the temp library drops
+        // and removes this attempt's private staging folder on return.
+        match plinth_engines::engine_build::publish_staged_build(lib, id, &build) {
+            Ok(published) => {
+                build_json["root"] = json!(published.root.display().to_string());
+                build_json["exe"] = json!(published.server_exe.display().to_string());
+                build = published;
             }
-            std::fs::rename(&build.root, &dest)
-        };
-        if let Err(e) = publish() {
-            return json!({ "ok": false, "build": build_json, "smoke": smoke, "active": now, "error": e.to_string() });
-        }
-        build_json["root"] = json!(dest.display().to_string());
-        if let Ok(rel) = build.server_exe.strip_prefix(&build.root) {
-            build_json["exe"] = json!(dest.join(rel).display().to_string());
+            Err(e) => {
+                return json!({ "ok": false, "build": build_json, "smoke": smoke, "active": now, "error": e.to_string() });
+            }
         }
     }
     if now.as_deref() == Some(name.as_str()) {
@@ -2047,7 +2046,11 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
         .ok_or_else(|| UiErr::of(Coded::new(Code::EngineFoundNone).with("engine", id.label()).path("path", Path::new(root))))?;
     let before = a.installed();
     let previous = plinth_engines::active::read(&lib, id).map(|p| p.active).or_else(|| before.first().map(plinth_engines::active::dir_name));
-    let dest = lib.build_dir(id, &BuildRef { engine: id, version: found.version.clone(), backend: found.backend }.dir_name());
+    let found_ref = BuildRef { engine: id, version: found.version.clone(), backend: found.backend };
+    let found_name = found_ref.checked_dir_name().map_err(|why| {
+        ui(Code::InvalidRequest, &[("detail", json!(format!("the found build version cannot be installed: {why}")))], &[])
+    })?;
+    let dest = lib.build_dir(id, &found_name);
     app.log(handle, "info", "engines", format!("Using {} {} found at {}", id.label(), found.version, found.root.display()));
     // The window hears the test move, step by step: the import first, then each check the start-up test finishes.
     let tell = |stage: &str, step: Option<&SmokeStep>| {
@@ -2290,13 +2293,13 @@ mod tests {
         std::fs::create_dir_all(&current).unwrap();
         plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b100-cuda", None, "the current build").unwrap();
         let stage = tempfile::tempdir_in(t.path()).unwrap();
-        let dest = EngLibrary::new(stage.path()).build_dir(EngineId::LlamaCpp, "b200-cuda");
-        std::fs::create_dir_all(&dest).unwrap();
+        let dest = EngLibrary::new(stage.path()).build_dir(EngineId::LlamaCpp, "b200-cuda12");
+        write_staged_llama_fixture(&dest);
         let build = InstalledBuild {
             build: BuildRef { engine: EngineId::LlamaCpp, version: "b200".into(), backend: Backend::Cuda12 },
             root: dest.clone(),
             bin_dir: dest.clone(),
-            server_exe: dest.join("llama-server.exe"),
+            server_exe: dest.join(plinth_engines::llama_cpp::builds::server_exe_name()),
             mode: plinth_engines::InstallMode::Hardlinked,
             commit: None,
             components: Default::default(),
@@ -2315,16 +2318,75 @@ mod tests {
         let out = switch_after_smoke(&lib, EngineId::LlamaCpp, build.clone(), &failed, Some("b100-cuda".into()), true);
         assert_eq!(out["ok"], false, "{out}");
         assert_eq!(plinth_engines::active::read(&lib, EngineId::LlamaCpp).unwrap().active, "b100-cuda");
-        assert!(!lib.build_dir(EngineId::LlamaCpp, "b200-cuda").exists(), "a failed build is never published");
+        assert!(!lib.build_dir(EngineId::LlamaCpp, "b200-cuda12").exists(), "a failed build is never published");
 
-        std::fs::create_dir_all(&dest).unwrap();
+        write_staged_llama_fixture(&dest);
         let build = InstalledBuild { root: dest.clone(), ..build };
         let passed = plinth_engines::update::smoke::SmokeReport { passed: true, failure: None, ..failed };
         let out = switch_after_smoke(&lib, EngineId::LlamaCpp, build, &passed, Some("b100-cuda".into()), true);
         assert_eq!(out["ok"], true, "{out}");
         let now = plinth_engines::active::read(&lib, EngineId::LlamaCpp).unwrap();
-        assert_eq!(now.active, "b200-cuda");
+        assert_eq!(now.active, "b200-cuda12");
         assert_eq!(now.previous.as_deref(), Some("b100-cuda"), "the build replaced is remembered for a rollback");
+    }
+
+    fn write_staged_llama_fixture(dest: &std::path::Path) {
+        std::fs::create_dir_all(dest).unwrap();
+        std::fs::write(dest.join(plinth_engines::llama_cpp::builds::server_exe_name()), b"not a program").unwrap();
+        let record = json!({
+            "engine": "llama_cpp", "version": "b200", "backend": "cuda12", "commit": null,
+            "mode": "hardlinked", "external_dir": null, "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        });
+        std::fs::write(dest.join("engine.json"), serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    }
+
+    /// A desktop staged publication must use atomic no-replace: an existing destination (even an
+    /// empty folder or a user file) stays byte-for-byte untouched, the staged build stays where the
+    /// caller owns it, and the active pointer is not moved to the failed publication.
+    #[test]
+    fn a_staged_desktop_publication_never_replaces_an_existing_destination() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = EngLibrary::new(t.path().join("lib"));
+        let current = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
+        std::fs::create_dir_all(&current).unwrap();
+        plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b100-cpu", None, "the current build").unwrap();
+        let victim = lib.build_dir(EngineId::LlamaCpp, "b200-cuda12");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("my-notes.txt"), b"precious user notes").unwrap();
+        let stage = tempfile::tempdir_in(t.path()).unwrap();
+        let staged_root = EngLibrary::new(stage.path()).build_dir(EngineId::LlamaCpp, "b200-cuda12");
+        write_staged_llama_fixture(&staged_root);
+        let staged_before = std::fs::read(staged_root.join("engine.json")).unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::LlamaCpp, version: "b200".into(), backend: Backend::Cuda12 },
+            root: staged_root.clone(),
+            bin_dir: staged_root.clone(),
+            server_exe: staged_root.join(plinth_engines::llama_cpp::builds::server_exe_name()),
+            mode: plinth_engines::InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        };
+        let smoke = plinth_engines::update::smoke::SmokeReport {
+            passed: true,
+            kind: plinth_engines::update::smoke::SmokeKind::VersionAndHealth,
+            version_line: None,
+            model: None,
+            steps: vec![],
+            failure: None,
+            failure_code: None,
+            elapsed_ms: 1,
+            log_dir: t.path().join("logs"),
+        };
+        let out = switch_after_smoke(&lib, EngineId::LlamaCpp, build, &smoke, Some("b100-cpu".into()), true);
+        assert_eq!(out["ok"], json!(false), "the occupied destination must refuse publication: {out}");
+        assert!(out["error"].as_str().is_some_and(|e| e.contains("already exists")), "{out}");
+        assert_eq!(std::fs::read(victim.join("my-notes.txt")).unwrap(), b"precious user notes", "the existing victim is untouched");
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1, "nothing was published into the occupied destination");
+        assert_eq!(plinth_engines::active::read(&lib, EngineId::LlamaCpp).unwrap().active, "b100-cpu");
+        assert_eq!(std::fs::read(staged_root.join("engine.json")).unwrap(), staged_before, "the caller's staged build is not moved or modified");
+        drop(stage);
+        assert!(!staged_root.exists(), "the desktop's private staging folder is cleaned when it is dropped");
     }
 
     /// Issue #179: the factory behind the management API builds an adapter for every engine (the person's own scan

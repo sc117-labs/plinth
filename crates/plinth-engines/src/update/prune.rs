@@ -9,12 +9,22 @@
 //! * its folder and every folder between it and the library root are ordinary directories (links,
 //!   junctions and escapes are refused) and its canonical path is exactly inside
 //!   `<library>/engines/llama_cpp`;
-//! * its server program is not running;
+//! * its server program is not running (on Unix a write-open of a running executable fails with
+//!   `ETXTBSY`, matching Windows sharing/lock errors 32/33);
 //! * it is moved atomically into a private quarantine name in that trusted folder, re-verified by
 //!   identity, canonical path and install-record content, and then only its verified installed
-//!   entries are removed one by one through stable directory handles. A directory is never handed
-//!   to unconditional recursive deletion after validation: unexpected, added or changed content is
-//!   preserved and the remaining folder is put back.
+//!   entries are removed one by one through stable directory handles. On Unix every open/list/
+//!   unlink is relative to the held directory handle (`openat`/`fstatat`/`unlinkat`); on Windows
+//!   directory handles refuse delete sharing and the validated lineage handles are held so the
+//!   quarantine path cannot be renamed away and replaced by a junction during deletion. A
+//!   directory is never handed to unconditional recursive deletion after validation: unexpected,
+//!   added or changed content is preserved and the remaining folder is put back.
+//!
+//! A same-user process that already holds an open file descriptor can still change bytes between
+//! the final per-entry hash and the unlink; no cooperative lock can prevent a non-cooperating
+//! writer on Unix. Every unchecked tree entry is refused before it is touched, and each file is
+//! re-verified through its no-follow handle immediately before deletion to keep that residual
+//! window as small as the operating system allows.
 //!
 //! Pruning runs only after an update has passed its start-up test and `active.json` was written,
 //! and a problem while pruning never turns a good update into a failure.
@@ -68,32 +78,7 @@ pub fn select(rows: &[Row], active: Option<&str>, previous: Option<&str>) -> Vec
     rows.iter().filter(|r| !keep.contains(&r.folder.as_str())).map(|r| r.folder.clone()).collect()
 }
 
-fn plain_directory(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !crate::reparse::metadata_is_link(path, &meta))
-}
-
-/// The identity of the directory at `path`, without following a link in its last component.
-/// `None` for a link, a file, an unreadable path or a platform that cannot tell the identity.
-fn directory_identity(path: &Path) -> Option<FileIdentity> {
-    let mut open = std::fs::OpenOptions::new();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Attributes only; never recall a cloud directory just to read its identity.
-        open.access_mode(0x0080); // FILE_READ_ATTRIBUTES
-        open.custom_flags(0x0200_0000 | 0x0020_0000 | 0x0010_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL
-    }
-    #[cfg(not(windows))]
-    {
-        open.read(true);
-    }
-    let file = open.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if crate::reparse::handle_is_link(path, &file, &meta) || !meta.is_dir() {
-        return None;
-    }
-    plinth_runtime::filelock::file_identity(&file)
-}
+use crate::managed::{directory_identity, plain_directory};
 
 fn is_already_exists(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::AlreadyExists || matches!(e.raw_os_error(), Some(17 | 80 | 183))
@@ -209,6 +194,37 @@ fn run_before_delete_hook(quarantine: &Path) {
     });
     #[cfg(not(test))]
     let _ = quarantine;
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_FILE_OPEN_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, windows))]
+fn set_before_file_open_hook(hook: impl FnOnce(&Path) + 'static) {
+    BEFORE_FILE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(all(test, windows))]
+fn clear_before_file_open_hook() {
+    BEFORE_FILE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+#[cfg(windows)]
+fn run_before_file_open_hook(dir: &Path) {
+    #[cfg(test)]
+    BEFORE_FILE_OPEN_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(dir);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = dir;
 }
 
 const ENGINE_JSON_NAME: &str = "engine.json";
@@ -383,7 +399,7 @@ struct DirectoryHandle {
 
 #[cfg(unix)]
 impl DirectoryHandle {
-    fn open_verified(path: &Path, expected: FileIdentity) -> std::result::Result<Self, String> {
+    fn open_plain_dir(path: &Path) -> std::result::Result<Self, String> {
         use std::ffi::CString;
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
@@ -405,20 +421,15 @@ impl DirectoryHandle {
         }
         let identity = plinth_runtime::filelock::file_identity(&file)
             .ok_or_else(|| format!("{} identity could not be confirmed", path.display()))?;
-        if identity != expected {
-            return Err(format!("{} was replaced", path.display()));
-        }
         Ok(Self { file, identity })
     }
 
-    fn reattach(&self) -> std::result::Result<Self, String> {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        let fd = unsafe { libc::dup(self.file.as_raw_fd()) };
-        if fd < 0 {
-            return Err(format!("a folder handle could not be duplicated ({})", std::io::Error::last_os_error()));
+    fn open_verified(path: &Path, expected: FileIdentity) -> std::result::Result<Self, String> {
+        let handle = Self::open_plain_dir(path)?;
+        if handle.identity != expected {
+            return Err(format!("{} was replaced", path.display()));
         }
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        Ok(Self { file, identity: self.identity })
+        Ok(handle)
     }
 
     fn open_child_dir(&self, name: &str) -> std::result::Result<Self, String> {
@@ -445,12 +456,11 @@ impl DirectoryHandle {
         Ok(Self { file, identity })
     }
 
-    fn open_relative(&self, components: &[String]) -> std::result::Result<Self, String> {
-        let mut current = self.reattach()?;
-        for name in components {
-            current = current.open_child_dir(name)?;
+    fn with_relative<T>(&self, components: &[String], f: impl FnOnce(&Self) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
+        match components.split_first() {
+            Some((name, rest)) => self.open_child_dir(name)?.with_relative(rest, f),
+            None => f(self),
         }
-        Ok(current)
     }
 
     fn list_names(&self) -> std::result::Result<Vec<String>, String> {
@@ -576,20 +586,29 @@ impl DirectoryHandle {
 #[cfg(windows)]
 struct DirectoryHandle {
     path: PathBuf,
-    _file: std::fs::File,
+    file: std::fs::File,
+    #[allow(dead_code)]
     identity: FileIdentity,
 }
 
 #[cfg(windows)]
 impl DirectoryHandle {
-    fn open_plain(path: &Path, expected: Option<FileIdentity>) -> std::result::Result<Self, String> {
+    fn open_verified(path: &Path, expected: FileIdentity) -> std::result::Result<Self, String> {
         use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        const FILE_LIST_DIRECTORY: u32 = 0x0001;
         const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
         let mut open = std::fs::OpenOptions::new();
-        open.access_mode(FILE_READ_ATTRIBUTES);
+        // DELETE access is what Windows checks against the share mode when another handle tries to
+        // rename or delete this directory; refusing FILE_SHARE_DELETE then keeps the verified name
+        // held while we delete. Every child operation is also handle-relative (see `nt_open`), so
+        // even a path swap could not redirect deletion outside this validated directory.
+        open.access_mode(DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+        open.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
         open.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
         let file = open
             .open(path)
@@ -600,53 +619,205 @@ impl DirectoryHandle {
         }
         let identity = plinth_runtime::filelock::file_identity(&file)
             .ok_or_else(|| format!("{} identity could not be confirmed", path.display()))?;
-        if let Some(expected) = expected {
-            if identity != expected {
-                return Err(format!("{} was replaced", path.display()));
-            }
+        if identity != expected {
+            return Err(format!("{} was replaced", path.display()));
         }
-        Ok(Self { path: path.to_path_buf(), _file: file, identity })
+        Ok(Self { path: path.to_path_buf(), file, identity })
     }
 
-    fn open_verified(path: &Path, expected: FileIdentity) -> std::result::Result<Self, String> {
-        Self::open_plain(path, Some(expected))
-    }
-
-    fn reattach(&self) -> std::result::Result<Self, String> {
-        Self::open_plain(&self.path, Some(self.identity))
+    /// Opens one plain path component relative to this directory handle using `NtCreateFile` with
+    /// `RootDirectory` set to the held handle. The absolute path is never re-resolved, so renaming
+    /// the directory or replacing its path with a junction cannot redirect this open elsewhere.
+    fn nt_open(&self, name: &str, access: u32, share: u32, options: u32) -> std::io::Result<std::fs::File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+        use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+        use windows_sys::Wdk::Storage::FileSystem::{NtCreateFile, FILE_OPEN};
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not one plain folder entry name"));
+        }
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        let name_len = (wide.len() - 1) * 2;
+        let unicode = UNICODE_STRING {
+            Length: name_len as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: self.file.as_raw_handle() as HANDLE,
+            ObjectName: &unicode,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let mut handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: `unicode` and `attributes` live for the call; `RootDirectory` is `self.file`'s live
+        // handle; the remaining optional inputs are null/zero as NtCreateFile accepts.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &attributes,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                share,
+                FILE_OPEN,
+                options,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            // SAFETY: pure status mapping call.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        if handle.is_null() {
+            return Err(std::io::Error::other("NtCreateFile returned no handle"));
+        }
+        // SAFETY: NtCreateFile returned ownership of this fresh handle.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle) })
     }
 
     fn open_child_dir(&self, name: &str) -> std::result::Result<Self, String> {
-        Self::open_plain(&self.path.join(name), None)
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_LIST_DIRECTORY: u32 = 0x0001;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_SHARE_READ: u32 = 0x0001;
+        const FILE_SHARE_WRITE: u32 = 0x0002;
+        const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+        let label = self.path.join(name);
+        let file = self
+            .nt_open(
+                name,
+                DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT,
+            )
+            .map_err(|e| format!("`{name}` could not be opened safely ({e})"))?;
+        let meta = file.metadata().map_err(|e| format!("`{name}` could not be inspected ({e})"))?;
+        if crate::reparse::handle_is_link(&label, &file, &meta) || !meta.is_dir() {
+            return Err(format!("`{name}` is a link or not an ordinary folder"));
+        }
+        let identity = plinth_runtime::filelock::file_identity(&file)
+            .ok_or_else(|| format!("`{name}` identity could not be confirmed"))?;
+        Ok(Self { path: label, file, identity })
     }
 
-    fn open_relative(&self, components: &[String]) -> std::result::Result<Self, String> {
-        let mut current = self.reattach()?;
-        for name in components {
-            current = current.open_child_dir(name)?;
+    fn with_relative<T>(&self, components: &[String], f: impl FnOnce(&Self) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
+        match components.split_first() {
+            Some((name, rest)) => self.open_child_dir(name)?.with_relative(rest, f),
+            None => f(self),
         }
-        Ok(current)
     }
 
     fn list_names(&self) -> std::result::Result<Vec<String>, String> {
-        let rd = std::fs::read_dir(&self.path).map_err(|e| format!("{} could not be listed ({e})", self.path.display()))?;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{RtlNtStatusToDosError, HANDLE, STATUS_BUFFER_OVERFLOW, STATUS_NO_MORE_FILES};
+        use windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_INFORMATION;
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+        use windows_sys::Wdk::Storage::FileSystem::{FileDirectoryInformation, NtQueryDirectoryFile};
+        let mut buf = [0u64; 4096];
+        let byte_len = buf.len() * std::mem::size_of::<u64>();
+        let name_field = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileName);
+        let len_field = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileNameLength);
+        let next_field = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, NextEntryOffset);
         let mut names = Vec::new();
-        for entry in rd {
-            let entry = entry.map_err(|e| format!("{} could not be listed ({e})", self.path.display()))?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "a folder entry has a name that cannot be removed safely".to_string())?;
-            names.push(name);
+        let mut restart = 1u8;
+        loop {
+            let mut iosb = IO_STATUS_BLOCK::default();
+            // SAFETY: `buf` is aligned and `byte_len` bytes long; the handle is live for the call.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    self.file.as_raw_handle() as HANDLE,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null(),
+                    &mut iosb,
+                    buf.as_mut_ptr().cast(),
+                    byte_len as u32,
+                    FileDirectoryInformation,
+                    0,
+                    std::ptr::null(),
+                    restart,
+                )
+            };
+            restart = 0;
+            if status == STATUS_NO_MORE_FILES {
+                break;
+            }
+            if status != 0 && status != STATUS_BUFFER_OVERFLOW {
+                // SAFETY: pure status mapping call.
+                let code = unsafe { RtlNtStatusToDosError(status) };
+                let e = std::io::Error::from_raw_os_error(code as i32);
+                return Err(format!("{} could not be listed ({e})", self.path.display()));
+            }
+            let filled = iosb.Information.min(byte_len);
+            let bytes_ptr = buf.as_ptr() as *const u8;
+            let mut offset = 0usize;
+            while offset < filled {
+                if offset + next_field + 4 > filled || offset + len_field + 4 > filled {
+                    return Err(format!("{} returned an invalid directory entry", self.path.display()));
+                }
+                // SAFETY: bounds checked above against `filled` for these record fields; `bytes_ptr`
+                // is a byte pointer into the aligned buffer.
+                let next = unsafe { (bytes_ptr.add(offset + next_field) as *const u32).read_unaligned() } as usize;
+                let fn_len = unsafe { (bytes_ptr.add(offset + len_field) as *const u32).read_unaligned() } as usize;
+                if fn_len % 2 != 0 || offset + name_field > filled || offset + name_field + fn_len > filled {
+                    return Err(format!("{} returned an invalid directory entry", self.path.display()));
+                }
+                if fn_len > 0 {
+                    // SAFETY: bounds checked above; the name is UTF-16 code units inside the returned record.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(bytes_ptr.add(offset + name_field) as *const u16, fn_len / 2)
+                    };
+                    let name = String::from_utf16(raw)
+                        .map_err(|_| "a folder entry has a name that cannot be removed safely".to_string())?;
+                    if name != "." && name != ".." {
+                        names.push(name);
+                    }
+                }
+                if next == 0 {
+                    break;
+                }
+                offset = offset
+                    .checked_add(next)
+                    .ok_or_else(|| "a folder listing overflowed".to_string())?;
+                if offset >= filled {
+                    return Err(format!("{} returned an invalid directory entry", self.path.display()));
+                }
+            }
         }
         names.sort();
         Ok(names)
     }
 
     fn entry_kind(&self, name: &str) -> std::result::Result<EntryKind, String> {
-        let path = self.path.join(name);
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("`{name}` could not be inspected ({e})"))?;
-        if crate::reparse::metadata_is_link(&path, &meta) {
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_SHARE_READ: u32 = 0x0001;
+        const FILE_SHARE_WRITE: u32 = 0x0002;
+        const FILE_SHARE_DELETE: u32 = 0x0004;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+        let label = self.path.join(name);
+        let file = self
+            .nt_open(
+                name,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT,
+            )
+            .map_err(|e| format!("`{name}` could not be inspected ({e})"))?;
+        let meta = file.metadata().map_err(|e| format!("`{name}` could not be inspected ({e})"))?;
+        if crate::reparse::handle_is_link(&label, &file, &meta) {
             return Ok(EntryKind::LinkOrOther);
         }
         if meta.is_file() {
@@ -659,26 +830,34 @@ impl DirectoryHandle {
     }
 
     fn delete_verified_file(&self, name: &str, expected: &builds::FileRecord) -> std::result::Result<u64, String> {
-        use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
-            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
-            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
         };
+        const DELETE: u32 = 0x0001_0000;
         const FILE_READ_DATA: u32 = 0x0001;
         const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-        let path = self.path.join(name);
-        let mut open = std::fs::OpenOptions::new();
-        open.read(true);
-        open.access_mode(DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES);
-        open.share_mode(0);
-        open.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
-        let mut file = open
-            .open(&path)
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_SHARE_READ: u32 = 0x0001;
+        const FILE_SHARE_WRITE: u32 = 0x0002;
+        const FILE_SHARE_DELETE: u32 = 0x0004;
+        const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+        let label = self.path.join(name);
+        run_before_file_open_hook(&self.path);
+        let mut file = self
+            .nt_open(
+                name,
+                DELETE | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT,
+            )
             .map_err(|e| format!("`{name}` could not be opened safely ({e})"))?;
         let meta = file.metadata().map_err(|e| format!("`{name}` could not be inspected ({e})"))?;
-        if crate::reparse::handle_is_link(&path, &file, &meta) || !meta.is_file() {
+        if crate::reparse::handle_is_link(&label, &file, &meta) || !meta.is_file() {
             return Err(format!("`{name}` is a link or not a plain file"));
         }
         if meta.len() != expected.size {
@@ -706,15 +885,40 @@ impl DirectoryHandle {
             return Err(format!("`{name}` could not be deleted ({})", std::io::Error::last_os_error()));
         }
         drop(file);
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(size),
+        // Confirm through the bound directory handle, never by re-resolving the original path.
+        match self.nt_open(
+            name,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT,
+        ) {
+            Err(e) if matches!(e.raw_os_error(), Some(2) | Some(3)) => Ok(size),
             Ok(_) => Err(format!("`{name}` remained after it was marked for deletion")),
             Err(e) => Err(format!("`{name}` could not be confirmed deleted ({e})")),
         }
     }
 
-    fn remove_empty_dir(&self, name: &str) -> std::result::Result<(), String> {
-        std::fs::remove_dir(self.path.join(name)).map_err(|e| format!("`{name}` could not be removed ({e})"))
+    fn delete_self(&self) -> std::result::Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        };
+        let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: `self.file` is a live directory handle opened with DELETE access, and
+        // `disposition` is a valid `FILE_DISPOSITION_INFO` for the call.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                self.file.as_raw_handle() as HANDLE,
+                FileDispositionInfo,
+                &mut disposition as *mut FILE_DISPOSITION_INFO as *mut core::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("{} could not be deleted ({})", self.path.display(), std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 }
 
@@ -766,8 +970,26 @@ fn delete_verified_quarantine(
     install: &builds::DownloadInstall,
 ) -> std::result::Result<u64, String> {
     let tree = expected_tree(install)?;
+    // On Unix the parent and root directory handles are openat-relative; on Windows the root
+    // handle is held with DELETE access/no delete sharing (so its name cannot be renamed away)
+    // and every child open, list, verification and delete is relative to that held handle.
+    #[cfg(unix)]
+    let (parent_handle, _library_guard, _engines_guard) = {
+        let canonical_parent = std::fs::canonicalize(parent).map_err(|e| format!("its engines folder could not be resolved ({e})"))?;
+        let engines_path = canonical_parent
+            .parent()
+            .ok_or_else(|| "its engines folder has no library parent".to_string())?;
+        let library_path = engines_path
+            .parent()
+            .ok_or_else(|| "its engines folder has no library root".to_string())?;
+        let library_guard = DirectoryHandle::open_plain_dir(library_path)?;
+        let engines_guard = DirectoryHandle::open_plain_dir(engines_path)?;
+        let parent_handle = DirectoryHandle::open_verified(parent, parent_id)?;
+        (parent_handle, library_guard, engines_guard)
+    };
+    #[cfg(windows)]
+    let _ = (parent, parent_id);
     let root = DirectoryHandle::open_verified(quarantine, expected_id)?;
-    let parent_handle = DirectoryHandle::open_verified(parent, parent_id)?;
     let quarantine_name = quarantine
         .file_name()
         .and_then(|name| name.to_str())
@@ -780,35 +1002,59 @@ fn delete_verified_quarantine(
     for op in ops {
         match op {
             DeleteOp::File { dir, name, expected, shown } => {
-                let handle = root.open_relative(&dir)?;
-                let deleted = handle
-                    .delete_verified_file(&name, &expected)
+                let deleted = root
+                    .with_relative(&dir, |handle| handle.delete_verified_file(&name, &expected))
                     .map_err(|why| format!("{shown}: {why}"))?;
                 bytes = bytes.checked_add(deleted).ok_or_else(|| "the removed size overflowed".to_string())?;
             }
             DeleteOp::Dir { parent: dir, name, shown } => {
-                let parent = root.open_relative(&dir)?;
-                let child = parent.open_child_dir(&name)?;
-                if !child.list_names()?.is_empty() {
-                    return Err(format!("{shown} received an unexpected entry during deletion"));
-                }
-                drop(child);
-                parent.remove_empty_dir(&name).map_err(|why| format!("{shown}: {why}"))?;
+                root.with_relative(&dir, |parent| {
+                    let child = parent.open_child_dir(&name)?;
+                    if !child.list_names()?.is_empty() {
+                        return Err(format!("{shown} received an unexpected entry during deletion"));
+                    }
+                    #[cfg(unix)]
+                    {
+                        drop(child);
+                        parent.remove_empty_dir(&name).map_err(|why| format!("{shown}: {why}"))?;
+                    }
+                    #[cfg(windows)]
+                    {
+                        child.delete_self().map_err(|why| format!("{shown}: {why}"))?;
+                        drop(child);
+                    }
+                    Ok(())
+                })?;
             }
         }
     }
     if !root.list_names()?.is_empty() {
         return Err("the isolated folder received an unexpected entry during deletion".into());
     }
-    let current_at_name = parent_handle.open_child_dir(quarantine_name)?;
-    if current_at_name.identity != root.identity {
-        return Err("its isolated folder was replaced before it could be removed".into());
+    #[cfg(unix)]
+    {
+        let current_at_name = parent_handle.open_child_dir(quarantine_name)?;
+        if current_at_name.identity != root.identity {
+            return Err("its isolated folder was replaced before it could be removed".into());
+        }
+        drop(current_at_name);
+        drop(root);
+        parent_handle
+            .remove_empty_dir(quarantine_name)
+            .map_err(|why| format!("its isolated folder could not be removed ({why})"))?;
     }
-    drop(current_at_name);
-    drop(root);
-    parent_handle
-        .remove_empty_dir(quarantine_name)
-        .map_err(|why| format!("its isolated folder could not be removed ({why})"))?;
+    #[cfg(windows)]
+    {
+        let _ = quarantine_name;
+        root.delete_self()
+            .map_err(|why| format!("its isolated folder could not be removed ({why})"))?;
+        drop(root);
+        match std::fs::symlink_metadata(quarantine) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err("its isolated folder remained after it was marked for deletion".into()),
+            Err(e) => return Err(format!("its isolated folder could not be confirmed removed ({e})")),
+        }
+    }
     Ok(bytes)
 }
 
@@ -885,6 +1131,12 @@ fn prune_one(lib: &Library, engine: EngineId, name: &str, build: &InstalledBuild
             return Err("it is running right now".into());
         }
         run_before_delete_hook(&quarantine);
+        // Re-check after the hook window too: a process started after isolation has ETXTBSY on
+        // Unix (and Windows refuses even the handle open), so the build is restored instead of
+        // deleting its running files.
+        if super::apply::exe_in_use(&quarantine.join(rel_exe)) {
+            return Err("it is running right now".into());
+        }
         delete_verified_quarantine(&quarantine, &current.path, expected_id, parent_id, &install)
     })();
 
@@ -1095,7 +1347,21 @@ mod tests {
         panic!("no system stub process (System32\\ping.exe or System32\\cmd.exe) was found under {}", root.display());
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn a_user_created_empty_directory_in_an_old_build_is_not_pruned() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = fixture_library(&t);
+        let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
+        let user_dir = old.join("my-empty-folder");
+        std::fs::create_dir(&user_dir).unwrap();
+        let rep = updater_for(&lib).prune_old_builds(EngineId::LlamaCpp).unwrap();
+        assert!(rep.removed.is_empty(), "a build with a user-created directory is not pruned: {rep:?}");
+        assert!(rep.skipped.iter().any(|s| s.contains("b100-cpu")), "the changed build is reported as skipped: {rep:?}");
+        assert!(user_dir.is_dir(), "the user-created empty directory stays in place");
+        assert!(old.join(builds::server_exe_name()).is_file(), "the old build stays intact");
+        assert!(quarantine_entries(&lib).is_empty(), "the restored folder is not left quarantined");
+    }
+
     fn replace_server_and_record(lib: &Library, version: &str, exe: &Path) {
         let root = lib.build_dir(EngineId::LlamaCpp, &format!("{version}-cpu"));
         std::fs::copy(exe, root.join(builds::server_exe_name())).unwrap();
@@ -1104,6 +1370,104 @@ mod tests {
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
         json["source"]["files"] = serde_json::to_value(files).unwrap();
         std::fs::write(&record, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    struct ChildGuard(Option<std::process::Child>);
+
+    #[cfg(unix)]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_unix_build_is_not_pruned_until_it_stops() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = fixture_library(&t);
+        builds::test_build(&lib, "b90", Backend::Cpu, &[]);
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("a real sleep executable is required for the isolated Unix running-build fixture");
+        replace_server_and_record(&lib, "b100", sleep);
+        let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
+        let server = old.join(builds::server_exe_name());
+        let child = std::process::Command::new(&server)
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the isolated copied executable starts from the old build");
+        let mut guard = ChildGuard(Some(child));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(guard.0.as_mut().unwrap().try_wait().unwrap().is_none(), "the fixture executable is still running");
+        let rep = updater_for(&lib).prune_old_builds(EngineId::LlamaCpp).unwrap();
+        let removed: Vec<_> = rep.removed.iter().map(|b| b.folder.as_str()).collect();
+        assert_eq!(removed, vec!["b90-cpu"], "the idle old build is pruned while the running b100 is kept: {rep:?}");
+        assert!(rep.skipped.iter().any(|s| s.contains("b100-cpu") && s.contains("running")), "the running build is reported as skipped: {rep:?}");
+        assert!(server.is_file() && old.join("engine.json").is_file(), "the running build keeps its files");
+        assert!(quarantine_entries(&lib).is_empty(), "the running build is not left quarantined");
+        let mut child = guard.0.take().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(guard);
+        let rep = updater_for(&lib).prune_old_builds(EngineId::LlamaCpp).unwrap();
+        let removed: Vec<_> = rep.removed.iter().map(|b| b.folder.as_str()).collect();
+        assert_eq!(removed, vec!["b100-cpu"], "once the process stops the old build is pruned normally: {rep:?}");
+        assert!(rep.skipped.is_empty(), "nothing remains skipped: {rep:?}");
+        assert!(!old.exists(), "the stopped old build folder is removed");
+        assert!(quarantine_entries(&lib).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_build_started_after_isolation_is_restored_and_not_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = fixture_library(&t);
+        builds::test_build(&lib, "b90", Backend::Cpu, &[]);
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("a real sleep executable is required for the isolated Unix running-build fixture");
+        replace_server_and_record(&lib, "b100", sleep);
+        let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
+        let server_name = builds::server_exe_name();
+        let slot: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>> = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot_for_hook = slot.clone();
+        let server_name_for_hook = server_name.clone();
+        set_before_delete_hook(move |quarantine| {
+            let server = quarantine.join(&server_name_for_hook);
+            let child = std::process::Command::new(&server)
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("the isolated copied executable starts from the quarantined old build");
+            *slot_for_hook.lock().unwrap() = Some(child);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+        let rep = updater_for(&lib).prune_old_builds(EngineId::LlamaCpp).unwrap();
+        clear_before_delete_hook();
+        let mut guard = ChildGuard(slot.lock().unwrap().take());
+        if let Some(child) = guard.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        guard.0 = None;
+        assert_eq!(rep.removed.iter().map(|b| b.folder.as_str()).collect::<Vec<_>>(), vec!["b90-cpu"], "only the idle build is pruned: {rep:?}");
+        assert!(rep.skipped.iter().any(|s| s.contains("b100-cpu") && s.contains("running")), "the build started after isolation is reported as running: {rep:?}");
+        assert!(old.join(&server_name).is_file() && old.join("engine.json").is_file(), "the running build was restored in full");
+        assert!(quarantine_entries(&lib).is_empty(), "the running build is not left quarantined");
     }
 
     #[cfg(windows)]
@@ -1141,6 +1505,102 @@ mod tests {
         assert!(rep.skipped.iter().any(|s| s.contains("b100-cpu")), "the running build is reported as skipped: {rep:?}");
         assert!(server.is_file() && old.join("engine.json").is_file(), "the running build keeps its files");
         assert!(quarantine_entries(&lib).is_empty(), "the running build is not left quarantined");
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) -> std::result::Result<(), String> {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map_err(|e| format!("could not run cmd mklink /J: {e}"))?;
+        if out.status.success() && std::fs::symlink_metadata(link).is_ok() {
+            Ok(())
+        } else {
+            Err(format!(
+                "cmd mklink /J exited with {}: stdout={} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
+    /// Deterministic rebind check: open a verified directory handle, then try both an ordinary
+    /// victim-directory replacement and a junction replacement at its original path. The held
+    /// handle must keep the name bound and leave both outside victims untouched.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_verified_directory_handle_refuses_rebind_to_a_victim_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = fixture_library(&t);
+        let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
+        let id = directory_identity(&old).unwrap();
+        let handle = DirectoryHandle::open_verified(&old, id).unwrap();
+        let moved = t.path().join("moved-quarantine");
+        let rename = std::fs::rename(&old, &moved);
+        assert!(rename.is_err(), "the verified directory handle must refuse a rename/rebind: {rename:?}");
+        let victim = t.path().join("ordinary-victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let victim_file = victim.join(builds::server_exe_name());
+        std::fs::copy(old.join(builds::server_exe_name()), &victim_file).unwrap();
+        let swap = std::fs::rename(&victim, &old);
+        assert!(swap.is_err(), "the original path is still held by the verified directory: {swap:?}");
+        let junction = t.path().join("junction-victim");
+        std::fs::create_dir_all(&junction).unwrap();
+        let junction_file = junction.join(builds::server_exe_name());
+        std::fs::copy(old.join(builds::server_exe_name()), &junction_file).unwrap();
+        let junction_at_old = make_junction(&old, &junction);
+        assert!(junction_at_old.is_err(), "no junction may be placed over the held directory: {junction_at_old:?}");
+        assert_eq!(std::fs::read(&victim_file).unwrap(), b"not a program", "the ordinary victim survives untouched");
+        assert_eq!(std::fs::read(&junction_file).unwrap(), b"not a program", "the junction victim survives untouched");
+        assert!(old.join(builds::server_exe_name()).is_file(), "the verified build itself is still in place");
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&victim);
+        let _ = std::fs::remove_dir_all(&junction);
+    }
+
+    /// Regression for the Windows prune directory-binding finding: while the verified quarantine
+    /// directory handle is held, another process must not be able to rename the quarantine and
+    /// replace its path with a junction to an outside folder whose file has the recorded content.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_quarantine_cannot_be_renamed_to_a_junction_after_reattach() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = fixture_library(&t);
+        let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
+        let server_name = builds::server_exe_name();
+        let outside = t.path().join("outside-victim");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::copy(old.join(&server_name), outside.join(&server_name)).unwrap();
+        let moved = t.path().join("moved-quarantine");
+        let outside_for_hook = outside.clone();
+        let moved_for_hook = moved.clone();
+        let outcome: std::sync::Arc<std::sync::Mutex<Option<std::result::Result<(), String>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let outcome_for_hook = outcome.clone();
+        set_before_file_open_hook(move |quarantine| {
+            let attempt = (|| -> std::result::Result<(), String> {
+                std::fs::rename(quarantine, &moved_for_hook)
+                    .map_err(|e| format!("rename of the held quarantine directory failed: {e}"))?;
+                if let Err(why) = make_junction(quarantine, &outside_for_hook) {
+                    let _ = std::fs::rename(&moved_for_hook, quarantine);
+                    return Err(why);
+                }
+                Ok(())
+            })();
+            *outcome_for_hook.lock().unwrap() = Some(attempt);
+        });
+        let rep = updater_for(&lib).prune_old_builds(EngineId::LlamaCpp).unwrap();
+        clear_before_file_open_hook();
+        let attempt = outcome.lock().unwrap().take().expect("the hook ran between reattach and the file open");
+        assert!(attempt.is_err(), "the held directory handle must refuse a rename/reparse swap: {attempt:?}");
+        assert_eq!(std::fs::read(outside.join(&server_name)).unwrap(), b"not a program", "the outside victim file is untouched");
+        let removed: Vec<_> = rep.removed.iter().map(|b| b.folder.as_str()).collect();
+        assert_eq!(removed, vec!["b100-cpu"], "the real quarantine build is still pruned normally: {rep:?}");
+        assert!(!old.exists(), "the pruned build folder is gone");
+        assert!(quarantine_entries(&lib).is_empty(), "no quarantine folder is left behind");
     }
 
     #[test]

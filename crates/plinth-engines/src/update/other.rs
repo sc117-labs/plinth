@@ -2340,16 +2340,28 @@ impl Updater {
         };
         let mut created_control_guard = RemoveCreatedControlOnDrop(if engine == EngineId::Polystrata { self.take_poly_control_created() } else { None });
         let to_ref = BuildRef { version: meta.build.version.clone(), ..to_ref };
-        let dest = self.lib.build_dir(engine, &to_ref.dir_name());
+        let dir_name = match to_ref.checked_dir_name() {
+            Ok(name) => name,
+            Err(why) => {
+                cleanup(&staging);
+                return Err(OFail::new(
+                    "verify",
+                    Coded::new(Code::UpdateSwitchFailed).with("detail", why.clone()),
+                    format!("The new build folder name cannot be used: {why}. Nothing was installed or switched."),
+                )
+                .into());
+            }
+        };
+        let dest = self.lib.build_dir(engine, &dir_name);
         // A folder of this name that is Plinth's own earlier install of this release, and did not check out above, is set aside
         // when the new build goes in (and removed once it is active). Any other folder of this name is left alone and refused.
         let replaces = if dest.exists() {
             let own = engine_build::installed_from(&dest).is_some_and(|b| is_target_build(&b, target));
             if !own {
                 cleanup(&staging);
-                return Err(Self::hand_made_fail(&to_ref.dir_name()).into());
+                return Err(Self::hand_made_fail(&dir_name).into());
             }
-            Some(dest.with_file_name(format!(".replaced-{}-{}", crate::library::utc_compact(SystemTime::now()), to_ref.dir_name())))
+            Some(dest.with_file_name(format!(".replaced-{}-{}", crate::library::utc_compact(SystemTime::now()), dir_name)))
         } else {
             None
         };
@@ -3473,7 +3485,16 @@ impl Updater {
         if t.engine == EngineId::Polystrata {
             return None;
         }
-        let name = BuildRef { engine: t.engine, version: t.version.clone(), backend: t.backend }.dir_name();
+        let name = match (BuildRef { engine: t.engine, version: t.version.clone(), backend: t.backend }).checked_dir_name() {
+            Ok(name) => name,
+            Err(why) => {
+                return Some(OFail::new(
+                    "verify",
+                    Coded::new(Code::UpdateSwitchFailed).with("detail", why.clone()),
+                    format!("The update folder name cannot be used: {why}. Nothing was changed."),
+                ));
+            }
+        };
         let dest = self.lib.build_dir(t.engine, &name);
         if !dest.exists() || engine_build::installed_from(&dest).is_some_and(|b| is_target_build(&b, t)) {
             return None;

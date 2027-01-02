@@ -2906,9 +2906,12 @@ impl BasaltAdapter {
         }
         let external_components: Vec<(String, PathBuf)> = comp("python").map(|py| vec![("python".into(), py)]).unwrap_or_default();
         let build_ref = BuildRef { engine: self.engine_id(), version, backend: Backend::Cuda13 };
+        let dir_name = build_ref.checked_dir_name().map_err(|why| {
+            Error::Unsupported(format!("the {} build in {} cannot be imported: {why}; nothing was changed.", self.engine_id().as_str(), found.root.display()))
+        })?;
         // An existing build of the same version/backend is returned as it is by import_build (it may be the user's own
         // compiled build); only a newly imported official folder is marked as an official release.
-        let dest = self.library.build_dir(build_ref.engine, &build_ref.dir_name());
+        let dest = self.library.build_dir(build_ref.engine, &dir_name);
         let already_installed = engine_build::installed_from(&dest).is_some();
         let meta = BuildMeta {
             build: build_ref,

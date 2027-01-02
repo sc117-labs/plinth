@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{Progress, ProgressEvent};
 use crate::error::{Error, IoContext, Result};
 use crate::library::{utc_iso, Library};
+use crate::managed::{self, ManagedEngineDir};
 use crate::types::*;
 
 pub mod strata_pair;
@@ -104,6 +105,8 @@ fn installed_from_recovered(dir: &Path) -> Option<InstalledBuild> {
 }
 
 fn installed_record(dir: &Path, j: EngineJson) -> Option<InstalledBuild> {
+    let build = BuildRef { engine: j.engine, version: j.version, backend: j.backend };
+    build.validate().ok()?;
     let server_exe = dir.join(&j.server_exe);
     if !server_exe.is_file() {
         return None;
@@ -124,7 +127,7 @@ fn installed_record(dir: &Path, j: EngineJson) -> Option<InstalledBuild> {
         })
         .collect();
     Some(InstalledBuild {
-        build: BuildRef { engine: j.engine, version: j.version, backend: j.backend },
+        build,
         root: dir.to_path_buf(),
         bin_dir: if j.bin_dir.is_empty() { dir.to_path_buf() } else { dir.join(&j.bin_dir) },
         server_exe,
@@ -626,15 +629,194 @@ pub fn lock_destination(lib: &Library, engine: EngineId, name: &str) -> Result<D
 /// Hardlinks every item into the build folder and writes `engine.json`. Idempotent: a build that
 /// is already there is returned as it is. Fails (and removes the links it made) when a link cannot
 /// be made, for example across volumes; nothing is ever copied.
+/// Where a validated staged build may be published: the checked folder name, the real library's
+/// managed engine parent (with its directory identity for a final re-check), and the staged
+/// folder's own validated engine parent.
+#[derive(Debug, Clone)]
+pub(crate) struct PublishTarget {
+    pub(crate) engine: EngineId,
+    pub(crate) name: String,
+    pub(crate) managed: ManagedEngineDir,
+    pub(crate) parent_id: plinth_runtime::filelock::FileIdentity,
+    pub(crate) staged_managed: ManagedEngineDir,
+    pub(crate) dest: PathBuf,
+}
+
+fn is_already_exists(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AlreadyExists || matches!(e.raw_os_error(), Some(17 | 80 | 183))
+}
+
+fn installed_build_at(engine: EngineId, dir: &Path) -> Option<InstalledBuild> {
+    if engine == EngineId::LlamaCpp {
+        crate::llama_cpp::builds::installed_from(dir)
+    } else {
+        installed_from(dir)
+    }
+}
+
+/// Validates a staged build folder and its destination under a validated managed engine parent.
+/// The staged folder must be a plain direct child of `<staged>/engines/<engine>/<checked name>`,
+/// hold a readable install record for the same engine/version/backend, and the real library's
+/// `<library>/engines/<engine>` lineage must be plain directories resolving inside the library.
+pub(crate) fn validate_staged_publish(lib: &Library, engine: EngineId, staged: &InstalledBuild) -> Result<PublishTarget> {
+    if staged.build.engine != engine {
+        return Err(Error::Unsupported(format!(
+            "the staged {} build is not a {} build; nothing was published",
+            staged.build.engine.as_str(), engine.as_str()
+        )));
+    }
+    let name = staged.build.checked_dir_name().map_err(|why| {
+        Error::Unsupported(format!("the staged {} build cannot be published: {why}; nothing was changed.", engine.as_str()))
+    })?;
+    if staged.root.file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
+        return Err(Error::Unsupported(format!(
+            "the staged folder {} does not have the checked build name {name:?}; nothing was published",
+            staged.root.display()
+        )));
+    }
+    if !managed::plain_directory(&staged.root) {
+        return Err(Error::Unsupported(format!(
+            "the staged folder {} is a link or not an ordinary folder; nothing was published",
+            staged.root.display()
+        )));
+    }
+    let staged_parent = staged
+        .root
+        .parent()
+        .ok_or_else(|| Error::Unsupported(format!("the staged folder {} has no engine parent", staged.root.display())))?;
+    let staged_grand = staged_parent
+        .parent()
+        .ok_or_else(|| Error::Unsupported(format!("the staged folder {} is not below engines/{}", staged.root.display(), engine.as_str())))?;
+    if staged_parent.file_name().and_then(|n| n.to_str()) != Some(engine.as_str())
+        || staged_grand.file_name().and_then(|n| n.to_str()) != Some("engines")
+        || !managed::plain_directory(staged_parent)
+    {
+        return Err(Error::Unsupported(format!(
+            "the staged folder {} is not a plain build below engines/{}; nothing was published",
+            staged.root.display(),
+            engine.as_str()
+        )));
+    }
+    let staged_managed = ManagedEngineDir {
+        path: staged_parent.to_path_buf(),
+        canonical: std::fs::canonicalize(staged_parent).at(staged_parent)?,
+    };
+    if !managed::is_plain_managed_child(&staged_managed, &staged.root) {
+        return Err(Error::Unsupported(format!(
+            "the staged folder {} does not resolve to a plain direct child of {}/engines/{}; nothing was published",
+            staged.root.display(),
+            staged_parent.parent().unwrap_or(staged_parent).display(),
+            engine.as_str()
+        )));
+    }
+    let installed = installed_build_at(engine, &staged.root).ok_or_else(|| Error::NoBuild { engine: engine.as_str().into() })?;
+    if installed.build != staged.build {
+        return Err(Error::Unsupported(format!(
+            "the staged folder {} holds {} {} ({}), not the {} {} ({}); nothing was published",
+            staged.root.display(),
+            installed.build.engine.as_str(), installed.build.version, installed.build.backend.as_str(),
+            engine.as_str(), staged.build.version, staged.build.backend.as_str()
+        )));
+    }
+    let real_managed = managed::ensure_managed_engine_dir(lib, engine)?;
+    let parent_id = managed::directory_identity(&real_managed.path)
+        .ok_or_else(|| Error::Unsupported(format!("{} could not be confirmed as the managed folder; nothing was published", real_managed.path.display())))?;
+    let dest = real_managed.path.join(&name);
+    Ok(PublishTarget { engine, name, managed: real_managed, parent_id, staged_managed, dest })
+}
+
+fn revalidate_staged_publish(lib: &Library, target: &PublishTarget, staged: &InstalledBuild) -> Result<()> {
+    let current = managed::managed_engine_dir(lib, target.engine).ok_or_else(|| {
+        Error::Unsupported("the library's managed engines folder is no longer an ordinary folder inside the library; nothing was published".into())
+    })?;
+    if current != target.managed || managed::directory_identity(&current.path) != Some(target.parent_id) {
+        return Err(Error::Unsupported(
+            "the library's managed engines folder changed while the build was staged; nothing was published".into(),
+        ));
+    }
+    if !managed::is_plain_managed_child(&target.staged_managed, &staged.root) {
+        return Err(Error::Unsupported(
+            "the staged build folder changed into a link or moved while it was staged; nothing was published".into(),
+        ));
+    }
+    let installed = installed_build_at(target.engine, &staged.root).ok_or_else(|| Error::NoBuild { engine: target.engine.as_str().into() })?;
+    if installed.build != staged.build {
+        return Err(Error::Unsupported(
+            "the staged build record changed while it was staged; nothing was published".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Publishes a staged build into the real library while the caller already holds its destination
+/// lock. Uses an atomic no-replace move; an established destination is never overwritten or
+/// removed and the staged folder is left intact on failure for its owner to clean up.
+pub(crate) fn publish_staged_locked(lib: &Library, target: &PublishTarget, staged: &InstalledBuild) -> Result<InstalledBuild> {
+    revalidate_staged_publish(lib, target, staged)?;
+    match crate::fsretry::rename_no_replace_atomic(&staged.root, &target.dest) {
+        Ok(()) => {}
+        Err(e) if is_already_exists(&e.error) => {
+            return Err(Error::ImportConflict(format!(
+                "{} already exists; Plinth left the existing folder untouched and did not publish over it",
+                target.dest.display()
+            )))
+        }
+        Err(e) => {
+            return Err(Error::Unsupported(format!(
+                "{} could not be published with an atomic no-replace move ({}); the existing target was left untouched",
+                target.dest.display(),
+                e.error
+            )))
+        }
+    }
+    let current = managed::managed_engine_dir(lib, target.engine);
+    if current.as_ref() != Some(&target.managed) || !managed::is_plain_managed_child(&target.managed, &target.dest) {
+        return Err(Error::Unsupported(format!(
+            "the published build at {} did not remain a plain direct child of the managed folder; it was left there for inspection",
+            target.dest.display()
+        )));
+    }
+    let installed = installed_build_at(target.engine, &target.dest).ok_or_else(|| Error::NoBuild { engine: target.engine.as_str().into() })?;
+    if installed.build != staged.build {
+        return Err(Error::Unsupported(format!(
+            "the published build at {} does not match the staged build",
+            target.dest.display()
+        )));
+    }
+    Ok(installed)
+}
+
+/// Publishes a staged build for desktop found-build flows through the shared managed-parent
+/// validation, destination lock and atomic no-replace move. Existing destinations are left
+/// untouched; the caller owns and cleans its private staging folder when publication fails.
+pub fn publish_staged_build(lib: &Library, engine: EngineId, staged: &InstalledBuild) -> Result<InstalledBuild> {
+    let target = validate_staged_publish(lib, engine, staged)?;
+    let _destination = lock_destination(lib, engine, &target.name)?;
+    publish_staged_locked(lib, &target, staged)
+}
+
+fn checked_meta_name(meta: &BuildMeta) -> Result<String> {
+    meta.build.checked_dir_name().map_err(|why| {
+        Error::Unsupported(format!(
+            "the {} build in {} cannot be imported: {why}; nothing was changed.",
+            meta.build.engine.as_str(),
+            meta.imported_from.display()
+        ))
+    })
+}
+
 pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &dyn Progress) -> Result<InstalledBuild> {
-    let _destination = lock_destination(lib, meta.build.engine, &meta.build.dir_name())?;
+    let name = checked_meta_name(meta)?;
+    let _destination = lock_destination(lib, meta.build.engine, &name)?;
     import_build_in_locked_destination(lib, meta, items, sink)
 }
 
 /// [`import_build`] for a caller that already holds the destination lock, so its shape comparison
 /// and the import are one serialized decision.
 pub(crate) fn import_build_in_locked_destination(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &dyn Progress) -> Result<InstalledBuild> {
-    let dest = lib.build_dir(meta.build.engine, &meta.build.dir_name());
+    let name = checked_meta_name(meta)?;
+    let managed = managed::ensure_managed_engine_dir(lib, meta.build.engine)?;
+    let dest = managed.path.join(&name);
     match installed_from_checked(&dest) {
         Ok(Some(done)) => return Ok(done),
         Ok(None) => {}
@@ -645,7 +827,7 @@ pub(crate) fn import_build_in_locked_destination(lib: &Library, meta: &BuildMeta
             )))
         }
     }
-    let task = format!("import {} {}", meta.build.engine, meta.build.dir_name());
+    let task = format!("import {} {}", meta.build.engine, name);
     let mut files = Vec::new();
     for it in items {
         collect_files(&it.from, &it.to, &mut files)?;
@@ -734,6 +916,7 @@ pub(crate) fn write_referenced(dest: &Path, meta: &BuildMeta, items: &[LinkItem]
 /// `manifest` says whether the caller writes the install manifest next to it right away: `true` for a trusted install or update
 /// (from the manifest feature on), `false` for a folder imported by hand, which has none.
 pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manifest: bool) -> Result<()> {
+    checked_meta_name(meta)?;
     let mut components = BTreeMap::new();
     for (name, rel) in &meta.linked_components {
         components.insert(name.clone(), format!("{ROOT_PREFIX}{}", rel_string(rel)));
@@ -1153,6 +1336,62 @@ mod tests {
         assert_eq!(installed_builds(&lib, EngineId::Basalt).len(), 1);
         // a folder put in by hand has no install manifest, and its record says so
         assert_eq!(install_record(&b.root).unwrap().manifest, Some(false));
+    }
+
+    fn staged_basalt_fixture(root: &Path) -> (Library, InstalledBuild) {
+        let src = root.join("proto");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::create_dir_all(src.join("serve/sub")).unwrap();
+        std::fs::write(src.join("bin/basalt.exe"), b"exe").unwrap();
+        std::fs::write(src.join("serve/__init__.py"), b"x").unwrap();
+        std::fs::write(src.join("serve/sub/a.py"), b"y").unwrap();
+        let stage_lib = Library::new(root.join("stage-lib"));
+        let items = [
+            LinkItem { from: src.join("bin/basalt.exe"), to: PathBuf::from("src/bin/basalt.exe") },
+            LinkItem { from: src.join("serve"), to: PathBuf::from("src/serve") },
+        ];
+        let staged = import_build(&stage_lib, &meta(), &items, &NoProgress).unwrap();
+        (stage_lib, staged)
+    }
+
+    #[test]
+    fn publishing_a_staged_build_is_atomic_no_replace_and_keeps_the_existing_target() {
+        let t = tempfile::tempdir().unwrap();
+        let (_stage_lib, staged) = staged_basalt_fixture(&t.path().join("staged"));
+        let staged_before = crate::llama_cpp::builds::hash_tree(&staged.root).unwrap();
+        let real = Library::new(t.path().join("real-lib"));
+        let victim = real.build_dir(EngineId::Basalt, "v1-cuda13");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("my-notes.txt"), b"precious user notes").unwrap();
+        let err = publish_staged_build(&real, EngineId::Basalt, &staged).unwrap_err();
+        assert!(matches!(err, Error::ImportConflict(_)), "an occupied destination is refused: {err:?}");
+        assert_eq!(std::fs::read(victim.join("my-notes.txt")).unwrap(), b"precious user notes");
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1, "nothing was published into the existing victim");
+        assert!(staged.root.is_dir(), "the staged folder stays intact for its owner to clean");
+        assert_eq!(crate::llama_cpp::builds::hash_tree(&staged.root).unwrap(), staged_before, "the staged folder is unchanged");
+        let real_parent = real.engines_dir(EngineId::Basalt);
+        assert_eq!(std::fs::read_dir(&real_parent).unwrap().count(), 1, "the real parent gained no other entry");
+
+        std::fs::remove_dir_all(&victim).unwrap();
+        let published = publish_staged_build(&real, EngineId::Basalt, &staged).unwrap();
+        assert_eq!(published.root, victim);
+        assert!(published.server_exe.is_file(), "the published build is readable at its final path");
+        assert!(!staged.root.exists(), "the staged folder was moved into its final name");
+        assert_eq!(installed_builds(&real, EngineId::Basalt).len(), 1);
+        assert!(std::fs::read_dir(&real_parent).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".plinth-staging-")));
+    }
+
+    #[test]
+    fn publishing_a_staged_build_refuses_a_path_like_version_before_any_join() {
+        let t = tempfile::tempdir().unwrap();
+        let (_stage_lib, mut staged) = staged_basalt_fixture(&t.path().join("staged"));
+        staged.build.version = "../../../escape".into();
+        let real = Library::new(t.path().join("real-lib"));
+        let err = publish_staged_build(&real, EngineId::Basalt, &staged).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        assert!(!real.root().exists(), "nothing in the real library is touched before validation");
+        assert!(!t.path().join("escape-cuda13").exists(), "no escaped folder is created");
+        assert!(staged.root.is_dir(), "the refused staged folder is left untouched");
     }
 
     #[test]
