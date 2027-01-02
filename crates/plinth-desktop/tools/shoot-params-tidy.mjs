@@ -192,12 +192,24 @@ for (const engine of ENGINES) {
     await shot(page, 'llama_cpp-720x400-zh-dark.png');
     if (checkMode) {
       await verifyPage('llama.cpp zh-CN dark 720x400', page, 'llama_cpp', catalog);
-      const kb = await page.evaluate(async () => {
-        const ids = [...document.querySelectorAll('#params-search-row input, #params-controls-card .param input:not([type=checkbox]), #params-controls-card .param select')].filter((e) => !e.closest('details:not([open])') && !e.disabled && e.getBoundingClientRect().width > 0);
-        ids.forEach((e) => e.focus());
-        return { focused: document.activeElement === ids[ids.length - 1], tabbable: ids.every((e) => e.tabIndex >= 0 || e.tagName === 'INPUT' || e.tagName === 'SELECT'), count: ids.length };
+      // Real Tab presses, not a direct focus() call: every visible focusable control in the card (inputs, selects,
+      // ranges, checkboxes, info buttons and their buttons) must be reached in its DOM order.
+      const expected = await page.evaluate(() => {
+        const card = document.getElementById('params-controls-card');
+        const list = [...card.querySelectorAll('input, select, button, summary')].filter((e) => {
+          const r = e.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && !e.disabled && !e.closest('details:not([open])') && e.tabIndex >= 0;
+        });
+        return list.map((e, i) => { const k = `tab-${i + 1}`; e.dataset.tabkey = k; return k; });
       });
-      check('llama.cpp 720x400: keyboard reaches every visible control', kb.focused && kb.tabbable, JSON.stringify(kb));
+      await page.evaluate(() => { const m = document.getElementById('main'); if (m) m.scrollTop = 0; document.getElementById('h-params')?.focus(); });
+      const seen = [];
+      for (let i = 0; i < 160 && seen.length < expected.length; i++) {
+        await page.keyboard.press('Tab');
+        const k = await page.evaluate(() => document.activeElement?.dataset?.tabkey || '');
+        if (k && !seen.includes(k)) seen.push(k);
+      }
+      check('llama.cpp 720x400: keyboard reaches every visible control in order', expected.length > 0 && JSON.stringify(seen) === JSON.stringify(expected), `expected ${expected.length}: ${expected.join(',')} | saw ${seen.length}: ${seen.join(',')}`);
       const bar = await page.evaluate(() => {
         const b = document.getElementById('params-save-bar').getBoundingClientRect();
         return { visible: b.top >= 0 && b.bottom <= innerHeight + 1 && b.width <= innerWidth + 1, bottom: Math.round(b.bottom), inner: innerHeight };

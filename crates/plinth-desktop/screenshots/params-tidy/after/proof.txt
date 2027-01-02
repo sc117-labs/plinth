@@ -79,7 +79,7 @@ PASS  llama.cpp zh-CN dark 720x400: option labels keep one row height  -- [36]
 PASS  llama.cpp zh-CN dark 720x400: no horizontal overflow  -- 0
 PASS  llama.cpp zh-CN dark 720x400: layout row audit
 PASS  llama.cpp zh-CN dark 720x400: one-line labels fit (en)
-PASS  llama.cpp 720x400: keyboard reaches every visible control  -- {"focused":true,"tabbable":true,"count":11}
+PASS  llama.cpp 720x400: keyboard reaches every visible control in order  -- expected 13: tab-1,tab-2,tab-3,tab-4,tab-5,tab-6,tab-7,tab-8,tab-9,tab-10,tab-11,tab-12,tab-13 | saw 13: tab-1,tab-2,tab-3,tab-4,tab-5,tab-6,tab-7,tab-8,tab-9,tab-10,tab-11,tab-12,tab-13
 PASS  llama.cpp 720x400: save bar stays inside the window  -- {"visible":true,"bottom":366,"inner":400}
 PASS  basalt zh-CN dark 1280x900: only supported options are rendered  -- extra= missing=
 PASS  basalt zh-CN dark 1280x900: no unsupported placeholders or 'why' rows  -- why=0 dis=0 notes=0
