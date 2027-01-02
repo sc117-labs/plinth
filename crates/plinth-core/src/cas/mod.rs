@@ -435,15 +435,22 @@ impl Cas {
         self.assert_canonical_beneath_root(parent_of_blob)?;
         let meta = fs::symlink_metadata(&blob).at(&blob)?;
 
-        if dest.exists() {
-            if same_file::is_same_file(&blob, dest).unwrap_or(false) {
-                return Ok(MaterializeOutcome {
-                    dest: dest.into(),
-                    placement: Placement::AlreadyPresent,
-                    warnings: vec![],
-                });
+        // Check the directory entry itself (without following symlinks or junctions): a dangling
+        // link still exists and must never be replaced. Metadata errors other than NotFound are
+        // reported instead of being treated as "missing".
+        match fs::symlink_metadata(dest) {
+            Ok(_) => {
+                if same_file::is_same_file(&blob, dest).unwrap_or(false) {
+                    return Ok(MaterializeOutcome {
+                        dest: dest.into(),
+                        placement: Placement::AlreadyPresent,
+                        warnings: vec![],
+                    });
+                }
+                return Err(Error::DestinationExists { path: dest.into() });
             }
-            return Err(Error::DestinationExists { path: dest.into() });
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io { path: dest.into(), source: e }),
         }
         let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent).at(parent)?;
@@ -466,19 +473,18 @@ impl Cas {
                     });
                 }
                 ensure_space(parent, meta.len(), copy.reserve_bytes)?;
-                // Copy into a fresh hidden sibling instead of a predictable `<dest>.plinth-partial`:
-                // a pre-existing file with that name may be the person's and is never touched.
-                let partial_path = unique_partial_beside(dest);
-                let (actual, n) = copy_hashing(&blob, &partial_path).at(&blob)?;
-                let mut partial = TmpGuard::new(partial_path, None);
+                // Copy into a fresh, owned hidden sibling in the same folder instead of a predictable
+                // `<dest>.plinth-partial`: an existing user file or directory is never opened, overwritten
+                // or removed, and cleanup only removes the exact file this invocation created.
+                let mut partial = create_partial_beside(dest).at(dest)?;
+                let (actual, n) = copy_hashing_to(&blob, partial.file_mut()).at(&blob)?;
                 if actual != hash {
                     return Err(Error::CorruptBlob {
                         hash: hash.into(),
                         problem: format!("content hashes to {actual}; the copy was discarded"),
                     });
                 }
-                fs::rename(partial.path(), dest).at(dest)?;
-                partial.disarm();
+                publish_partial_no_replace(&mut partial, dest)?;
                 Ok(MaterializeOutcome {
                     dest: dest.into(),
                     placement: Placement::Copied,
@@ -899,16 +905,201 @@ fn path_under_plain_dirs(root: &Path, path: &Path) -> bool {
     true
 }
 
-/// A fresh hidden partial file next to `dest` for materialize's copy fallback. The file is never
-/// created here; the copy uses `create_new`, so an existing entry is never overwritten or removed.
-fn unique_partial_beside(dest: &Path) -> PathBuf {
+/// An owned temporary file created beside `dest` for materialize's copy fallback. It holds the
+/// created file's identity, so dropping it removes the path only while it still names this exact
+/// file; a pre-existing entry (including `<dest>.plinth-partial`) is never touched.
+struct PartialFile {
+    path: PathBuf,
+    owner: Option<same_file::Handle>,
+    armed: bool,
+}
+
+impl PartialFile {
+    fn create(path: PathBuf, file: File) -> std::io::Result<Self> {
+        let owner = match same_file::Handle::from_file(file) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // `create_new` made this path exclusively for us; remove that fresh file again.
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        Ok(PartialFile { path, owner: Some(owner), armed: true })
+    }
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    fn file_mut(&mut self) -> &mut File {
+        self.owner.as_mut().expect("partial file is owned").as_file_mut()
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+    fn cleanup_if_owned(&mut self) {
+        let Some(owner) = &self.owner else { return };
+        let still_ours = same_file::Handle::from_path(&self.path).is_ok_and(|current| &current == owner);
+        if still_ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+    /// After a publish, remove the old partial name only if it still names this owned file (a
+    /// hard-link publish leaves it behind; a moved publish already removed it), then disarm.
+    fn finish_published(&mut self) {
+        self.cleanup_if_owned();
+        self.disarm();
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.cleanup_if_owned();
+    }
+}
+
+/// Publish the completed partial at `dest` without replacing any existing directory entry.
+/// `no_replace_publish` uses an atomic no-replace move or hard link; when the destination exists
+/// (including dangling symlinks/junctions created during the copy), the destination is preserved
+/// and the owned partial is cleaned by its guard.
+fn publish_partial_no_replace(partial: &mut PartialFile, dest: &Path) -> Result<()> {
+    match no_replace_publish(partial.path(), dest) {
+        Ok(()) => {
+            partial.finish_published();
+            Ok(())
+        }
+        Err(e) => {
+            let destination_now_exists = fs::symlink_metadata(dest).is_ok();
+            if destination_now_exists || e.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(Error::DestinationExists { path: dest.into() })
+            } else {
+                Err(Error::Io { path: dest.into(), source: e })
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn no_replace_publish(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "source path contains a NUL byte"))?;
+    let dst_c = CString::new(dest.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "destination path contains a NUL byte"))?;
+    let rc = unsafe { libc::renameat2(libc::AT_FDCWD, src_c.as_ptr(), libc::AT_FDCWD, dst_c.as_ptr(), libc::RENAME_NOREPLACE) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => publish_by_hardlink(src, dest),
+        _ => Err(err),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn no_replace_publish(src: &Path, dest: &Path) -> std::io::Result<()> {
+    publish_by_hardlink(src, dest)
+}
+
+/// A hard link is an atomic no-replace publication on the Unix fallback when a filesystem does not
+/// support `RENAME_NOREPLACE` (or on Unix platforms without `renameat2`). The partial name is
+/// cleaned by `finish_published`; if hard links are unsupported too, publication fails safely
+/// instead of falling back to a replacing rename.
+#[cfg(unix)]
+fn publish_by_hardlink(src: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::hard_link(src, dest)
+}
+
+#[cfg(windows)]
+fn no_replace_publish(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let src = win_wide_path(src);
+    let dest = win_wide_path(dest);
+    // No MOVEFILE_REPLACE_EXISTING: an existing destination (file, directory, symlink or
+    // junction, even when dangling) makes the move fail instead of replacing it.
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dest.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Convert a path to a NUL-terminated wide Windows path in verbatim form, so long destination
+/// names and forward-slash spellings work with MoveFileExW without resolving links or `..`.
+#[cfg(windows)]
+fn win_wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut units: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    for unit in &mut units {
+        if *unit == b'/' as u16 {
+            *unit = b'\\' as u16;
+        }
+    }
+    let is_unc = units.starts_with(&[b'\\' as u16, b'\\' as u16]);
+    let already_verbatim = units.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    let mut out = Vec::with_capacity(units.len() + 8);
+    if already_verbatim {
+        out.extend(units);
+    } else if is_unc {
+        out.extend("\\\\?\\UNC\\".encode_utf16());
+        out.extend(&units[2..]);
+    } else if units.len() >= 2 && units[1] == b':' as u16 {
+        let first = units[0];
+        if (b'A' as u16..=b'Z' as u16).contains(&first) || (b'a' as u16..=b'z' as u16).contains(&first) {
+            out.extend("\\\\?\\".encode_utf16());
+            out.extend(units);
+        } else {
+            out.extend(units);
+        }
+    } else {
+        out.extend(units);
+    }
+    out.push(0);
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+fn no_replace_publish(_src: &Path, _dest: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic no-replace publish is not supported on this platform"))
+}
+
+/// Choose a fresh hidden partial name in `dest`'s own folder (so the final rename is atomic). The
+/// name is random plus process/time/counter and independent of the destination basename, so a valid
+/// long destination never fails with a too-long temporary component.
+fn partial_candidate_beside(dest: &Path, attempt: u64) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut random = [0u8; 8];
+    let _ = getrandom::fill(&mut random);
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    // Short fixed-length hidden name, independent of the destination basename so a valid long
-    // destination never fails with a too-long temporary component.
-    parent.join(format!(".plinth-partial-{}-{nanos:x}-{n}", std::process::id()))
+    parent.join(format!(".plinth-partial-{}-{nanos:x}-{n}-{attempt}-{}", std::process::id(), hex::encode(random)))
+}
+
+/// Create the hidden partial file beside `dest`, retrying with a fresh name if a concurrent or
+/// pre-existing entry already occupies a candidate. `create_new` never opens or truncates an
+/// existing file or directory.
+fn create_partial_beside(dest: &Path) -> std::io::Result<PartialFile> {
+    create_owned_partial(|attempt| partial_candidate_beside(dest, attempt))
+}
+
+fn create_owned_partial(mut candidate: impl FnMut(u64) -> PathBuf) -> std::io::Result<PartialFile> {
+    for attempt in 0..64u64 {
+        let path = candidate(attempt);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return PartialFile::create(path, file),
+            // Windows reports an existing directory as PermissionDenied, so retry whenever the
+            // candidate path already exists, not only on AlreadyExists.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || fs::symlink_metadata(&path).is_ok() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not choose a fresh temporary file beside the destination"))
 }
 
 /// Normalize a store root lexically (drop `.` and trailing separators) without resolving links or
@@ -987,32 +1178,42 @@ fn ensure_space(dir: &Path, needed: u64, reserve: u64) -> Result<()> {
 }
 
 /// Copy `src` to a new file `dst`, hashing the bytes as they pass. Returns `(sha256, length)`.
-/// On error the partial `dst` is removed.
+/// On error the partial `dst` is removed (only if this call created it).
 fn copy_hashing(src: &Path, dst: &Path) -> std::io::Result<(String, u64)> {
     let mut created = false;
     let result = (|| {
         let mut input = File::open(src)?;
         let mut output = OpenOptions::new().write(true).create_new(true).open(dst)?;
         created = true;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; BUF_SIZE];
-        let mut total = 0u64;
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            output.write_all(&buf[..n])?;
-            total += n as u64;
-        }
-        output.sync_all()?;
-        Ok((hex::encode(hasher.finalize()), total))
+        copy_hashing_to_file(&mut input, &mut output)
     })();
     if result.is_err() && created {
         let _ = fs::remove_file(dst);
     }
     result
+}
+
+/// Copy `src` into an already-created, invocation-owned file, hashing the bytes as they pass.
+fn copy_hashing_to(src: &Path, dst: &mut File) -> std::io::Result<(String, u64)> {
+    let mut input = File::open(src)?;
+    copy_hashing_to_file(&mut input, dst)
+}
+
+fn copy_hashing_to_file(input: &mut File, output: &mut File) -> std::io::Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    output.sync_all()?;
+    Ok((hex::encode(hasher.finalize()), total))
 }
 
 #[cfg(test)]
@@ -1043,11 +1244,54 @@ mod tests {
     fn materialize_copy_temp_name_is_short_even_for_a_long_destination_name() {
         let name = format!("{}.bin", "a".repeat(248));
         let dest = PathBuf::from("dir").join(&name);
-        let tmp = unique_partial_beside(&dest);
+        let tmp = partial_candidate_beside(&dest, 0);
         let tmp_name = tmp.file_name().unwrap().to_string_lossy();
         assert!(tmp_name.len() <= 255, "temp component must fit the common filename limit: {} bytes", tmp_name.len());
         assert!(tmp_name.starts_with(".plinth-partial-"), "{tmp_name}");
         assert_eq!(tmp.parent(), dest.parent());
+    }
+
+    #[test]
+    fn partial_file_creation_retries_file_and_directory_collisions_without_removing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken_file = dir.path().join("taken-file");
+        fs::write(&taken_file, b"user file").unwrap();
+        let taken_dir = dir.path().join("taken-dir");
+        fs::create_dir(&taken_dir).unwrap();
+        fs::write(taken_dir.join("note.txt"), b"user note").unwrap();
+        let fresh = dir.path().join("fresh-partial");
+        let mut attempts = 0;
+        let partial = create_owned_partial(|attempt| {
+            attempts += 1;
+            match attempt {
+                0 => taken_file.clone(),
+                1 => taken_dir.clone(),
+                _ => fresh.clone(),
+            }
+        })
+        .expect("a free candidate is chosen after collisions");
+        assert_eq!(attempts, 3, "both an existing file and an existing directory are skipped");
+        assert_eq!(partial.path(), fresh.as_path());
+        assert_eq!(fs::read(&taken_file).unwrap(), b"user file");
+        assert_eq!(fs::read(taken_dir.join("note.txt")).unwrap(), b"user note");
+        drop(partial);
+        assert!(!fresh.exists(), "the owned partial is cleaned up on drop");
+        assert_eq!(fs::read(&taken_file).unwrap(), b"user file", "the pre-existing file is untouched");
+        assert_eq!(fs::read(taken_dir.join("note.txt")).unwrap(), b"user note", "the pre-existing directory is untouched");
+    }
+
+    #[test]
+    fn partial_file_drop_does_not_remove_a_replaced_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = create_owned_partial(|attempt| dir.path().join(format!("partial-{attempt}"))).unwrap();
+        let path = partial.path().to_path_buf();
+        // Simulate another writer moving our temporary path away and putting its own file there.
+        let moved = dir.path().join("moved-away");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"replacement user file").unwrap();
+        drop(partial);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement user file", "cleanup must not delete a different file at the path");
+        assert_eq!(fs::read(&moved).unwrap(), b"", "our own empty temporary file was only moved");
     }
 
     #[test]
