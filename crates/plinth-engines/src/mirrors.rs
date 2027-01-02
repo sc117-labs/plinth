@@ -196,7 +196,7 @@ mod tests {
     use super::*;
 
     const GH: &str = "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata.tar.gz";
-    const CODELOAD: &str = "https://codeload.github.com/simplexai-labs/PolyStrata/zip/461eeedf";
+    const CODELOAD: &str = "https://codeload.github.com/simplexai-labs/PolyStrata/zip/6d1d4bc6";
     const RAW: &str = "https://raw.githubusercontent.com/Niko1221/Strata/f60fcb3/terminal/tools/make_profile.py";
     const NVIDIA: &str =
         "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.0.96-archive.zip";

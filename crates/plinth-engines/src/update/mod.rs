@@ -412,6 +412,11 @@ pub struct Updater {
     default_proxy: Option<String>,
     /// Converter pins added by a test for a stand-in Basalt release (see [`with_basalt_converter_pin`](Self::with_basalt_converter_pin)).
     basalt_converter_pins: Vec<(String, assets::Asset)>,
+    /// PolyStrata Control pins added by a test for a stand-in PolyStrata release (see [`with_poly_control_pin`](Self::with_poly_control_pin)).
+    poly_control_pins: Vec<(String, assets::Asset)>,
+    /// The fresh PolyStrata Control component folder this updater published for the update in progress; removed if the
+    /// update fails before the build switch so the old library state is left as it was.
+    poly_control_created: std::sync::Mutex<Option<std::path::PathBuf>>,
     // Reuse a checked tag within the preflight and installation of a single update.
     converter_cache: std::sync::Mutex<Option<other::TargetFile>>,
     // A desktop job owns its updater. Keep the exact write, not a later read of active.json.
@@ -436,6 +441,8 @@ impl Updater {
             default_dl: true,
             default_proxy: proxy.map(str::to_string),
             basalt_converter_pins: Vec::new(),
+            poly_control_pins: Vec::new(),
+            poly_control_created: Default::default(),
             converter_cache: Default::default(),
             polystrata_switch: Default::default(),
             manifest: crate::engine_manifest::TrustedCache::default(),
@@ -591,6 +598,29 @@ impl Updater {
     /// The pinned converter source for a Basalt release, if Plinth has one.
     pub(crate) fn basalt_converter_pin(&self, release_tag: &str) -> Option<assets::Asset> {
         self.basalt_converter_pins.iter().find(|(t, _)| t == release_tag).map(|(_, a)| *a).or_else(|| assets::basalt_converter_pin(release_tag))
+    }
+
+    /// Adds a Control pin for a stand-in PolyStrata release (tests only). Production pins live in [`crate::assets`]
+    /// and pair every verified release tag with its own Control source.
+    #[doc(hidden)]
+    pub fn with_poly_control_pin(mut self, release_tag: &str, asset: assets::Asset) -> Self {
+        self.poly_control_pins.push((release_tag.to_string(), asset));
+        self
+    }
+
+    /// The pinned PolyStrata Control source of a release tag, when Plinth has verified the pair.
+    pub(crate) fn poly_control_pin(&self, release_tag: &str) -> Option<assets::Asset> {
+        self.poly_control_pins.iter().find(|(t, _)| t == release_tag).map(|(_, a)| *a).or_else(|| assets::poly_control_for_release(release_tag))
+    }
+
+    /// Remembers a freshly published PolyStrata Control component for the update cleanup guard.
+    pub(crate) fn note_poly_control_created(&self, dir: std::path::PathBuf) {
+        *self.poly_control_created.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    }
+
+    /// Takes the freshly published PolyStrata Control component of the update in progress, if any.
+    pub(crate) fn take_poly_control_created(&self) -> Option<std::path::PathBuf> {
+        self.poly_control_created.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     fn clear_check_cache(&self) {

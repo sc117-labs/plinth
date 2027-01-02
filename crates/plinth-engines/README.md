@@ -829,10 +829,30 @@ Parts land in `<library>/components/<id>/` (shared by every build that needs the
 |---|---|---|
 | `strata-control` | Python 3.12, `serve/`, `tools/`, the pinned `make_profile.py` | 63 MB |
 | `engine` | `strata.exe`, `strata-q4-lite.exe` (Strata CUDA 13) or `strata-poly.exe` | 590 MB / 90 MB |
-| `polystrata-control` | PolyStrata control server source at commit 461eeedf | 57 MB |
+| `polystrata-control` | PolyStrata control source of the CUDA pair `v0.2.20-poly.20` (commit 6d1d4bc6) | 76 MB |
+| `polystrata-control-hip` | PolyStrata control source of the Windows HIP pair `v0.2.20-poly.19` (commit 9a018224; installed automatically for HIP) | 73 MB |
 | `polystrata-cuda` | cudart 13.0.96, cuBLAS 13.1.0.3 | 406 MB |
 | `basalt-source` | Basalt `serve/`, `tools/`, converter at commit 5772b8e8 | 9 MB |
 | `basalt-cuda` | cudart 13.2.51, cuBLAS 13.3.0.5 | 390 MB |
+
+**PolyStrata release pairs.** Upstream `v0.2.20-poly.20` has the `llama4` pre-tokenizer and the
+Muse-Glimmer CUDA support docs but ships no Windows HIP package; `v0.2.20-poly.19` has `llama4` too
+(its annotated tag dereferences to `9a01822424c06dafb7811f2abb2f0eb14f4b8b4b`) and is the last release
+with all five Windows HIP packages. Plinth pins two complete pairs: CUDA (Windows and Linux) uses
+the poly.20 engine archives with the poly.20 Control source (`6d1d4bc6...`), and Windows HIP uses the
+five poly.19 engine archives with the poly.19 Control source (`9a018224...`). A fresh install uses the
+pair of the card's backend; an update downloads the engine and its release's Control together,
+verifies both size/SHA-256 and the Control's archive root and receipt, installs the Control as its
+own component (`polystrata-control-6d1d4bc6` or `polystrata-control-9a018224`) and records it in the
+new build. Old builds and their old Control folders (including `461eeedf` and the legacy
+`df2c3ff3` name) are never moved, rewritten or deleted, so rollback keeps working. A release without
+a pinned Control pair is never offered, and the update keeps #842's fallback: the newest release
+without this card's package falls back to the newest release that ships it with its own pinned pair
+(for example poly.20 has no Windows HIP, so HIP falls back to poly.19). The old converted tokenizer
+identity includes the Control tools and `server.py` digests, so a new pair does not reuse an old
+Control's converted tokenizer. Not verified here: preparing or running a real Muse-Glimmer GGUF,
+12 GB NVIDIA cards, or the full native Windows interaction; only official metadata/source hashes,
+archive/receipt validation and isolated fixtures were checked.
 
 The Strata CUDA 12 build is pinned in `assets.rs` but not offered: the adapter is verified with
 CUDA 13 only. **Basalt's `basalt.exe` v0.6.2 cannot be downloaded.** It is built from PR #1258 head

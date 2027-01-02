@@ -224,46 +224,65 @@ pub const STRATA_MAKE_PROFILE: Asset = Asset {
 
 // ---- PolyStrata ----------------------------------------------------------------------------
 
+/// The verified PolyStrata release pairs. Upstream ships engine archives by release tag and the
+/// Control source is the repository at the release tag's dereferenced commit (codeload ZIP);
+/// Plinth pins both halves of each pair together and never pairs one release's engine with
+/// another release's Control source.
+///
+/// `v0.2.20-poly.20` has the `llama4` pre-tokenizer (`"llama4": GPT4O_PATTERN` in
+/// `terminal/tools/strata_tokenizer.py`) and claims Muse-Glimmer CUDA support in
+/// `docs/models/muse.md`, but it publishes no Windows HIP package. `v0.2.20-poly.19` also has
+/// `llama4` (its annotated tag dereferences to `9a01822424c06dafb7811f2abb2f0eb14f4b8b4b`) and is
+/// the last release with all five Windows HIP packages, while `v0.2.20-poly.18`'s tokenizer has no
+/// `llama4`. So CUDA (Windows and Linux) uses the poly.20 pair and Windows HIP uses the poly.19
+/// pair. Sizes and SHA-256 are the official GitHub release asset digests, cross-checked with the
+/// release `SHA256SUMS.txt` where it lists them; the Control ZIPs are codeload archives measured
+/// from the official download (the full commit is in the asset name and URL).
+pub const POLY_RELEASE: &str = "v0.2.20-poly.20";
+pub const POLY_RELEASE_HIP: &str = "v0.2.20-poly.19";
+
+/// Windows CUDA 13 engine package of `v0.2.20-poly.20`.
 pub const POLY_ENGINE: Asset = Asset {
-    name: "strata-poly-windows-x64-7c16e2d38bef8f3b.zip",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-7c16e2d38bef8f3b.zip",
-    size: 91_904_813,
-    sha256: "6d48242b2ca251f280530652bbd434c41aba64530e72db07faa653bbf57d762c",
+    name: "strata-poly-windows-x64-9b8bb75e38333349.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.20/strata-poly-windows-x64-9b8bb75e38333349.zip",
+    size: 168_359_915,
+    sha256: "fac5e70fa3c38d86e8c869dc466d73219811f4e19696381e7c967d5d0b3c0e16",
 };
 
-/// The Windows HIP packages of PolyStrata v0.2.20-poly.12: RDNA 1 to 4 and an integrated one. Every archive is under
-/// 1 GB, and each carries its own `rocm/bin` runtime (see `BUILD.json`'s `lib_dirs`), which the adapter puts on the
-/// engine's `PATH`. Their `strata-poly.exe` differs per family (the kernels are compiled per `gfx` target), so each
-/// one's size and SHA-256 is pinned in [`crate::polystrata`].
+/// The Windows HIP packages of PolyStrata `v0.2.20-poly.19`: RDNA 1 to 4 and an integrated one.
+/// Every archive is under 1 GB, and each carries its own `rocm/bin` runtime (see `BUILD.json`'s
+/// `lib_dirs`), which the adapter puts on the engine's `PATH`. Their `strata-poly.exe` differs per
+/// family (the kernels are compiled per `gfx` target), so each one's size and SHA-256 is pinned in
+/// [`crate::polystrata`].
 pub const POLY_ENGINE_HIP_RDNA1: Asset = Asset {
-    name: "strata-poly-windows-x64-hip-rdna1-12b1aa6eb62bc3af.zip",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna1-12b1aa6eb62bc3af.zip",
-    size: 137_588_182,
-    sha256: "cb9c41b99e6fc11bbbb416d70cdd9429c36fb13a3378694f28aefe4bd25d02a3",
+    name: "strata-poly-windows-x64-hip-rdna1-3232ad0b3c8f8aaf.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.19/strata-poly-windows-x64-hip-rdna1-3232ad0b3c8f8aaf.zip",
+    size: 160_420_264,
+    sha256: "fa2f6de3f85bc442986ecf5bb61d58b75332bc815f10c470e25dae9b0b1b6a99",
 };
 pub const POLY_ENGINE_HIP_RDNA2: Asset = Asset {
-    name: "strata-poly-windows-x64-hip-rdna2-12b1aa6eb62bc3af.zip",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna2-12b1aa6eb62bc3af.zip",
-    size: 162_158_944,
-    sha256: "c5d6e7feb6fab02b01083e11cdee4c2bb72ab44a012971a5ad0d37e166119991",
+    name: "strata-poly-windows-x64-hip-rdna2-3232ad0b3c8f8aaf.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.19/strata-poly-windows-x64-hip-rdna2-3232ad0b3c8f8aaf.zip",
+    size: 188_175_349,
+    sha256: "15d54ac638e048df05c8432f5505656dc9e08726154af18a3c389296893fa11e",
 };
 pub const POLY_ENGINE_HIP_RDNA3: Asset = Asset {
-    name: "strata-poly-windows-x64-hip-rdna3-12b1aa6eb62bc3af.zip",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna3-12b1aa6eb62bc3af.zip",
-    size: 208_324_215,
-    sha256: "497b698610183b48891c6c87dcd83b11496c27346ece475fc66cd9c0d80b76d9",
+    name: "strata-poly-windows-x64-hip-rdna3-3232ad0b3c8f8aaf.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.19/strata-poly-windows-x64-hip-rdna3-3232ad0b3c8f8aaf.zip",
+    size: 241_734_910,
+    sha256: "a5d5dda09809310b63c81229458ccdb0bfd34a06cb87ba7ff53b0b2fda7c91d2",
 };
 pub const POLY_ENGINE_HIP_RDNA4: Asset = Asset {
-    name: "strata-poly-windows-x64-hip-rdna4-12b1aa6eb62bc3af.zip",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna4-12b1aa6eb62bc3af.zip",
-    size: 532_068_874,
-    sha256: "b944ba33efc596f85d66f82255d37f38bb9d676ce5c05b5fec065d3164faea40",
+    name: "strata-poly-windows-x64-hip-rdna4-3232ad0b3c8f8aaf.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.19/strata-poly-windows-x64-hip-rdna4-3232ad0b3c8f8aaf.zip",
+    size: 556_711_983,
+    sha256: "5ace613f872b747478592ff435108192f8b735a450263bd11c08fde2abfe89fc",
 };
 pub const POLY_ENGINE_HIP_IGPU: Asset = Asset {
-    name: "strata-poly-windows-x64-hip-igpu-12b1aa6eb62bc3af.zip",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-igpu-12b1aa6eb62bc3af.zip",
-    size: 152_978_509,
-    sha256: "4559f5274793ae042a860bffa7ce9161c6496b096e0f66b2a43ddd9a9b8523e1",
+    name: "strata-poly-windows-x64-hip-igpu-3232ad0b3c8f8aaf.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.19/strata-poly-windows-x64-hip-igpu-3232ad0b3c8f8aaf.zip",
+    size: 177_612_675,
+    sha256: "8e8dbbaec0a43d3d543762494aa6e6aa4adcbe610d0320202b6b94e0408212cf",
 };
 
 /// Every Windows package Plinth installs for PolyStrata.
@@ -281,7 +300,7 @@ pub fn poly_package(backend: Backend) -> Option<Package> {
 }
 
 /// [`poly_package`] for one platform. Linux offers the CUDA 13 x64 package only (the same pinned
-/// `0.1.66` of `v0.2.20-poly.12`): the Linux HIP tarballs are not offered.
+/// `0.1.66` of `v0.2.20-poly.20`): the Linux HIP tarballs are not offered.
 pub fn poly_package_for(backend: Backend, platform: HostPlatform) -> Option<Package> {
     match platform {
         HostPlatform::Linux => match backend {
@@ -300,28 +319,70 @@ pub fn poly_engine_version_for(backend: Backend, platform: HostPlatform) -> Opti
     poly_package_for(backend, platform).map(|p| p.version)
 }
 
-/// The Linux CUDA 13 package of the same release: flat tar.gz holding `strata-poly`,
+/// The Linux CUDA 13 package of the same `v0.2.20-poly.20` release: flat tar.gz holding `strata-poly`,
 /// `strata-vision` and `BUILD.json` (`platform: linux-x64`). It ships no CUDA libraries — its
 /// `strata-poly` needs `libcublas.so.13`/`libcudart.so.13` beside it (Plinth installs the CUDA
 /// 13 libraries component next to it, as on Windows).
 pub const POLY_ENGINE_LINUX: Asset = Asset {
-    name: "strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz",
-    size: 92_154_259,
-    sha256: "ab51d2677c1d518257a7ab624649d1370028f5e951fb27f3da0eebd3a3189e74",
+    name: "strata-poly-linux-x64-cuda13-9b8bb75e38333349.tar.gz",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.20/strata-poly-linux-x64-cuda13-9b8bb75e38333349.tar.gz",
+    size: 170_493_446,
+    sha256: "ad5688a3490b5fa4c16e2de4c059c1c262f495ecbe834a0694bc17ff45487d98",
 };
 
-pub const POLY_CONTROL_COMMIT: &str = "461eeedf3863208539302fe731624cfc2dbfd16e";
+pub const POLY_CONTROL_COMMIT: &str = "6d1d4bc6a21e001c523b2534456b1f67b8f65153";
 
-/// The PolyStrata source of the release the engine pin comes from (`v0.2.20-poly.12`): the control server, the
-/// tokenizer and the tools that drive `strata-poly.exe`. The engine and the control package are bumped together,
-/// because the release notes of `poly.12` describe the server and the engine as one pair.
+/// The PolyStrata source of the `v0.2.20-poly.20` pair (CUDA on Windows and Linux): the control server,
+/// the tokenizer and the tools that drive `strata-poly.exe`. The engine and the control package are
+/// bumped together, because each release describes the server and the engine as one pair.
 pub const POLY_CONTROL: Asset = Asset {
-    name: "polystrata-control-461eeedf3863208539302fe731624cfc2dbfd16e.zip",
-    url: "https://codeload.github.com/simplexai-labs/PolyStrata/zip/461eeedf3863208539302fe731624cfc2dbfd16e",
-    size: 58_791_425,
-    sha256: "832538d8f8a5716c7d7e37bcc245e351c135cce98b5b186f78bede6712a12d52",
+    name: "polystrata-control-6d1d4bc6a21e001c523b2534456b1f67b8f65153.zip",
+    url: "https://codeload.github.com/simplexai-labs/PolyStrata/zip/6d1d4bc6a21e001c523b2534456b1f67b8f65153",
+    size: 75_688_817,
+    sha256: "bb55e0ebb7fdba08a6f9f44ba41af02a9efc1a52ffb3816fef1d91c8d532a652",
 };
+
+pub const POLY_CONTROL_HIP_COMMIT: &str = "9a01822424c06dafb7811f2abb2f0eb14f4b8b4b";
+
+/// The PolyStrata source of the `v0.2.20-poly.19` pair (Windows HIP): the tag is annotated and
+/// dereferences to `9a01822424c06dafb7811f2abb2f0eb14f4b8b4b`. Its `strata_tokenizer.py` has the
+/// `llama4` pre-tokenizer, and this is the last upstream release before poly.20 that ships the five
+/// Windows HIP engine packages, so HIP keeps an engine and Control from the very same release.
+pub const POLY_CONTROL_HIP: Asset = Asset {
+    name: "polystrata-control-9a01822424c06dafb7811f2abb2f0eb14f4b8b4b.zip",
+    url: "https://codeload.github.com/simplexai-labs/PolyStrata/zip/9a01822424c06dafb7811f2abb2f0eb14f4b8b4b",
+    size: 73_489_001,
+    sha256: "d2cb00b82dc5751c61b8d8285522c08af7befb13b614bce0bba7e6657f32b7e7",
+};
+
+/// The verified Control source of one official PolyStrata release tag, when Plinth pins that pair.
+pub fn poly_control_for_release(tag: &str) -> Option<Asset> {
+    match tag {
+        POLY_RELEASE => Some(POLY_CONTROL),
+        POLY_RELEASE_HIP => Some(POLY_CONTROL_HIP),
+        _ => None,
+    }
+}
+
+/// The official release tag a pinned PolyStrata asset belongs to.
+pub fn poly_release_of_asset(asset: &Asset) -> Option<&'static str> {
+    let prefix = "https://github.com/simplexai-labs/PolyStrata/releases/download/";
+    let rest = asset.url.strip_prefix(prefix)?;
+    let tag = rest.split('/').next()?;
+    (tag == POLY_RELEASE || tag == POLY_RELEASE_HIP).then_some(tag)
+}
+
+/// The verified Control source paired with the package for `backend` on `platform`.
+pub fn poly_control_for_backend(backend: Backend, platform: HostPlatform) -> Option<Asset> {
+    let pkg = poly_package_for(backend, platform)?;
+    poly_release_of_asset(&pkg.asset).and_then(poly_control_for_release)
+}
+
+/// The full commit a pinned PolyStrata Control archive is the source of (from its codeload URL).
+pub fn poly_control_commit_of(asset: &Asset) -> Option<&str> {
+    let commit = asset.url.strip_prefix("https://codeload.github.com/simplexai-labs/PolyStrata/zip/")?;
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) && asset.name == format!("polystrata-control-{commit}.zip")).then_some(commit)
+}
 
 /// CUDA 13.0 runtime pieces PolyStrata's engine needs next to its executable.
 pub const CUDART_13_0: Asset = Asset {
@@ -572,16 +633,27 @@ mod tests {
             assert!(strata_package_for(b, HostPlatform::Linux).is_none(), "{b:?}");
         }
         assert!(strata_package_for(Backend::HipIgpu, HostPlatform::Windows).is_none());
-        // PolyStrata: same 0.1.66, linux-x64 CUDA 13 only.
+        // PolyStrata: same 0.1.66, linux-x64 CUDA 13 only, from the poly.20 CUDA pair.
         let p = poly_package_for(Backend::Cuda13, HostPlatform::Linux).unwrap();
         assert_eq!(p.version, "0.1.66");
         assert_eq!(p.asset, POLY_ENGINE_LINUX);
+        assert!(p.asset.url.contains("/v0.2.20-poly.20/"));
+        assert_eq!(poly_control_for_backend(Backend::Cuda13, HostPlatform::Linux), Some(POLY_CONTROL));
         for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu, Backend::Cuda12] {
             assert!(poly_package_for(b, HostPlatform::Linux).is_none(), "{b:?}");
         }
         // The Windows catalogs are untouched by the platform split.
         assert_eq!(strata_package_for(Backend::Cuda13, HostPlatform::Windows).unwrap().asset, STRATA_ENGINE_CUDA13);
+        assert_eq!(poly_package_for(Backend::Cuda13, HostPlatform::Windows).unwrap().asset, POLY_ENGINE);
+        assert!(POLY_ENGINE.url.contains("/v0.2.20-poly.20/"));
+        assert_eq!(poly_control_for_backend(Backend::Cuda13, HostPlatform::Windows), Some(POLY_CONTROL));
         assert_eq!(poly_package_for(Backend::HipRdna3, HostPlatform::Windows).unwrap().asset, POLY_ENGINE_HIP_RDNA3);
+        for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu] {
+            let pkg = poly_package_for(b, HostPlatform::Windows).unwrap();
+            assert!(pkg.asset.url.contains("/v0.2.20-poly.19/"), "{} must come from the poly.19 HIP pair", pkg.asset.name);
+            assert_eq!(poly_control_for_backend(b, HostPlatform::Windows), Some(POLY_CONTROL_HIP));
+        }
+        assert_eq!(poly_control_for_release("v0.2.20-poly.18"), None, "poly.18 has no llama4 and no pinned pair");
         assert_eq!(basalt_release_asset().name.contains("linux").eq(&cfg!(target_os = "linux")), true);
     }
 
@@ -596,7 +668,9 @@ mod tests {
             STRATA_CONTROL,
             STRATA_MAKE_PROFILE,
             POLY_ENGINE,
+            POLY_ENGINE_HIP_RDNA3,
             POLY_CONTROL,
+            POLY_CONTROL_HIP,
             CUDART_13_0,
             CUBLAS_13_3,
             BASALT_SOURCE,
@@ -649,8 +723,14 @@ mod tests {
             STRATA_CONTROL_LINUX,
             STRATA_MAKE_PROFILE,
             POLY_ENGINE,
+            POLY_ENGINE_HIP_RDNA1,
+            POLY_ENGINE_HIP_RDNA2,
+            POLY_ENGINE_HIP_RDNA3,
+            POLY_ENGINE_HIP_RDNA4,
+            POLY_ENGINE_HIP_IGPU,
             POLY_ENGINE_LINUX,
             POLY_CONTROL,
+            POLY_CONTROL_HIP,
             CUDART_13_0,
             CUBLAS_13_1,
             BASALT_SOURCE,
@@ -666,6 +746,12 @@ mod tests {
         }
         assert!(plinth_core::hash::is_valid_sha256(BASALT_EXE_SHA256));
         assert!(POLY_CONTROL.url.ends_with(POLY_CONTROL_COMMIT));
+        assert!(POLY_CONTROL_HIP.url.ends_with(POLY_CONTROL_HIP_COMMIT));
+        assert_eq!(poly_control_commit_of(&POLY_CONTROL), Some(POLY_CONTROL_COMMIT));
+        assert_eq!(poly_control_commit_of(&POLY_CONTROL_HIP), Some(POLY_CONTROL_HIP_COMMIT));
+        assert_eq!(poly_control_for_release(POLY_RELEASE), Some(POLY_CONTROL));
+        assert_eq!(poly_control_for_release(POLY_RELEASE_HIP), Some(POLY_CONTROL_HIP));
+        assert!(POLY_CONTROL_HIP_COMMIT.starts_with("9a018224"));
         assert!(BASALT_SOURCE.url.ends_with(BASALT_SOURCE_COMMIT));
     }
 }

@@ -37,8 +37,9 @@ const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
 /// (`check_advisory`), and the verified run's numbers stay in the reasons.
 pub(crate) const GATE: Gate = Gate {
     engine: "PolyStrata",
-    // PolyStrata v0.2.20-poly.12 ships a Windows CUDA 13 package and five HIP packages (RDNA 1 to 4 and an integrated
-    // one) — but no CUDA 12 package, so Pascal and Volta are listed without one (see `Gate::evaluate`).
+    // PolyStrata ships a Windows CUDA 13 package (v0.2.20-poly.20) and five Windows HIP packages (v0.2.20-poly.19:
+    // RDNA 1 to 4 and an integrated one) — but no CUDA 12 package, so Pascal and Volta are listed without one (see
+    // `Gate::evaluate`). Each backend uses its own verified release pair.
     packages: &[
         (Backend::Cuda13, Some((580, 0))),
         (Backend::HipRdna1, None),
@@ -54,9 +55,10 @@ pub(crate) const GATE: Gate = Gate {
 /// One `strata-poly.exe` as the release ships it: the variant, its size, its SHA-256 and the `family` its `BUILD.json`
 /// names (`None` for the CUDA package, which names `cuda: "13.0"` instead).
 ///
-/// Measured here from the v0.2.20-poly.12 Windows archives themselves, whose own SHA-256 was checked against the
-/// release notes before unpacking. The five HIP packages carry a different executable each: the kernels are compiled
-/// per `gfx` family, and the exe is the part that differs.
+/// Measured here from the official Windows archives themselves, whose own size and SHA-256 were checked against the
+/// GitHub release asset digests before the executable entry was hashed. CUDA 13 comes from v0.2.20-poly.20; the five
+/// HIP packages come from v0.2.20-poly.19 (the last release with all five, and with the `llama4` tokenizer). Each HIP
+/// package carries a different executable: the kernels are compiled per `gfx` family, and the exe is the part that differs.
 struct ExePin {
     backend: Backend,
     size: u64,
@@ -65,12 +67,12 @@ struct ExePin {
 }
 
 const EXE_PINS: &[ExePin] = &[
-    ExePin { backend: Backend::Cuda13, size: 158_774_784, sha256: "9aed3c19c5b73eeabc1943f3353740200a90fc6ea2aa4d06eff483fbeb8277d7", family: None },
-    ExePin { backend: Backend::HipRdna1, size: 48_585_216, sha256: "3cfae76e35d5aa04be9b3c835e7b9166406fda90eba0991c36c4179b62d6b5e0", family: Some("rdna1") },
-    ExePin { backend: Backend::HipRdna2, size: 63_106_048, sha256: "fcf57bde94ae512d31d1d2d0c2a8a39272143d0175f8e6f995cd3d148807f00a", family: Some("rdna2") },
-    ExePin { backend: Backend::HipRdna3, size: 88_735_232, sha256: "d33244395b40ef30f1ade5fbd482aa7fc375e988a016ba0c35d0586b1c63601e", family: Some("rdna3") },
-    ExePin { backend: Backend::HipRdna4, size: 49_134_080, sha256: "4a9cb231aea7e01061d1e480dea50d1c01fcf5ada28b01465d94fb5f199c8188", family: Some("rdna4") },
-    ExePin { backend: Backend::HipIgpu, size: 47_533_056, sha256: "1765d41ba95fad45ecb792db9456543bb5801aacb121b5ec326f3cfd2ff27e9e", family: Some("igpu") },
+    ExePin { backend: Backend::Cuda13, size: 396_736_512, sha256: "eb2e0881a9984c30adaf78fc6437a9cf34f7f731d2a91184f839932ea66dbdaa", family: None },
+    ExePin { backend: Backend::HipRdna1, size: 75_024_896, sha256: "c6b1ae4c1e71b0f76b02662b970214f0e507767908f06d4b525361ff37aa5f94", family: Some("rdna1") },
+    ExePin { backend: Backend::HipRdna2, size: 95_513_600, sha256: "ded7e35dfe3ec7925d0531a095ea2f3f7f02d9b72638e0f0482e26b6f609fee8", family: Some("rdna2") },
+    ExePin { backend: Backend::HipRdna3, size: 141_135_360, sha256: "2c57e58f997c950ff2251ad6513b31528da18a78a437574a9288baf7de23c392", family: Some("rdna3") },
+    ExePin { backend: Backend::HipRdna4, size: 76_884_480, sha256: "6d00020a76d3721acf5f9443ef3f15a6693637e2eb1ced5f71849f58d703b80d", family: Some("rdna4") },
+    ExePin { backend: Backend::HipIgpu, size: 78_683_136, sha256: "bdf42d48da7a184ae4dbebeef25d13bb21a95ef9833ff9cc4e04a53e76ea2bef", family: Some("igpu") },
 ];
 
 /// The CUDA 13 runtime DLLs the CUDA package needs beside its executable (it ships none of its own).
@@ -84,9 +86,9 @@ pub(crate) fn cuda_predecessor_files() -> Vec<&'static str> {
     if cfg!(target_os = "linux") { CUDA_SOS.to_vec() } else { CUDA_DLLS.to_vec() }
 }
 
-/// The pinned Linux CUDA 13 `strata-poly` (165,215,792 bytes, measured from the
-/// `v0.2.20-poly.12` Linux tarball whose own SHA-256 matches the pin in [`crate::assets`]).
-const EXE_PIN_LINUX_CUDA13: ExePin = ExePin { backend: Backend::Cuda13, size: 165_215_792, sha256: "7b3a875b31d3c631a28d60da2fe24614ffe1bd3caf7e0ab80fd67d0dd2802005", family: None };
+/// The pinned Linux CUDA 13 `strata-poly` (402,893,688 bytes, measured from the
+/// `v0.2.20-poly.20` Linux tarball whose own SHA-256 matches the pin in [`crate::assets`]).
+const EXE_PIN_LINUX_CUDA13: ExePin = ExePin { backend: Backend::Cuda13, size: 402_893_688, sha256: "831d3eead8ca7fd64e691107e587beb798fe2d150b02ebef57afe140383e2c61", family: None };
 const KIND: &str = "tokenizer";
 /// `version` in the `BUILD.json` of the pinned engine zips.
 pub const ENGINE_VERSION: &str = "0.1.66";
@@ -1289,7 +1291,7 @@ mod tests {
 
     #[test]
     fn q8_0_is_polystratas_own_word_and_not_gemma_4s_int8() {
-        // The pinned engine 0.1.66 (v0.2.20-poly.12) keeps `q8_0` (the ggml Q8_0 blocks) apart from `int8`/`int8k`,
+        // The pinned engine 0.1.66 (v0.2.20-poly.20 / poly.19 pairs) keeps `q8_0` (the ggml Q8_0 blocks) apart from `int8`/`int8k`,
         // which are Gemma 4's, and refuses `--kv int8` for a Qwen4 model at load (`engine/src/poly/engine.cpp`). A q8_0
         // request must therefore be written as `q8_0` on the engine command line, while Strata keeps its own `int8`.
         let hw = HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: Some(14 << 30), ..Default::default() };
