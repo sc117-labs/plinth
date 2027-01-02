@@ -5259,17 +5259,6 @@
   "instances.launch_reset_all_extra": "Saved values reset; extra arguments still override some fields",
   "instances.launch_chip_model": "model default {value}",
   "instances.launch_chip_model_unset": "model default not set",
-  "params.kvmem_note": "A template with placeholders, not runnable",
-  "params.edit": "Edit launch parameters",
-  "params.intro": "Applies at the next start",
-  "params.next_start": "Next start",
-  "params.restart_note": "Applies at the next start",
-  "params.save_blocked": "Resolve the conflicts above before saving",
-  "params.why_capabilities_unknown": "Support unknown; your value is still passed",
-  "params.why_format_only": "Not offered for this file format",
-  "params.why_no_option": "This engine has no option for it (confirmed by the build)",
-  "params.yarn_off": "Not in use: the context is the model's own length and nothing is scaled",
-  "params.engine_ninfer": "NInfer",
   "live.task_steps": "Steps: {n}",
   "live.task_line_placeholder": "Add a line to the running task…",
   "live.task_line_label": "Add a line to the task",
@@ -5292,5 +5281,6 @@
   "msg.live_task_line_invalid": "That line could not be added to the task",
   "msg.live_task_line_too_many": "Too many lines are already waiting; wait for the task to process some and try again",
   "msg.live_task_line_too_long": "That line is too long; a web-search addition can be at most 300 characters",
-  "msg.live_agent_stop_invalid": "That stop request is invalid; refresh the page and try again"
+  "msg.live_agent_stop_invalid": "That stop request is invalid; refresh the page and try again",
+  "pet.attention": "Needs attention"
 }

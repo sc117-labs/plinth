@@ -241,6 +241,20 @@ pub fn has_running(app: &Arc<App>) -> bool {
     map.values().any(|t| t.state == "running")
 }
 
+/// Running and recent web tasks as the voice model sees them for task_add_line targeting.
+pub fn model_tasks(app: &Arc<App>) -> Vec<Value> {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list: Vec<WebTask> = map.values().cloned().collect();
+    list.sort_by_key(|t| t.started_ms);
+    list.into_iter().map(|t| json!({
+        "id": t.id,
+        "query": t.query.chars().take(160).collect::<String>(),
+        "state": t.state,
+        "steps": t.steps,
+        "added_lines": t.notes.iter().take(2).cloned().collect::<Vec<_>>(),
+    })).collect()
+}
+
 /// Running and recent web tasks for live_status / page reload.
 pub fn snapshot_json(app: &Arc<App>) -> Value {
     let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
@@ -261,12 +275,36 @@ enum Outcome {
     Cancelled,
 }
 
+/// Whether a search should stop when it has not started yet or is waiting: cancel wins, a kept search
+/// never stops, and after observing the session closed the keep flag is re-read so a stale pre-await false
+/// cannot cancel a search the user chose to let finish.
+fn search_should_stop(cancel: bool, keep_before: bool, alive: bool, keep_after: bool) -> bool {
+    cancel || (!keep_before && !alive && !keep_after)
+}
+
+/// A finished search is cancelled only when its session is gone and the keep flag read after observing that
+/// closure is false; let-finish sets the flag before removing the session.
+fn finish_is_cancelled(alive: bool, kept_after_alive: bool) -> bool {
+    !alive && !kept_after_alive
+}
+
+async fn search_should_stop_now(app: &Arc<App>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::SeqCst) {
+        return true;
+    }
+    if keep.load(Ordering::SeqCst) {
+        return false;
+    }
+    let alive = target.alive_in(app).await;
+    if alive {
+        return false;
+    }
+    search_should_stop(false, false, false, keep.load(Ordering::SeqCst))
+}
+
 async fn wait_search_stop(app: &Arc<App>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) {
     loop {
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
-        if !keep.load(Ordering::SeqCst) && !target.alive_in(app).await {
+        if search_should_stop_now(app, target, keep, cancel).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -303,7 +341,7 @@ async fn run_shared_entry(app: &Arc<App>, config: &search_backend::Config, query
 }
 
 async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) -> Outcome {
-    if cancel.load(Ordering::SeqCst) || (!keep.load(Ordering::SeqCst) && !target.alive_in(app).await) {
+    if search_should_stop_now(app, target, keep, cancel).await {
         return Outcome::Cancelled;
     }
     let fut = call_chat_search(app, query, config.as_ref());
@@ -382,6 +420,29 @@ fn ok_record(query: &str, host: &str, text: &str, sources: &[Value], notes: &[St
     v
 }
 
+/// Shorten the search text so the complete serialized tool result fits the tool-result limit, keeping the JSON
+/// valid and every accepted note whole. Never rely on a mid-string cut after serialization.
+fn fit_model_result(mut v: Value, max_chars: usize) -> Value {
+    let len = |value: &Value| serde_json::to_string(value).map(|s| s.chars().count()).unwrap_or(usize::MAX);
+    if len(&v) <= max_chars {
+        return v;
+    }
+    let full = v["text"].as_str().unwrap_or("").to_string();
+    let chars: Vec<char> = full.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        v["text"] = json!(chars[..mid].iter().collect::<String>());
+        if len(&v) <= max_chars {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    v["text"] = json!(chars[..lo].iter().collect::<String>());
+    v
+}
+
 fn model_result(query: &str, host: &str, text: &str, notes: &[String]) -> Value {
     let extra = if notes.is_empty() { String::new() } else { format!(" {}", notes_phrase(notes)) };
     let mut v = json!({
@@ -396,7 +457,7 @@ fn model_result(query: &str, host: &str, text: &str, notes: &[String]) -> Value 
     if !notes.is_empty() {
         v["notes"] = json!(bounded_notes(notes));
     }
-    v
+    fit_model_result(v, tools::MAX_TOOL_RESULT_CHARS)
 }
 
 fn standalone_content(query: &str, host: &str, text: &str, notes: &[String]) -> String {
@@ -502,12 +563,12 @@ pub(super) async fn handle_tool_call(
     if super::agent::access(app) == Access::Full {
         let task = start_task(app, handle, call_id, &query, &host, conversation_id);
         let outcome = run_search(app, &query, Some(config), target, &task.keep, &task.cancel).await;
-        let kept = task.keep.load(Ordering::SeqCst);
         let alive = target.alive_in(app).await;
+        let kept = task.keep.load(Ordering::SeqCst);
         let notes = close_task_notes(app, &task.id);
         match outcome {
             Outcome::Ok { text, sources } => {
-                if !alive && !kept {
+                if finish_is_cancelled(alive, kept) {
                     record_cancelled(app, conversation_id, &query, &host).await;
                     finish_task(app, handle, &task.id, "cancelled");
                     return;
@@ -525,7 +586,7 @@ pub(super) async fn handle_tool_call(
             }
             Outcome::Failed { message, log } => {
                 app.log(handle, "warn", "live", log);
-                if !alive && !kept {
+                if finish_is_cancelled(alive, kept) {
                     record_cancelled(app, conversation_id, &query, &host).await;
                     finish_task(app, handle, &task.id, "cancelled");
                     return;
@@ -619,7 +680,7 @@ pub(super) async fn handle_tool_call(
         "requires_click": true,
         "tool": TOOL_NAME,
         "query": query,
-        "message": format!("请用一句短话问用户要不要联网搜索“{query}”{host_hint}；用户点击确认或说话同意（调用 answer_confirm）后才会联网搜索，现在还没有发出搜索请求。"),
+        "message": format!("已生成确认联网搜索“{query}”{host_hint}的确认卡，现在还没有发出搜索请求。只有在这张卡显示在屏幕上并收到屏幕提示后，才针对它用一句短话问用户要不要联网搜索；它还没显示时不要用语音让用户批准，也不要调用 answer_confirm，更不要自己替用户决定。"),
     });
     tools::send_result_to_session(app, Some(target), call_id, initial).await;
 }
@@ -643,10 +704,10 @@ pub(super) async fn run_confirmed(
     };
     let task = start_task(&app, &handle, &call_id, &query, &host, conversation_id.as_deref());
     let outcome = run_search(&app, &query, config, &target, &task.keep, &task.cancel).await;
-    let kept = task.keep.load(Ordering::SeqCst);
     let alive = target.alive_in(&app).await;
+    let kept = task.keep.load(Ordering::SeqCst);
     let notes = close_task_notes(&app, &task.id);
-    if !alive && !kept {
+    if finish_is_cancelled(alive, kept) {
         record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
         finish_task(&app, &handle, &task.id, "cancelled");
         return;
@@ -772,6 +833,36 @@ mod tests {
         assert!(url0.chars().count() > 500 && url0.ends_with(&"u".repeat(800)), "a valid long URL is never cut: {url0}");
         assert_eq!(url0.chars().count(), format!("https://example.com/0/{}", "u".repeat(800)).chars().count());
         assert!(!kept.iter().any(|s| s["title"] == "huge"), "an absurdly long URL drops the source instead of truncating it");
+    }
+
+    #[test]
+    fn model_search_result_stays_valid_json_and_keeps_every_note_when_text_is_huge() {
+        let notes: Vec<String> = (0..8).map(|i| format!("note {i} {}", "长".repeat(290))).collect();
+        assert!(notes.iter().all(|n| n.chars().count() <= MAX_NOTE_CHARS));
+        let text = "\"quoted\"\
+".repeat(1500);
+        let v = model_result("query", "api.search.brave.com", &text, &notes);
+        let s = v.to_string();
+        assert!(s.chars().count() <= tools::MAX_TOOL_RESULT_CHARS, "complete JSON fits the tool-result cap: {}", s.chars().count());
+        let parsed: Value = serde_json::from_str(&s).expect("tool result is still valid JSON");
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["notes"].as_array().unwrap().len(), 8, "all accepted notes stay whole");
+        assert_eq!(parsed["notes"][7], notes[7]);
+        assert!(parsed["text"].as_str().unwrap().chars().count() < MAX_MODEL_TEXT, "the text is shortened to fit the whole JSON response");
+    }
+
+    #[test]
+    fn keep_flag_is_rechecked_after_observing_session_closure() {
+        // Stale pre-await keep=false, session closed, but let-finish set keep=true before removing the session:
+        // the waiter must not cancel.
+        assert!(!search_should_stop(false, false, false, true), "a kept search survives a stale pre-read");
+        assert!(search_should_stop(false, false, false, false), "a genuinely stopped search cancels");
+        assert!(search_should_stop(true, true, true, true), "cancel always wins");
+        assert!(!search_should_stop(false, true, false, true), "kept already true");
+        assert!(!search_should_stop(false, false, true, false), "live session keeps running");
+        assert!(!finish_is_cancelled(false, true), "kept completion is not recorded cancelled");
+        assert!(finish_is_cancelled(false, false), "ended session without keep records cancelled");
+        assert!(!finish_is_cancelled(true, false), "live session is not cancelled");
     }
 
     #[test]

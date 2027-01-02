@@ -8,7 +8,7 @@ use super::*;
 use super::super::cmds::{DecideReq, ForgetReq, SaveSearchReq};
 use super::super::own::{ChatMode, Own, PiPermission};
 use super::super::pi;
-use super::pi::{info, install_fake, workspace};
+use super::pi::{info, install_fake, rpc_log, workspace};
 use crate::real::chats::Leaving;
 use plinth_chatstore::ToolsChoice;
 use plinth_runtime::secrets::SecretStore;
@@ -665,5 +665,32 @@ async fn pi_search_without_a_key_runs_through_the_browser_fallback() {
     assert_eq!(done_tool["call"]["result"], "1. Pi 结果\n   https://example.com/p\n   Pi 摘要");
     let done = rig.done(&t["request"]).await;
     assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn steering_line_reaches_pi_while_the_host_search_is_waiting() {
+    let (mut rig, id, version, ws, search) = pi_search_rig(PiPermission::Ask).await;
+    let t = rig.send(id, None, version, &script(json!([search_call("call_search_steer", "waiting query")]), "search done")).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let sc = search.next().await;
+    assert!(rig.app.chats.steer_pi(id, &request, "搜索中补充".into()), "steering is accepted while the host search waits");
+    timeout(Duration::from_millis(1500), async {
+        loop {
+            if rpc_log(&ws).iter().any(|c| c["type"] == "steer" && c["message"] == "搜索中补充") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steer reaches Pi without waiting for the search result");
+    sc.answer("200 OK", &brave_ok()).await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let thread = rig.thread(id).await;
+    assert!(thread.iter().any(|m| m["role"] == "user" && m["content"] == "搜索中补充"), "the steering line is saved in the conversation: {thread:?}");
     rig.app.chats.close(Leaving::Quit).await;
 }

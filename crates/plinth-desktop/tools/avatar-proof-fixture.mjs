@@ -221,6 +221,14 @@ export function avatarProofSeed(cfg) {
       emit('live://event', { type: 'live.confirm.resolved', id: req.id, status: req.allow ? 'confirmed' : 'declined', reason: 'clicked' });
       return { ok: true };
     },
+    live_confirm_shown: (req) => {
+      const id = req && req.id || null;
+      if (window.__mockLive) {
+        if (!Array.isArray(window.__mockLive.shownReports)) window.__mockLive.shownReports = [];
+        window.__mockLive.shownReports.push(id);
+      }
+      return { ok: true, shown: id };
+    },
     live_history_list: () => {
       if (window.__mockLive.historyMode === 'error') throw msg('live_history_invalid_data');
       if (window.__mockLive.historyMode === 'empty') return [];

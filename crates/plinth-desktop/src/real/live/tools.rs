@@ -20,7 +20,7 @@ use tauri::{AppHandle, Emitter};
 
 const MAX_ARG_CHARS: usize = 128;
 const MAX_QUANT_CHARS: usize = 32;
-const MAX_TOOL_RESULT_CHARS: usize = 16_384;
+pub(super) const MAX_TOOL_RESULT_CHARS: usize = 16_384;
 
 /// Marks a Live background task finished when its future ends, whichever way it ends (success,
 /// failure, cancel, or a panic). Without this, a registered live-N task keeps library moves and
@@ -53,7 +53,7 @@ pub fn tool_schemas() -> Value {
         }},
         { "type": "function", "function": {
             "name": "download_model",
-            "description": "下载指定模型和量化版本（屏幕上会出现确认卡，用户点击或说话同意后才会开始）",
+            "description": "下载指定模型和量化版本（会生成确认卡；只有当前显示的卡被用户点击，或收到屏幕显示提示后说话同意，才会开始）",
             "parameters": { "type": "object", "properties": {
                 "name": { "type": "string", "description": "模型名称或 owner/repo" },
                 "quantization": { "type": "string", "description": "量化版本，例如 Q4_K_M、Q3_K_M、Q2_K" }
@@ -66,7 +66,7 @@ pub fn tool_schemas() -> Value {
         }},
         { "type": "function", "function": {
             "name": "deploy_model",
-            "description": "选择本地模型并调整启动设置（上下文长度、预设），生成部署确认卡；用户点击 Deploy 或说话同意后才会停掉 Pilot 并启动模型。再次调用会替换之前的部署卡。",
+            "description": "选择本地模型并调整启动设置（上下文长度、预设），生成部署确认卡；只有当前显示的卡被用户点击 Deploy，或收到屏幕显示提示后说话同意，才会停掉 Pilot 并启动模型。再次调用会替换之前的部署卡。",
             "parameters": { "type": "object", "properties": {
                 "model": { "type": "string", "description": "模型名称，使用 list_local_models 的 say/name 或用户明确说出的名字" },
                 "quantization": { "type": "string", "description": "量化版本，可选，例如 Q4 K M" },
@@ -76,7 +76,7 @@ pub fn tool_schemas() -> Value {
         }},
         { "type": "function", "function": {
             "name": "stop_engine",
-            "description": "停止当前正在运行或指定的推理引擎/模型（屏幕上会出现确认卡，用户点击或说话同意后才会停止）",
+            "description": "停止当前正在运行或指定的推理引擎/模型（会生成确认卡；只有当前显示的卡被用户点击，或收到屏幕显示提示后说话同意，才会停止）",
             "parameters": { "type": "object", "properties": {
                 "model": { "type": "string", "description": "要停止的模型或引擎，可选" }
             }, "required": [] }
@@ -1071,10 +1071,9 @@ pub(super) fn register_pending_ex(app: &Arc<App>, handle: &AppHandle, pending: P
         }
         let app2 = app.clone();
         tokio::spawn(async move {
-            send_standalone_event(&app2, "之前的确认请求已被新的请求取代（replaced_by_newer_card），没有执行。请只按新的确认卡询问用户。".to_string(), standalone_event_id(&app2)).await;
+            send_standalone_event(&app2, "之前的确认请求已被新的请求取代（replaced_by_newer_card），没有执行。新的确认卡是否显示以屏幕提示为准；没显示前不要用语音让用户批准，也不要调用 answer_confirm。".to_string(), standalone_event_id(&app2)).await;
         });
     }
-    app.live.voice.card_shown(&id);
     emit_live(handle, json!({ "type": "live.confirm.request", "card": card }));
     Ok((id, true))
 }
@@ -1471,7 +1470,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         "total_bytes": total,
                         "total_gb": round_one(total as f64 / 1_000_000_000.0),
                         "breakdown": breakdown,
-                        "message": format!("下载总大小约 {:.1} GB。请用一句话把模型名和总大小告诉用户并问可不可以；用户点击确认或说话同意（你调用 answer_confirm）后才会开始下载，现在还没有开始。", total as f64 / 1_000_000_000.0),
+                        "message": format!("已生成下载模型“{}”的确认卡，约 {:.1} GB，现在还没有开始下载。只有在这张卡显示在屏幕上并收到屏幕提示后，才针对它用一句短话询问用户；它还没显示时不要用语音让用户批准，也不要调用 answer_confirm，更不要自己替用户决定。", say, total as f64 / 1_000_000_000.0),
                     });
                     send_result_to_session(&app, session_target.as_ref(), &call_id, initial).await;
                     let _ = gen;
@@ -1621,7 +1620,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     super::conversation::resolve_confirm(&app, cid, &old.id, "expired");
                 }
                 if !old.tool_call_ids.is_empty() {
-                    send_standalone_event_best_effort(&app, session_target.as_ref(), "部署设置已更新，之前的确认卡已作废（superseded）；请只按新的设置告诉用户并询问，还没有启动。".to_string(), standalone_event_id(&app)).await;
+                    send_standalone_event_best_effort(&app, session_target.as_ref(), "部署设置已更新，之前的确认卡已作废（superseded），还没有启动。新的确认卡是否显示以屏幕提示为准；没显示前不要用语音让用户批准，也不要调用 answer_confirm。".to_string(), standalone_event_id(&app)).await;
                 }
                 emit_live(&handle, json!({ "type": "live.confirm.resolved", "id": old.id, "status": "expired", "reason": "replaced" }));
             }
@@ -1684,7 +1683,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 "pilot_stops": true,
                 "running_model": resident_card,
                 "message": format!(
-                    "请把设置告诉用户：模型 {}，上下文长度 {}，预设 {}；{}。{}请用一句话告诉用户并问可不可以；用户点击 Deploy 或说话同意（你调用 answer_confirm）后才会停止 Pilot 并启动模型，现在还没有启动。",
+                    "已生成部署确认卡：模型 {}，上下文长度 {}，预设 {}；{}。{}现在还没有启动；点 Deploy 后才会停止 Pilot 并启动模型。只有在这张卡显示在屏幕上并收到屏幕提示后，才针对它用一句短话把设置告诉用户并问可不可以；它还没显示时不要用语音让用户批准，也不要调用 answer_confirm，更不要自己替用户决定。",
                     say, context_len, preset_req, fit_figures,
                     resident_name.as_ref().map(|n| format!("点 Deploy 后还会先停止当前正在运行的模型 {n}，再启动新模型；")).unwrap_or_default(),
                 ),
@@ -1787,7 +1786,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 "tool": "stop_engine",
                 "target": target,
                 "model": stop_name,
-                "message": format!("屏幕上出现了停止 {} 的确认卡。请用一句短话告诉用户将要停止它并问可不可以；用户点击确认或说话同意（你调用 answer_confirm）后才会停止，现在还没有停止。", stop_name),
+                "message": format!("已生成停止 {} 的确认卡，现在还没有停止。只有在这张卡显示在屏幕上并收到屏幕提示后，才针对它用一句短话告诉用户将要停止它并问可不可以；它还没显示时不要用语音让用户批准，也不要调用 answer_confirm，更不要自己替用户决定。", stop_name),
             });
             send_result_to_session(&app, session_target.as_ref(), &call_id, initial).await;
             let _ = gen;

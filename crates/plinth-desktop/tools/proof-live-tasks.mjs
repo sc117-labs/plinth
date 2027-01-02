@@ -47,6 +47,9 @@ function seed(arg) {
     lastTaskLine: null,
     lastAgentStop: null,
     lastConfirm: null,
+    shownReports: [],
+    shownTokens: [],
+    sendTexts: [],
   };
   const stopRun = () => {
     const run = window.__mockLive.run;
@@ -90,13 +93,26 @@ function seed(arg) {
       return makeStatus();
     },
     live_append_audio: () => ({ ok: true }),
-    live_send_text: () => ({ ok: true }),
+    live_send_text: (req) => {
+      window.__mockLive.sendTexts.push({ text: req && req.text || '', token: (req && req.shown_token) ?? null });
+      return { ok: true };
+    },
     live_set_typing: () => ({ ok: true }),
     live_barge_in: () => ({ ok: true, expired: [] }),
     live_confirm: (req) => {
       window.__mockLive.lastConfirm = req;
       emit('live://event', { type: 'live.confirm.resolved', id: req.id, status: req.allow ? 'confirmed' : 'declined', reason: 'clicked' });
       return { ok: true, id: req.id };
+    },
+    live_confirm_shown: (req) => {
+      const id = req && req.id || null;
+      if (window.__mockLive) {
+        if (!Array.isArray(window.__mockLive.shownReports)) window.__mockLive.shownReports = [];
+        window.__mockLive.shownReports.push(id);
+        if (!Array.isArray(window.__mockLive.shownTokens)) window.__mockLive.shownTokens = [];
+        window.__mockLive.shownTokens.push((req && req.shown_token) ?? null);
+      }
+      return { ok: true, shown: id };
     },
     live_history_list: () => [],
     live_history_get: (req) => ({ id: req.id, title: '', entries: [], updated_ms: now }),
@@ -206,7 +222,12 @@ async function deckState(page) {
       overlayScroll: overlay ? { sh: overlay.scrollHeight, ch: overlay.clientHeight, sw: overlay.scrollWidth, cw: overlay.clientWidth, overflowY: getComputedStyle(overlay).overflowY } : null,
       panelGap: panel ? parseFloat(getComputedStyle(panel).rowGap) : null,
       visibleCards: visibleCards.map((node) => node.dataset.deckCard),
-      card: visibleCards.length ? { key: visibleCards[0].dataset.deckCard, rect: r(visibleCards[0]), text: visibleCards[0].innerText, scrollH: visibleCards[0].scrollHeight, clientH: visibleCards[0].clientHeight } : null,
+      card: visibleCards.length ? {
+        key: visibleCards[0].dataset.deckCard, rect: r(visibleCards[0]), text: visibleCards[0].innerText,
+        scrollH: visibleCards[0].scrollHeight, clientH: visibleCards[0].clientHeight,
+        armed: visibleCards[0].dataset.deckArmed || '',
+        actionsInert: [...visibleCards[0].querySelectorAll('.live-confirm-actions')].some((a) => a.inert || a.hasAttribute('inert')),
+      } : null,
       orb: module ? { display: disp(module), rect: moduleRect, insideRoom: inside(moduleRect, roomRect) } : null,
       centerDisplay: center ? getComputedStyle(center).display : '',
       canvas: canvas ? { frame: canvas.dataset.frame, scale: Number(canvas.dataset.scale), dpr: Number(canvas.dataset.dpr), still: canvas.dataset.still, rect: r(canvas), display: disp(canvas), insideRoom: inside(r(canvas), roomRect), insideMain: inside(r(canvas), r(stageMain)), imageRendering: getComputedStyle(canvas).imageRendering, filter: getComputedStyle(canvas).filter } : null,
@@ -214,6 +235,7 @@ async function deckState(page) {
       chipRow: chipRow ? { hidden: chipRow.hidden, display: disp(chipRow), rect: r(chipRow), sw: chipRow.scrollWidth, cw: chipRow.clientWidth } : null,
       chips: chips.map((chip) => ({
         key: chip.dataset.taskKey, pressed: chip.getAttribute('aria-pressed'), pending: chip.dataset.pending || '',
+        attention: chip.dataset.attention || '', failed: chip.dataset.failed || '',
         text: chip.innerText.replace(/\s+/g, ' ').trim(), hasIcon: !!chip.querySelector('svg.icon'),
         name: chip.querySelector('.live-task-chip-name')?.textContent || '',
         status: chip.querySelector('.live-task-chip-status')?.textContent || '',
@@ -224,6 +246,9 @@ async function deckState(page) {
       actions: r(document.querySelector('.live-stage-actions')),
       activeKey: document.activeElement?.dataset?.taskKey || '',
       activeInput: document.activeElement?.dataset?.taskLineInput || '',
+      shownReports: (window.__mockLive?.shownReports || []).slice(),
+      shownTokens: (window.__mockLive?.shownTokens || []).slice(),
+      sendTexts: (window.__mockLive?.sendTexts || []).slice(),
     };
   });
 }
@@ -279,6 +304,19 @@ async function waitWork(page) {
     const c = document.querySelector('#live-avatar-canvas');
     return c && c.dataset.frame === 'write' && Number(c.dataset.scale) >= 2;
   }, null, { timeout: 8000 });
+}
+
+async function waitArmed(page, key) {
+  await page.waitForFunction((k) => {
+    const card = document.querySelector('.live-overlay [data-deck-card="' + CSS.escape(k) + '"]:not([hidden])');
+    return !!card && card.dataset.deckArmed === 'true' && [...card.querySelectorAll('.live-confirm-actions')].every((a) => !a.inert && !a.hasAttribute('inert'));
+  }, key, { timeout: 3000 });
+}
+
+async function blurAndMoveAway(page) {
+  await page.mouse.move(8, 8);
+  await page.evaluate(() => { if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur?.(); });
+  await page.waitForTimeout(80);
 }
 
 // 1. 1280x900, 3 tasks, both appearance choices.
@@ -342,7 +380,7 @@ for (const avatar of ['orb', 'chan']) {
 
   // Stopping the Pi task leaves the web tasks running, and the work pose stays while they run.
   await page.click('.live-task-chip[data-task-key="run:run-1"]');
-  await page.waitForTimeout(100);
+  await waitArmed(page, 'run:run-1');
   await page.click('.live-overlay [data-deck-card="run:run-1"] [data-action="live-agent-stop"]');
   await page.waitForTimeout(220);
   assert.equal(await page.evaluate(() => window.__mockLive.run?.state), 'stopped');
@@ -404,16 +442,19 @@ for (const avatar of ['orb', 'chan']) {
   await u.browser.close();
 }
 
-// 4. Approval safety: flag chips, auto-switch only when safe, never under the pointer, drafts survive.
+// 4. Approval safety, priority show/advance, interaction guards, arm delay, shown reports, drafts.
 {
   const u = await open('zh-CN', 'dark', [1280, 900], 'orb');
   const page = u.page;
   await startCall(page, threeTasks());
   await page.mouse.move(5, 5);
   await page.waitForTimeout(160);
-  const emitPermission = (id, title) => page.evaluate(({ id, title }) => {
-    window.emitMock('live://event', { type: 'live.confirm.request', card: { id, kind: 'agent_permission', tool: 'agent_permission', requires_click: true, agent: { id: 'pi', name: 'Pi' }, action: 'execute', title, detail: 'rm -rf build', can_allow: true, timeout_s: 600 } });
-  }, { id, title });
+  const emitPermission = (id, title, timeout_s = 600) => page.evaluate(({ id, title, timeout_s }) => {
+    window.emitMock('live://event', { type: 'live.confirm.request', card: { id, kind: 'agent_permission', tool: 'agent_permission', requires_click: true, agent: { id: 'pi', name: 'Pi' }, action: 'execute', title, detail: 'rm -rf build', can_allow: true, timeout_s } });
+  }, { id, title, timeout_s });
+  const emitResolved = (id, status = 'confirmed') => page.evaluate(({ id, status }) => {
+    window.emitMock('live://event', { type: 'live.confirm.resolved', id, status, reason: 'clicked' });
+  }, { id, status });
 
   // Typing in the shown task: a new approval must not steal focus or switch the card; its chip is flagged.
   await page.fill('.live-agent-run[data-run="run-1"] [data-task-line-input]', '正在输入');
@@ -425,12 +466,12 @@ for (const avatar of ['orb', 'chan']) {
   assert.equal(await page.locator('.live-agent-run[data-run="run-1"] [data-task-line-input]').inputValue(), '正在输入');
   assert.equal(d.chips.length, 4);
   const p1 = d.chips.find((c) => c.key === 'confirm:agent-perm-1');
-  assert.ok(p1 && p1.pending === 'true' && p1.pressed === 'false', 'blocked approval chip is flagged and not selected: ' + JSON.stringify(p1));
+  assert.ok(p1 && p1.pending === 'true' && p1.attention === 'true' && p1.pressed === 'false', 'blocked approval chip is flagged and not selected: ' + JSON.stringify(p1));
   assert.match(p1.status, /需要批准/);
   assert.equal(await page.locator('.live-confirm-card[data-confirm-id="agent-perm-1"]').isVisible(), false, 'blocked approval card stays hidden while chip flags it');
-  assert.equal(p1.rect.x <= d.chipRow.rect.right && p1.rect.right >= d.chipRow.rect.x, true, 'approval chip at the visible start of the row');
+  assert.equal(d.shownReports.includes('agent-perm-1'), false, 'a hidden approval is never reported as shown');
 
-  // Pointer over the shown card blocks a switch so an approve button can never appear under it.
+  // Hover/focus on the shown card or chip row blocks the swap; ending the interaction applies it promptly.
   await page.click('.live-task-chip[data-task-key="run:run-1"]');
   const cardBox = await page.locator('.live-overlay [data-deck-card="run:run-1"]').boundingBox();
   await page.mouse.move(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height / 2);
@@ -438,77 +479,111 @@ for (const avatar of ['orb', 'chan']) {
   await emitPermission('agent-perm-2', 'npm test');
   await page.waitForTimeout(180);
   d = await deckState(page);
-  assert.deepEqual(d.visibleCards, ['run:run-1'], 'hovering the shown card blocks auto-switch');
+  assert.deepEqual(d.visibleCards, ['run:run-1'], 'hovering/focusing the shown card blocks auto-switch');
   const p2 = d.chips.find((c) => c.key === 'confirm:agent-perm-2');
-  assert.ok(p2 && p2.pending === 'true' && p2.pressed === 'false', 'hover-blocked approval chip is flagged');
+  assert.ok(p2 && p2.pending === 'true' && p2.attention === 'true' && p2.pressed === 'false', 'hover-blocked approval chip is flagged');
   assert.equal(await page.locator('[data-deck-card="confirm:agent-perm-2"]').isVisible(), false, 'hover-blocked approval card is not under the pointer');
-
-  // Pointer away and no typing/focus in the card: the new approval opens automatically; its button is not under the pointer.
-  await page.mouse.move(8, 8);
-  await page.waitForTimeout(80);
-  await emitPermission('agent-perm-3', 'git push');
-  await page.waitForTimeout(180);
+  await blurAndMoveAway(page);
+  await page.waitForTimeout(240);
   d = await deckState(page);
-  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-3'], 'safe arrival auto-switches to the approval card');
-  const selected = d.chips.find((c) => c.key === 'confirm:agent-perm-3');
-  assert.ok(selected && selected.pressed === 'true' && selected.pending === 'true', 'selected approval chip is marked and flagged');
-  const approve = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-3"] [data-action="live-confirm-yes"]').boundingBox();
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-1'], 'the deferred approvals open at once after the interaction, oldest waiting first');
+  const selected = d.chips.find((c) => c.key === 'confirm:agent-perm-1');
+  assert.ok(selected && selected.pressed === 'true' && selected.pending === 'true' && selected.attention === 'true', 'selected approval chip is marked and flagged');
+  assert.equal(d.shownReports[d.shownReports.length - 1], 'agent-perm-1', 'the shown approval id is reported to the backend');
+  assert.equal(d.shownReports.includes('agent-perm-2'), false, 'the newer hidden approval is not reported');
+  const approve = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-1"] [data-action="live-confirm-yes"]').boundingBox();
   assert.ok(approve && !(8 >= approve.x && 8 <= approve.x + approve.width && 8 >= approve.y && 8 <= approve.y + approve.height), 'approve button is not under the pointer');
+  await waitArmed(page, 'confirm:agent-perm-1');
   await page.screenshot({ path: resolve(out, '09-approval-flagged-orb-zh-dark.png') });
 
   // While a pending approval is shown, another approval arrives: stay on the shown approval, flag the new chip.
-  await emitPermission('agent-perm-4', 'format disk');
+  await emitPermission('agent-perm-3', 'git push');
   await page.waitForTimeout(180);
   d = await deckState(page);
-  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-3'], 'shown pending approval is not replaced by another arrival');
-  assert.ok(d.chips.find((c) => c.key === 'confirm:agent-perm-4')?.pending === 'true', 'second approval chip is flagged');
-  assert.equal(await page.locator('.live-confirm-card[data-confirm-id="agent-perm-4"]').isVisible(), false);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-1'], 'shown pending approval is not replaced by another arrival');
+  const p3 = d.chips.find((c) => c.key === 'confirm:agent-perm-3');
+  assert.ok(p3 && p3.pending === 'true' && p3.attention === 'true', 'second approval chip is flagged');
+  assert.equal(d.shownReports.includes('agent-perm-3'), false, 'hidden newer approval is not reported as shown');
+  assert.equal(await page.locator('.live-confirm-card[data-confirm-id="agent-perm-3"]').isVisible(), false);
 
-  // If the shown approval disappears while the pointer is over its button, another pending approval must not open under it.
-  const approve3 = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-3"] [data-action="live-confirm-yes"]').boundingBox();
-  await page.mouse.move(approve3.x + approve3.width / 2, approve3.y + approve3.height / 2);
-  await page.waitForTimeout(80);
-  await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.resolved', id: 'agent-perm-3', status: 'confirmed', reason: 'clicked' }));
-  await page.waitForTimeout(160);
-  const afterGone = await deckState(page);
-  assert.equal(afterGone.visibleCards.length, 0, 'resolving the shown approval under the pointer does not open another card');
-  assert.equal(afterGone.chipRow.display, true, 'flagged chips stay visible after the shown card disappears');
-  assert.ok(afterGone.chips.some((c) => c.key === 'confirm:agent-perm-4' && c.pending === 'true'), 'remaining pending approval chip stays flagged');
-  assert.equal(await page.locator('.live-overlay [data-deck-card]:not([hidden])').count(), 0, 'no approve button appears under the pointer');
+  // Answering/resolving the shown card advances to the next in priority order, but not under a pressed pointer;
+  // the swapped-in button stays inert briefly so a click already on its way cannot approve it.
+  const approve2 = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-1"] [data-action="live-confirm-yes"]').boundingBox();
+  await page.mouse.move(approve2.x + approve2.width / 2, approve2.y + approve2.height / 2);
+  await page.waitForTimeout(60);
+  await page.mouse.down();
+  await page.waitForTimeout(40);
+  await emitResolved('agent-perm-1');
+  await page.waitForTimeout(120);
+  d = await deckState(page);
+  assert.equal(d.visibleCards.length, 0, 'pointer down on the card defers the auto-advance');
+  assert.equal(d.chipRow.display, true, 'flagged chips stay visible after the shown card disappears');
+  assert.ok(d.chips.some((c) => c.key === 'confirm:agent-perm-2' && c.pending === 'true'), 'remaining pending approval chip stays flagged');
+  const confirmBefore = await page.evaluate(() => window.__mockLive.lastConfirm);
+  await page.mouse.up();
+  await page.waitForFunction(() => document.querySelector('.live-overlay [data-deck-card="confirm:agent-perm-2"]:not([hidden])')?.dataset.deckArmed === 'false', null, { timeout: 1500 });
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-2'], 'after the press ends it advances to the next waiting approval in priority order');
+  assert.equal(d.card.armed, 'false', 'the swapped-in card starts in the short arm delay');
+  assert.equal(d.card.actionsInert, true, 'swapped-in actions are inert during the arm delay');
+  const approve1 = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-2"] [data-action="live-confirm-yes"]').boundingBox();
+  await page.mouse.click(approve1.x + approve1.width / 2, approve1.y + approve1.height / 2);
+  await page.waitForTimeout(60);
+  assert.equal(await page.evaluate(() => window.__mockLive.lastConfirm), confirmBefore, 'a click already on its way during the swap hits nothing');
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-2']);
+  assert.equal(d.chips.find((c) => c.key === 'confirm:agent-perm-2')?.pending, 'true', 'the approval stays pending until armed and clicked');
+  await waitArmed(page, 'confirm:agent-perm-2');
+  d = await deckState(page);
+  assert.equal(d.card.armed, 'true');
+  assert.equal(d.card.actionsInert, false, 'actions arm after the short delay');
 
   // Draft survival for the task add-line field after switching through approvals and back.
   await page.click('.live-task-chip[data-task-key="run:run-1"]');
   await page.waitForTimeout(120);
   assert.equal(await page.locator('.live-agent-run[data-run="run-1"] [data-task-line-input]').inputValue(), '正在输入', 'task draft survives switching through approval cards');
 
-  // Pending approvals first remain visible in the chip row at 720x400 too.
-  await page.setViewportSize({ width: 720, height: 400 });
-  await page.waitForTimeout(200);
-  const narrow = await deckState(page);
-  assert.ok(narrow.chipRow.display, 'approval chip row visible at 720x400');
-  assert.ok(narrow.chips.some((c) => c.key.startsWith('confirm:') && c.pending === 'true'), 'pending approval chip visible at 720x400');
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.waitForTimeout(160);
-
-  // Typing in the message box also defers an arriving approval; its chip stays flagged.
-  await page.click('.live-task-chip[data-task-key="run:run-1"]');
+  // Typing in the message box defers an arriving approval, then applies it as soon as focus leaves.
   await page.locator('#live-type-input').focus();
   await page.keyboard.type('typed while waiting');
   await emitPermission('agent-perm-msg', 'echo hi');
-  await page.waitForTimeout(160);
-  const msgD = await deckState(page);
-  assert.deepEqual(msgD.visibleCards, ['run:run-1'], 'typing in the message box keeps the shown card');
+  await page.waitForTimeout(180);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['run:run-1'], 'typing in the message box keeps the shown card');
   assert.equal(await page.locator('#live-type-input').inputValue(), 'typed while waiting');
-  assert.equal(msgD.chips.find((c) => c.key === 'confirm:agent-perm-msg')?.pending, 'true', 'message-box-blocked approval chip is flagged');
+  assert.equal(d.chips.find((c) => c.key === 'confirm:agent-perm-msg')?.attention, 'true', 'message-box-blocked approval chip is flagged');
+  assert.equal(d.shownReports.includes('agent-perm-msg'), false);
+  await blurAndMoveAway(page);
+  await page.waitForTimeout(240);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-msg'], 'the approval opens once typing ends');
+  assert.equal(d.shownReports[d.shownReports.length - 1], 'agent-perm-msg');
+
+  // Hovering the shown card blocks a swap; moving away applies it.
+  await page.click('.live-task-chip[data-task-key="run:run-1"]');
+  await blurAndMoveAway(page);
+  const runBox2 = await page.locator('.live-overlay [data-deck-card="run:run-1"]').boundingBox();
+  await page.mouse.move(runBox2.x + runBox2.width / 2, runBox2.y + runBox2.height / 2);
+  await page.waitForTimeout(80);
+  await emitPermission('agent-perm-hover', 'format disk');
+  await page.waitForTimeout(180);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['run:run-1'], 'hovering the card blocks the new approval');
+  assert.equal(d.chips.find((c) => c.key === 'confirm:agent-perm-hover')?.attention, 'true');
+  await page.mouse.move(8, 8);
+  await page.waitForTimeout(280);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-hover'], 'moving the pointer away applies the pending approval');
 
   // Draft survival for an agent_task proposal textarea across a switch.
-  await page.click('.live-task-chip[data-task-key="run:run-1"]');
-  await page.mouse.move(8, 8);
-  await page.waitForTimeout(80);
   await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.request', card: { id: 'agent-task-draft', kind: 'agent_task', tool: 'agent_task', requires_click: true, agent: { id: 'pi', name: 'Pi' }, task: 'Update the README live section and check that every link still works.', folder: 'F:\\Projects\\site', cloud: false } }));
   await page.waitForTimeout(180);
   d = await deckState(page);
-  assert.deepEqual(d.visibleCards, ['confirm:agent-task-draft'], 'new task proposal opens automatically when safe');
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-hover'], 'a shown approval keeps its card when a task proposal arrives');
+  await page.click('.live-task-chip[data-task-key="confirm:agent-task-draft"]');
+  await page.waitForTimeout(120);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-task-draft']);
   const draftBox = page.locator('[data-agent-draft="agent-task-draft"]');
   await draftBox.fill('改一下标题，再检查链接');
   await page.click('.live-task-chip[data-task-key="web:web-1"]');
@@ -517,11 +592,39 @@ for (const avatar of ['orb', 'chan']) {
   await page.click('.live-task-chip[data-task-key="confirm:agent-task-draft"]');
   await page.waitForTimeout(120);
   assert.equal(await draftBox.inputValue(), '改一下标题，再检查链接', 'agent task draft survives switching chips');
+
+  // Switching away clears the backend shown id; switching back reports it again (re-arms the speech guard).
+  await page.click('.live-task-chip[data-task-key="run:run-1"]');
+  await page.waitForTimeout(140);
+  d = await deckState(page);
+  assert.equal(d.shownReports[d.shownReports.length - 1], null, 'showing a task card clears the shown approval id');
+  await page.click('.live-task-chip[data-task-key="confirm:agent-perm-3"]');
+  await page.waitForTimeout(140);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-3']);
+  assert.equal(d.shownReports[d.shownReports.length - 1], 'agent-perm-3');
+  assert.equal(d.shownReports.filter((id) => id === 'agent-perm-3').length, 1);
+  await page.click('.live-task-chip[data-task-key="run:run-1"]');
+  await page.waitForTimeout(120);
+  await page.click('.live-task-chip[data-task-key="confirm:agent-perm-3"]');
+  await page.waitForTimeout(120);
+  d = await deckState(page);
+  assert.ok(d.shownReports.filter((id) => id === 'agent-perm-3').length >= 2, 'switching away and back reports the shown approval again');
+
+  // Pending approvals remain visible in the chip row at 720x400 too.
+  await page.click('.live-task-chip[data-task-key="run:run-1"]');
+  await page.setViewportSize({ width: 720, height: 400 });
+  await page.waitForTimeout(220);
+  const narrow = await deckState(page);
+  assert.ok(narrow.chipRow.display, 'approval chip row visible at 720x400');
+  assert.ok(narrow.chips.some((c) => c.key.startsWith('confirm:') && c.pending === 'true' && c.attention === 'true'), 'pending approval chip visible at 720x400');
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.waitForTimeout(160);
   u.done();
   await u.browser.close();
 }
 
-// 4b. A first approval arriving while typing with no shown card stays behind its flagged chip.
+// 4b. A first approval arriving while typing with no shown card stays behind its flagged chip, then opens after blur.
 {
   const u = await open('zh-CN', 'dark', [1280, 900], 'orb');
   const page = u.page;
@@ -536,14 +639,246 @@ for (const avatar of ['orb', 'chan']) {
   assert.equal(first.chips.length, 1);
   assert.equal(first.chips[0].key, 'confirm:agent-first');
   assert.equal(first.chips[0].pending, 'true');
+  assert.equal(first.chips[0].attention, 'true');
   assert.equal(first.chips[0].pressed, 'false');
   assert.equal(await page.locator('.live-confirm-card[data-confirm-id="agent-first"]').isVisible(), false);
   assert.equal(await page.locator('#live-type-input').inputValue(), 'hello');
-  await page.click('.live-task-chip[data-task-key="confirm:agent-first"]');
-  await page.waitForTimeout(140);
+  await blurAndMoveAway(page);
+  await page.waitForFunction(() => document.querySelector('.live-overlay [data-deck-card="confirm:agent-first"]:not([hidden])')?.dataset.deckArmed === 'false', null, { timeout: 1500 });
   const opened = await deckState(page);
-  assert.deepEqual(opened.visibleCards, ['confirm:agent-first'], 'clicking the flagged chip opens the approval');
+  assert.deepEqual(opened.visibleCards, ['confirm:agent-first'], 'leaving the input opens the pending approval');
   assert.equal(opened.chipRow.hidden, true, 'with the one card shown there is no chip row');
+  assert.equal(opened.card.armed, 'false', 'auto-opened card starts in its longer 600ms arm delay');
+  assert.equal(opened.card.actionsInert, true);
+  await page.waitForTimeout(200);
+  const openedMid = await deckState(page);
+  assert.equal(openedMid.card.armed, 'false', 'auto-opened card is still inert 200ms after opening');
+  assert.equal(openedMid.card.actionsInert, true);
+  await waitArmed(page, 'confirm:agent-first');
+  u.done();
+  await u.browser.close();
+}
+
+// 4c. Priority-order screenshot: two waiting approvals and one failed task.
+{
+  const u = await open('zh-CN', 'dark', [1280, 900], 'orb');
+  const page = u.page;
+  await startCall(page, {});
+  await page.mouse.move(5, 5);
+  await page.waitForTimeout(160);
+  const emitPermission = (id, title) => page.evaluate(({ id, title }) => {
+    window.emitMock('live://event', { type: 'live.confirm.request', card: { id, kind: 'agent_permission', tool: 'agent_permission', requires_click: true, agent: { id: 'pi', name: 'Pi' }, action: 'execute', title, detail: title, can_allow: true, timeout_s: 600 } });
+  }, { id, title });
+  await emitPermission('agent-perm-old', 'git status');
+  await page.waitForTimeout(160);
+  await emitPermission('agent-perm-new', 'npm test');
+  await page.waitForTimeout(160);
+  await page.evaluate(() => {
+    const failed = { type: 'live.agent.status', agent: { id: 'pi', name: 'Pi' }, run_id: 'run-failed', state: 'failed', folder: 'F:\\Projects\\site', started_ms: Date.now() - 40000, access: 'ask', access_fallback: false, line: '', line_code: '', steps: 2, lines: [], error: 'exit status 1' };
+    window.__mockLive.run = failed;
+    window.emitMock('live://event', failed);
+  });
+  await page.waitForTimeout(240);
+  const d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-perm-old'], 'the shown waiting approval stays while the second approval and failed task arrive');
+  assert.deepEqual(d.chips.map((c) => c.key), ['confirm:agent-perm-old', 'confirm:agent-perm-new', 'run:run-failed'], 'chips follow priority: waiting approvals then the failed task');
+  assert.ok(d.chips[0].pending === 'true' && d.chips[0].attention === 'true' && d.chips[0].pressed === 'true');
+  assert.ok(d.chips[1].pending === 'true' && d.chips[1].attention === 'true' && d.chips[1].pressed === 'false');
+  assert.ok(d.chips[2].failed === 'true' && d.chips[2].attention === 'true' && d.chips[2].pending === '');
+  assert.match(d.chips[2].status, /没做成/);
+  await waitArmed(page, 'confirm:agent-perm-old');
+  await page.screenshot({ path: resolve(out, '10-two-approvals-failed-task-zh-dark.png') });
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.resolved', id: 'agent-perm-old', status: 'declined', reason: 'clicked' }));
+  await page.waitForTimeout(280);
+  const next = await deckState(page);
+  assert.deepEqual(next.visibleCards, ['confirm:agent-perm-new'], 'after the shown approval resolves it advances to the next waiting approval before the failed task');
+  u.done();
+  await u.browser.close();
+}
+
+// 4d. A late running web event never revives a finished card, and manual chip switches also arm buttons briefly.
+{
+  const u = await open('zh-CN', 'dark', [1280, 900], 'orb');
+  const page = u.page;
+  await startCall(page, threeTasks());
+  await page.mouse.move(5, 5);
+  await page.waitForTimeout(160);
+  // Chip switch to web:web-1 carries the arm delay even though the previous delay had expired.
+  await page.click('.live-task-chip[data-task-key="web:web-1"]');
+  await page.waitForFunction(() => document.querySelector('.live-overlay [data-deck-card="web:web-1"]:not([hidden])')?.dataset.deckArmed === 'false', null, { timeout: 1500 });
+  let d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['web:web-1']);
+  assert.equal(d.card.armed, 'false', 'a manual chip switch starts the arm delay');
+  assert.equal(d.card.actionsInert, true, 'the swapped-in web Stop/Close actions are inert during the arm delay');
+  await waitArmed(page, 'web:web-1');
+  d = await deckState(page);
+  assert.equal(d.card.armed, 'true');
+  assert.equal(d.card.actionsInert, false);
+
+  // Finished search card then a stale running add_line snapshot: it stays done and disappears from running tasks.
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.web.status', id: 'web-2', query: 'Plinth Live task cards', host: 'api.search.brave.com', conversation_id: 'conv-tasks', started_ms: Date.now() - 13000, steps: 2, state: 'done', notes: ['只看第一条结果'] }));
+  await page.waitForTimeout(120);
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.web.status', id: 'web-2', query: 'Plinth Live task cards', host: 'api.search.brave.com', conversation_id: 'conv-tasks', started_ms: Date.now() - 13000, steps: 1, state: 'running', notes: [] }));
+  await page.waitForTimeout(160);
+  const chip = await deckState(page);
+  const web2 = chip.chips.find((c) => c.key === 'web:web-2');
+  assert.ok(web2 && /完成/.test(web2.status), 'finished search chip stays done after the stale running event: ' + JSON.stringify(web2));
+  await page.click('.live-task-chip[data-task-key="web:web-2"]');
+  await page.waitForFunction(() => document.querySelector('.live-overlay [data-deck-card="web:web-2"]:not([hidden])'), null, { timeout: 1500 });
+  const state = await page.locator('.live-overlay [data-deck-card="web:web-2"]:not([hidden])').getAttribute('data-state');
+  assert.equal(state, 'done', 'the stale running event does not revive a finished search card');
+
+  // Closing a finished search removes it for good: a restore snapshot or late event cannot bring it back.
+  await page.click('.live-overlay [data-deck-card="web:web-2"] [data-action="live-web-dismiss"]');
+  await page.waitForTimeout(140);
+  const dismissed = await deckState(page);
+  assert.ok(!dismissed.chips.some((c) => c.key === 'web:web-2') && !dismissed.visibleCards.includes('web:web-2'), 'closed search card is gone');
+  await page.evaluate(async () => {
+    const m = await import('./js/live/call.js');
+    const tasks = window.__mockLive.webs.map((t) => (t.id === 'web-2' ? { ...t, state: 'done', steps: 2, notes: ['只看第一条结果'] } : { ...t }));
+    m.restoreFromStatus({ web_tasks: tasks });
+  });
+  await page.waitForTimeout(140);
+  const restored = await deckState(page);
+  assert.ok(!restored.chips.some((c) => c.key === 'web:web-2') && !restored.visibleCards.includes('web:web-2'), 'dismissed finished search does not return from a restore snapshot');
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.web.status', id: 'web-2', query: 'Plinth Live task cards', host: 'api.search.brave.com', conversation_id: 'conv-tasks', started_ms: Date.now() - 13000, steps: 2, state: 'done', notes: ['只看第一条结果'] }));
+  await page.waitForTimeout(120);
+  const late = await deckState(page);
+  assert.ok(!late.chips.some((c) => c.key === 'web:web-2') && !late.visibleCards.includes('web:web-2'), 'late event for a dismissed search stays gone');
+
+  // A modal dialog covering a shown approval clears its shown report; closing re-reports it fresh.
+  await page.mouse.move(5, 5);
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.request', card: { id: 'agent-cover', kind: 'agent_permission', tool: 'agent_permission', requires_click: true, agent: { id: 'pi', name: 'Pi' }, action: 'execute', title: 'git status', detail: 'git status', can_allow: true, timeout_s: 600 } }));
+  await page.waitForTimeout(220);
+  let covered = await deckState(page);
+  assert.deepEqual(covered.visibleCards, ['confirm:agent-cover'], 'approval card shown before opening a modal');
+  assert.equal(covered.shownReports[covered.shownReports.length - 1], 'agent-cover');
+  await page.click('[data-action="live-open-settings"]');
+  await page.waitForFunction(() => !!document.querySelector('#dlg-live-settings[open]'), null, { timeout: 2000 });
+  await page.waitForTimeout(160);
+  covered = await deckState(page);
+  assert.equal(covered.shownReports[covered.shownReports.length - 1], null, 'opening a modal clears the shown approval report');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('#dlg-live-settings')?.open, null, { timeout: 3000 });
+  await page.waitForTimeout(260);
+  covered = await deckState(page);
+  assert.equal(covered.shownReports[covered.shownReports.length - 1], 'agent-cover', 'closing the modal reports the shown approval again');
+  const beforeRenew = covered.shownReports.length;
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.context_renewed', reason: 'context_full', attempt: 1, summary: '已压缩上下文' }));
+  await page.waitForTimeout(180);
+  covered = await deckState(page);
+  assert.equal(covered.shownReports[covered.shownReports.length - 1], 'agent-cover', 'a context renewal re-reports the still-shown approval');
+  assert.ok(covered.shownReports.length > beforeRenew, 'renewal issues a fresh shown report for the replacement model');
+  u.done();
+  await u.browser.close();
+}
+
+// 4e. Reading a task card keeps its scroll and focus when another task updates.
+{
+  const u = await open('zh-CN', 'dark', [1280, 900], 'orb');
+  const page = u.page;
+  const longReply = Array.from({ length: 60 }, (_, i) => `结果第 ${i + 1} 行：这是一段需要滚动阅读的长回复`).join('\n');
+  const run = makeRun({ state: 'done', reply: longReply });
+  await startCall(page, { run, webs: [makeWeb('web-1', '另一条搜索'), makeWeb('web-2', '已完成的搜索')] });
+  await page.mouse.move(5, 5);
+  await page.waitForTimeout(220);
+  if (!(await deckState(page)).visibleCards.includes('run:run-1')) {
+    await page.click('.live-task-chip[data-task-key="run:run-1"]');
+    await page.waitForTimeout(200);
+  }
+  await page.evaluate(() => {
+    const reply = document.querySelector('.live-overlay [data-deck-card="run:run-1"] .live-agent-reply');
+    reply.scrollTop = reply.scrollHeight;
+    reply.focus();
+  });
+  await page.waitForTimeout(80);
+  const before = await page.evaluate(() => {
+    const reply = document.querySelector('.live-overlay [data-deck-card="run:run-1"] .live-agent-reply');
+    return { top: reply.scrollTop, max: reply.scrollHeight - reply.clientHeight, focused: document.activeElement === reply };
+  });
+  assert.ok(before.max > 0 && before.top > 0 && before.focused, 'finished reply is scrollable and focused: ' + JSON.stringify(before));
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.web.status', id: 'web-1', query: '另一条搜索', host: 'api.search.brave.com', conversation_id: 'conv-tasks', started_ms: Date.now() - 13000, steps: 2, state: 'running', notes: ['补充一句'] }));
+  await page.waitForTimeout(160);
+  const after = await page.evaluate(() => {
+    const reply = document.querySelector('.live-overlay [data-deck-card="run:run-1"] .live-agent-reply');
+    return { top: reply.scrollTop, focused: document.activeElement === reply };
+  });
+  assert.equal(Math.round(after.top), Math.round(before.top), 'reply scroll position survives another search update');
+  assert.equal(after.focused, true, 'focus inside the reply survives another search update');
+
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.web.status', id: 'web-2', query: '已完成的搜索', host: 'api.search.brave.com', conversation_id: 'conv-tasks', started_ms: Date.now() - 1000, steps: 1, state: 'done', notes: [] }));
+  await page.waitForTimeout(140);
+  await page.click('.live-task-chip[data-task-key="web:web-2"]');
+  await page.waitForFunction(() => document.querySelector('.live-overlay [data-deck-card="web:web-2"]:not([hidden]) [data-action="live-web-dismiss"]'), null, { timeout: 1500 });
+  await waitArmed(page, 'web:web-2');
+  await page.locator('.live-overlay [data-deck-card="web:web-2"] [data-action="live-web-dismiss"]').focus();
+  await page.waitForTimeout(40);
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.web.status', id: 'web-1', query: '另一条搜索', host: 'api.search.brave.com', conversation_id: 'conv-tasks', started_ms: Date.now() - 13000, steps: 3, state: 'running', notes: ['再补一句'] }));
+  await page.waitForTimeout(160);
+  const closeFocused = await page.evaluate(() => document.activeElement?.matches?.('.live-overlay [data-deck-card="web:web-2"] [data-action="live-web-dismiss"]') === true);
+  assert.equal(closeFocused, true, 'focus on a finished search card Close button survives another card update');
+  u.done();
+  await u.browser.close();
+}
+
+// 4f. Typed answers keep the card token from when typing started; an auto-swapped card keeps a longer arm delay.
+{
+  const u = await open('zh-CN', 'dark', [1280, 900], 'orb');
+  const page = u.page;
+  await startCall(page, {});
+  await page.mouse.move(5, 5);
+  await page.waitForTimeout(120);
+  const perm = (id, title) => page.evaluate(({ id, title }) => window.emitMock('live://event', { type: 'live.confirm.request', card: { id, kind: 'agent_permission', tool: 'agent_permission', requires_click: true, agent: { id: 'pi', name: 'Pi' }, action: 'execute', title, detail: title, can_allow: true, timeout_s: 600 } }), { id, title });
+  await perm('agent-typed-a', 'git status');
+  await waitArmed(page, 'confirm:agent-typed-a');
+  let d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-typed-a']);
+  const tokenA = d.shownTokens[d.shownReports.length - 1];
+  assert.ok(tokenA != null, 'approval A was reported with a shown token');
+
+  // Start typing while A is shown.
+  await page.locator('#live-type-input').focus();
+  await page.keyboard.type('好的');
+  await page.waitForTimeout(60);
+  // B arrives while typing; the deck keeps A shown and flags B's chip.
+  await perm('agent-typed-b', 'npm test');
+  await page.waitForTimeout(150);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-typed-a'], 'typing keeps approval A shown when B arrives');
+  assert.ok(d.chips.find((c) => c.key === 'confirm:agent-typed-b')?.pending === 'true');
+  assert.equal(await page.locator('#live-type-input').inputValue(), '好的');
+
+  // Leave the input (draft stays); A resolves and the deck auto-advances to B.
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.resolved', id: 'agent-typed-a', status: 'declined', reason: 'clicked' }));
+  await page.waitForFunction(() => document.querySelector('.live-overlay [data-deck-card="confirm:agent-typed-b"]:not([hidden])')?.dataset.deckArmed === 'false', null, { timeout: 1500 });
+  await page.waitForTimeout(220);
+  d = await deckState(page);
+  assert.deepEqual(d.visibleCards, ['confirm:agent-typed-b']);
+  assert.equal(d.card.armed, 'false', 'an auto-swapped card keeps its longer arm delay at 220ms');
+  assert.equal(d.card.actionsInert, true);
+  const tokenB = d.shownTokens[d.shownReports.length - 1];
+  assert.ok(tokenB != null && tokenB !== tokenA, 'approval B reported with a fresh shown token');
+  await waitArmed(page, 'confirm:agent-typed-b');
+  d = await deckState(page);
+  assert.equal(d.card.armed, 'true');
+
+  // Sending the draft started under A still carries A's token, not the newly shown B.
+  await page.locator('#live-type-input').focus();
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(140);
+  let sent = await page.evaluate(() => window.__mockLive.sendTexts.slice());
+  assert.equal(sent.at(-1)?.text, '好的');
+  assert.equal(sent.at(-1)?.token, tokenA, 'typed answer is bound to the card shown when typing started');
+  assert.equal(await page.locator('#live-type-input').inputValue(), '');
+
+  // Typing fresh while B is shown carries B's token.
+  await page.keyboard.type('不用了');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(140);
+  sent = await page.evaluate(() => window.__mockLive.sendTexts.slice());
+  assert.equal(sent.at(-1)?.text, '不用了');
+  assert.equal(sent.at(-1)?.token, tokenB, 'typing started under B uses B token');
   u.done();
   await u.browser.close();
 }
@@ -563,7 +898,8 @@ for (const [size, label] of [[[1280, 900], '1280'], [[720, 400], '720']]) {
       assert.ok(idle.orb.display && idle.orb.insideRoom, 'orb ' + label + ' idle: orb whole inside room');
       if (label === '1280') await page.screenshot({ path: resolve(out, '05-idle-orb-zh-dark.png') });
     } else {
-      assert.ok(idle.canvas && idle.canvas.display && Number.isInteger(idle.canvas.scale) && idle.canvas.scale >= 2, 'chan ' + label + ' idle: 2x sprite visible');
+      const minScale = label === '720' ? 1 : 2;
+      assert.ok(idle.canvas && idle.canvas.display && Number.isInteger(idle.canvas.scale) && idle.canvas.scale >= minScale, 'chan ' + label + ' idle: crisp sprite visible at its layout scale');
       assert.ok(idle.canvas.insideRoom && idle.canvas.insideMain, 'chan ' + label + ' idle: sprite whole');
       for (const ring of idle.rings) assert.ok(ring.insideModule && ring.insideRoom, 'chan ' + label + ' idle: ring whole');
       if (label === '1280') await page.screenshot({ path: resolve(out, '06-idle-chan-zh-dark.png') });

@@ -246,6 +246,11 @@ pub async fn live_confirm(_req: Value) -> R<Value> {
 }
 
 #[tauri::command]
+pub async fn live_confirm_shown(_req: Value) -> R<Value> {
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
 pub async fn live_component_status() -> R<Value> {
     Ok(mock_live_status()["engine"]["component"].clone())
 }

@@ -948,3 +948,27 @@ async fn steering_invalidates_an_already_reused_process_key() {
     assert_ne!(info(&ws)["pid"].as_u64().unwrap_or(0), pid, "steering cleared the earlier reuse key so the branch rebuilds");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+#[tokio::test]
+async fn a_line_accepted_just_before_close_steer_is_saved_and_forwarded() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-steer-race");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let gate = rig.app.test_gate("pi.after_loop");
+    let t = rig.send(id, None, version, "plain reply").await;
+    gate.reached().await;
+    let request = t["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.steer_pi(id, &request, "race line".into()), "steering is accepted while the receive loop has ended but before close_steer");
+    gate.open();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let log = rpc_log(&ws);
+    assert!(log.iter().any(|c| c["type"] == "steer" && c["message"] == "race line"), "the raced line is forwarded to Pi: {log:?}");
+    let thread = rig.thread(id).await;
+    assert!(thread.iter().any(|m| m["role"] == "user" && m["content"] == "race line"), "the raced line is saved in the conversation: {thread:?}");
+    assert!(!rig.app.chats.steer_pi(id, &request, "too late".into()), "steering is rejected after close_steer");
+    rig.app.chats.close(Leaving::Quit).await;
+}

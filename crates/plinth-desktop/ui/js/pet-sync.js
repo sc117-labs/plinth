@@ -6,6 +6,7 @@ import * as session from './live/call.js';
 import { call } from './live/call.js';
 import { setupView } from './live/setup.js';
 import { readAvatarChoice, writeAvatarChoice } from './live/avatar-choice.js';
+import { taskDeckEntries, orderTaskDeck } from './live/taskdeck.js';
 import { S } from './store.js';
 
 const HEARING_RMS = 0.02;
@@ -22,6 +23,20 @@ function runningTool() {
 
 function callActive() {
   return session.isActive() || !!call.starting || !!call.state.session;
+}
+
+/** The highest-priority card that needs the user (waiting approval, or a failed task), for the pet badge. */
+function attentionTarget() {
+  const entries = taskDeckEntries({
+    confirms: call.state.confirms || [],
+    agentCards: call.agentCards,
+    run: session.visibleRun(),
+    webTasks: call.webTasks,
+    approvalSeen: call.approvalSeen,
+    now: Date.now(),
+  });
+  const entry = orderTaskDeck(entries, { resultSeen: call.resultSeen }).find((e) => e.cls === 1 || e.cls === 2);
+  return entry ? { key: entry.key, kind: entry.cls === 1 ? 'approval' : 'failed' } : null;
 }
 
 function computeSnapshot() {
@@ -55,6 +70,7 @@ function computeSnapshot() {
     || call.modelDl?.state === 'running' || call.componentDl?.state === 'running' || call.voiceDl?.state === 'running'
     || Object.values(downloads).some((p) => p?.status === 'running');
   const active = state.status !== 'error' && callActive();
+  const attention = attentionTarget();
   return {
     ts: Date.now(),
     orbMode,
@@ -71,6 +87,9 @@ function computeSnapshot() {
     error: state.status === 'error' || !!state.error,
     tools: state.tools.map((t) => ({ id: t.id, status: t.status, name: t.name || '' })),
     agentRun: session.visibleRun(),
+    needsAttention: !!attention,
+    attentionKey: attention?.key || '',
+    attentionKind: attention?.kind || '',
     reducedMotion: !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches,
     theme: S.settings?.theme || 'system',
     lang: globalThis.document?.documentElement?.lang || 'zh-CN',
@@ -108,6 +127,7 @@ function onCommand(ev) {
   if (action === 'start') {
     if (!session.isActive() && !call.starting) void session.start({}).catch(() => {});
   } else if (action === 'stop') {
+    // The pet has no keep/stop choice dialog: ending a call from the pet must stop running tasks (safe default).
     if (session.canStop()) void session.stop().catch(() => {});
   } else if (action === 'mute') {
     session.setMuted(!call.muted);
@@ -122,6 +142,12 @@ export async function init() {
   initialized = true;
   void listen('pet://command', onCommand).catch(() => {});
   void listen('pet://ready', () => { if (visible) { void publish(true); syncLoop(); } }).catch(() => {});
+  void listen('pet://show-card', (payload) => {
+    const card = payload?.card || payload?.key || '';
+    if (!card) return;
+    session.focusTaskCard(String(card));
+    if (globalThis.location && globalThis.location.hash !== '#/live') globalThis.location.hash = '#/live';
+  }).catch(() => {});
   void listen('pet://changed', (payload) => {
     if (!payload) return;
     const was = visible;

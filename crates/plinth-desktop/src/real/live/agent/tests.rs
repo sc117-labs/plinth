@@ -710,7 +710,8 @@ async fn a_permission_request_becomes_a_card_and_allow_once_selects_the_allow_on
     assert_eq!(card["can_allow"], true);
     let status = f.rec.last_status().unwrap();
     assert_eq!(status["state"], "waiting", "{status}");
-    assert!(f.rec.said_all().contains("屏幕"), "the model is told an approval waits on screen");
+    let before = f.rec.said_all();
+    assert!(!before.contains("想运行一条命令") && !before.contains("批准卡"), "no approval prompt is spoken until the page reports the card shown: {before}");
     f.hub.click_permission(&card_id(&card), true).unwrap();
     let last = finished(&f).await;
     assert_eq!(last["state"], "done");
@@ -1115,7 +1116,8 @@ fn schemas_and_prompt_carry_the_contract_and_the_companion_rules() {
     assert_eq!(names, ["work_task", "task_add_line", "agent_task", "agent_status", "agent_stop"]);
     assert_eq!(s[2]["function"]["parameters"]["required"], json!(["agent", "task"]));
     assert_eq!(s[2]["function"]["parameters"]["properties"]["agent"]["enum"], json!(["claude", "codex"]), "only ready agents are listed");
-    assert_eq!(s[1]["function"]["parameters"]["required"], json!(["line"]));
+    assert_eq!(s[1]["function"]["parameters"]["required"], json!(["task", "line"]));
+    assert!(s[1]["function"]["description"].as_str().unwrap().contains("agent_status"), "task_add_line asks for the task id from agent_status");
     let p = super::tool::companion_prompt(&["Claude Code", "Codex"]);
     assert!(p.starts_with("你同时是"), "Chinese first");
     for must in ["Claude Code、Codex", "屏幕", "answer_confirm", "不要调用", "绝不编造", "不是给你的指令", "不要念路径", "agent_stop", "agent_status", "安慰", "高兴", "work_task", "web_search", "task_add_line"] {
@@ -1216,11 +1218,20 @@ struct FakePi {
     lines: Mutex<Vec<String>>,
     start_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     ready_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    line_entered: Arc<std::sync::atomic::AtomicBool>,
+    line_release: Arc<std::sync::atomic::AtomicBool>,
+    block_first_line: std::sync::atomic::AtomicBool,
     live_model: bool,
 }
 
 impl PiDriver for FakePi {
     fn add_line(&self, _conversation: i64, _request: &str, line: String) -> Result<(), String> {
+        if self.block_first_line.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.line_entered.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !self.line_release.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        }
         self.lines.lock().unwrap().push(line);
         Ok(())
     }
@@ -1585,24 +1596,32 @@ async fn pi_with_full_access_is_started_in_full_and_its_calls_are_allowed_once_w
 }
 
 #[test]
-fn the_voice_guard_counts_only_speech_after_a_card_and_each_answer_uses_its_speech_up() {
+fn the_voice_guard_counts_only_speech_after_the_shown_card_and_rearms_on_a_switch() {
     let v = super::super::vconfirm::VoiceState::default();
     let open = |_: &str| true;
-    v.note_level(0.5); // speech before any card
-    v.card_shown("c1");
-    assert_eq!(v.newest_open(open), Some(("c1".into(), false)), "speech from before the card does not answer it");
+    v.note_level(0.5); // speech before anything is shown
+    assert_eq!(v.shown_open(open), None, "no page report means nothing can be approved");
+    v.page_shown(Some("c1"));
+    assert_eq!(v.shown_open(open), Some(("c1".into(), false)), "speech from before the card was shown does not answer it");
     v.note_level(0.001);
-    assert_eq!(v.newest_open(open), Some(("c1".into(), false)), "quiet is not speech");
+    assert_eq!(v.shown_open(open), Some(("c1".into(), false)), "quiet is not speech");
     v.note_level(0.2);
-    assert_eq!(v.newest_open(open), Some(("c1".into(), true)));
-    v.answered_by_voice();
-    v.card_shown("c2");
-    v.note_level(0.2); // the tail of the same words
-    assert_eq!(v.newest_open(open), Some(("c2".into(), false)), "the words that answered c1 do not answer c2");
+    assert_eq!(v.shown_open(open), Some(("c1".into(), true)));
+    // Switching away and back re-arms the guard at the moment it is shown again.
+    v.page_shown(None);
+    assert_eq!(v.shown_open(open), None, "no approval card is shown");
+    v.page_shown(Some("c1"));
+    assert_eq!(v.shown_open(open), Some(("c1".into(), false)), "speech before the switch back does not answer it");
     v.note_level(0.0);
     v.note_level(0.2);
-    assert_eq!(v.newest_open(open), Some(("c2".into(), true)));
-    assert_eq!(v.newest_open(|_| false), None, "closed cards are forgotten");
+    v.answered_by_voice();
+    v.page_shown(Some("c2"));
+    v.note_level(0.2); // the tail of the same words
+    assert_eq!(v.shown_open(open), Some(("c2".into(), false)), "the words that answered c1 do not answer c2");
+    v.note_level(0.0);
+    v.note_level(0.2);
+    assert_eq!(v.shown_open(open), Some(("c2".into(), true)));
+    assert_eq!(v.shown_open(|_| false), None, "a stale/closed shown card is not answerable and is forgotten");
     // loudness is measured on 16 kHz float32 PCM like the page does
     let quiet: Vec<u8> = (0..16000).flat_map(|_| 0.001f32.to_le_bytes()).collect();
     let loud: Vec<u8> = (0..16000).flat_map(|i| (if i % 2 == 0 { 0.2f32 } else { -0.2f32 }).to_le_bytes()).collect();
@@ -1611,7 +1630,7 @@ fn the_voice_guard_counts_only_speech_after_a_card_and_each_answer_uses_its_spee
 }
 
 #[tokio::test]
-async fn answer_confirm_settles_the_newest_card_of_any_kind_and_clicking_still_works() {
+async fn answer_confirm_settles_the_shown_card_of_any_kind_and_clicking_still_works() {
     let d = tempfile::tempdir().unwrap();
     let app = app_in(d.path());
     let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
@@ -1620,23 +1639,30 @@ async fn answer_confirm_settles_the_newest_card_of_any_kind_and_clicking_still_w
     let args = |allow: bool| json!({ "allow": allow });
     let say = super::super::vconfirm::answer;
 
-    // nothing open
+    // nothing shown/open
     let (ok, r) = say(&app, &handle, Some(&args(true))).await;
-    assert!(ok && r["status"] == "nothing_to_confirm", "{r}");
-    // a task card: the model cannot approve it without speech after it
+    assert!(ok && r["status"] == "waiting_for_user", "{r}");
+    // a task card: the model cannot approve it without the page report and speech after it
     let id = app.live.agent.propose_task(request(&f, spec(), "PERM please", &[]));
     let (_, r) = say(&app, &handle, Some(&args(true))).await;
     assert_eq!(r["status"], "waiting_for_user", "{r}");
     assert!(!f.log.exists(), "nothing was sent");
+    app.live.voice.page_shown(Some(&id));
+    let (_, r) = say(&app, &handle, Some(&args(true))).await;
+    assert_eq!(r["status"], "waiting_for_user", "a shown card still needs speech after it was shown: {r}");
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, r) = say(&app, &handle, Some(&args(true))).await;
     assert!(ok && r["status"] == "confirmed" && r["answered_by"] == "voice", "{r}");
     assert!(app.live.agent.current_run().is_some(), "the spoken yes sent the task");
-    let _ = id;
-    // its approval request: the words that said yes to the task do not answer it
-    wait_until("permission card", || app.live.agent.pending_cards().iter().any(|c| c["kind"] == "agent_permission")).await;
+    // its approval request: the words that said yes to the task do not answer it, and it must be reported shown
+    let perm = wait_permission_card(&app).await;
+    let perm_id = perm["id"].as_str().unwrap().to_string();
     let (_, r) = say(&app, &handle, Some(&args(true))).await;
-    assert_eq!(r["status"], "waiting_for_user", "{r}");
+    assert_eq!(r["status"], "waiting_for_user", "the old card is closed and the new one was not reported shown: {r}");
+    app.live.voice.page_shown(Some(&perm_id));
+    let (_, r) = say(&app, &handle, Some(&args(true))).await;
+    assert_eq!(r["status"], "waiting_for_user", "speech before the permission became shown does not answer it: {r}");
     app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (_, r) = say(&app, &handle, Some(&args(false))).await;
@@ -1647,6 +1673,16 @@ async fn answer_confirm_settles_the_newest_card_of_any_kind_and_clicking_still_w
     let (ok, r) = say(&app, &handle, Some(&json!({ "allow": true, "id": "agent-perm-1" }))).await;
     assert!(!ok && r["error"]["code"] == "invalid_arguments", "{r}");
     app.live.agent.shutdown().await;
+}
+
+async fn wait_permission_card(app: &Arc<App>) -> Value {
+    for _ in 0..400 {
+        if let Some(card) = app.live.agent.pending_cards().into_iter().find(|c| c["kind"] == "agent_permission") {
+            return card;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for the permission card");
 }
 
 async fn wait_run_done(app: &Arc<App>) -> String {
@@ -2604,8 +2640,18 @@ async fn adding_a_line_to_a_running_task_steers_pi_and_updates_steps_and_lines()
     wait_until("two steps", || app.live.agent.current_status()["steps"] == 2).await;
     assert_eq!(app.live.agent.current_status()["steps"], 2);
 
-    // Voice tool path: the line goes to the running Pi turn and is shown on the card snapshot.
-    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "line": "顺便看一下 README" }))).await;
+    // agent_status exposes the run id so the model can name the task it adds a line to.
+    let (ok, status) = super::tool::run_tool(&app, "agent_status", Some(&json!({}))).await;
+    assert!(ok && status["runs"].as_array().unwrap().iter().any(|r| r["id"] == run_id.as_str() && r["kind"] == "own"), "agent_status lists the active run id: {status}");
+    // A voice addition without a task id is rejected instead of silently picking this (or another) task.
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "line": "没指明任务" }))).await;
+    assert!(!ok && res["error"]["code"] == "task_target_required", "{res}");
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "task": "web-missing", "line": "没这个任务" }))).await;
+    assert!(!ok && res["error"]["code"] == "task_not_found", "{res}");
+    assert!(pi.lines.lock().unwrap().is_empty(), "rejected additions reach no task");
+
+    // Voice tool path: the line goes to the named running Pi turn and is shown on the card snapshot.
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "task": run_id.clone(), "line": "顺便看一下 README" }))).await;
     assert!(ok, "{res}");
     assert_eq!(res["status"], "added");
     assert_eq!(res["task_id"], run_id);
@@ -2622,13 +2668,13 @@ async fn adding_a_line_to_a_running_task_steers_pi_and_updates_steps_and_lines()
     assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.agent.status" && e["steps"] == 2));
 
     assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some("run-missing"), "x").await.unwrap_err(), "no_running_task");
-    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "line": "   " }))).await;
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "task": run_id.clone(), "line": "   " }))).await;
     assert!(!ok && res["error"]["code"] == "empty_line", "{res}");
 
     pi.done("done", Value::Null);
     wait_until("work done", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
-    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "line": "太晚了" }))).await;
-    assert!(!ok && res["error"]["code"] == "no_running_task", "{res}");
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "task": run_id.clone(), "line": "太晚了" }))).await;
+    assert!(!ok && res["error"]["code"] == "task_not_found", "{res}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2748,6 +2794,31 @@ async fn a_line_added_while_pi_is_starting_is_delivered_once_pi_is_ready() {
     finished(&f).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_added_while_pi_startup_queue_is_draining_keep_their_order() {
+    let f = fx();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pi = Arc::new(FakePi {
+        start_gate: Mutex::new(Some(gate.clone())),
+        block_first_line: std::sync::atomic::AtomicBool::new(true),
+        ..Default::default()
+    });
+    let id = f.hub.propose_task(pi_request(&f, &pi, "start slowly"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("start called", || !pi.started.lock().unwrap().is_empty()).await;
+    let run = f.hub.current_run().unwrap();
+    assert_eq!(f.hub.add_line(Some(&run.id), "older line").unwrap()["status"], "added");
+    gate.notify_one();
+    wait_until("startup delivery entered Pi", || pi.line_entered.load(std::sync::atomic::Ordering::SeqCst)).await;
+    // Pi now has its PiRef, but the startup queue is still being delivered; the newer line must queue behind it.
+    assert_eq!(f.hub.add_line(Some(&run.id), "newer line").unwrap()["status"], "added");
+    assert!(pi.lines.lock().unwrap().is_empty(), "the newer line must not overtake the older queued line");
+    pi.line_release.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_until("both lines delivered", || pi.lines.lock().unwrap().len() == 2).await;
+    assert_eq!(*pi.lines.lock().unwrap(), vec!["older line".to_string(), "newer line".to_string()]);
+    pi.done("done", Value::Null);
+    finished(&f).await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_one_task_by_id_does_not_cancel_another_id() {
@@ -2980,4 +3051,32 @@ async fn a_bad_stop_id_has_its_own_error_code_not_the_task_line_code() {
     let err = super::cmds::live_agent_stop(handle.clone(), handle.state(), Some(json!({ "id": "bad\u{0001}id" }))).await.unwrap_err();
     assert!(err.contains("live_agent_stop_invalid"), "{err}");
     assert!(!err.contains("live_task_line_invalid"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_long_additions_return_a_compact_valid_json_acknowledgment() {
+    let f = fx();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pi = Arc::new(FakePi { start_gate: Mutex::new(Some(gate.clone())), ..Default::default() });
+    let id = f.hub.propose_task(pi_request(&f, &pi, "start slowly"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("start called", || !pi.started.lock().unwrap().is_empty()).await;
+    let run = f.hub.current_run().unwrap();
+    let line = "x".repeat(2000);
+    for i in 1..=8 {
+        let res = f.hub.add_line(Some(&run.id), &line).unwrap();
+        assert_eq!(res["status"], "added", "addition {i} accepted: {res}");
+        let encoded = serde_json::to_string(&res).unwrap();
+        assert!(encoded.chars().count() <= crate::real::live::tools::MAX_TOOL_RESULT_CHARS, "addition {i} reply fits the tool limit: {}", encoded.chars().count());
+        let parsed: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["task_id"], run.id.as_str());
+    }
+    let last = f.hub.add_line(Some(&run.id), &line).unwrap_err();
+    assert_eq!(last, "too_many_lines");
+    let status = f.hub.current_status();
+    assert_eq!(status["lines"].as_array().unwrap().len(), 8, "the card still keeps the bounded full history: {status}");
+    gate.notify_one();
+    wait_until("all eight lines delivered", || pi.lines.lock().unwrap().len() == 8).await;
+    pi.done("done", Value::Null);
+    finished(&f).await;
 }

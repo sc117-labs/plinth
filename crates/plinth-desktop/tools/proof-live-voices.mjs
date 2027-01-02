@@ -87,6 +87,14 @@ function seed(cfg) {
     live_set_typing: () => ({ ok: true }),
     live_barge_in: () => ({ ok: true, expired: [] }),
     live_confirm: (req) => ({ ok: true }),
+    live_confirm_shown: (req) => {
+      const id = req && req.id || null;
+      if (window.__mockLive) {
+        if (!Array.isArray(window.__mockLive.shownReports)) window.__mockLive.shownReports = [];
+        window.__mockLive.shownReports.push(id);
+      }
+      return { ok: true, shown: id };
+    },
     live_history_list: () => [],
     live_agents: () => ({ folder: null, access: 'ask', agents: [], pending: [] }),
   };

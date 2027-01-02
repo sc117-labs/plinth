@@ -661,7 +661,13 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-task-chip[data-pending="true"] .live-task-chip-status, .live-task-chip[data-pending="true"] .live-task-chip-elapsed { color: var(--color-badge-ink); }
 .live-task-chip[data-pending="true"][aria-pressed="true"] { border-color: var(--color-badge-sand); background: var(--color-badge-ink); color: var(--color-badge-sand); }
 .live-task-chip[data-pending="true"][aria-pressed="true"] .live-task-chip-status, .live-task-chip[data-pending="true"][aria-pressed="true"] .live-task-chip-elapsed { color: var(--color-badge-sand); opacity: 0.85; }
+.live-task-chip[data-failed="true"] { border-color: var(--color-badge-rose); background: var(--color-badge-rose); color: var(--color-badge-ink); }
+.live-task-chip[data-failed="true"] .live-task-chip-status, .live-task-chip[data-failed="true"] .live-task-chip-elapsed { color: var(--color-badge-ink); }
+.live-task-chip[data-failed="true"][aria-pressed="true"] { border-color: var(--color-badge-rose); background: var(--color-badge-ink); color: var(--color-badge-rose); }
+.live-task-chip[data-failed="true"][aria-pressed="true"] .live-task-chip-status, .live-task-chip[data-failed="true"][aria-pressed="true"] .live-task-chip-elapsed { color: var(--color-badge-rose); opacity: 0.85; }
 .live-task-chip-elapsed:empty { display: none; }
+/* A swapped card arms its actions briefly so a queued click cannot hit the incoming card's button. */
+.live-overlay [data-deck-card][data-deck-armed="false"] .live-confirm-actions { pointer-events: none; }
 
 @media (max-height: 500px) {
   /* With a chip row on a 400px-high window the 2x sprite keeps the whole centre column: the task card carries state. */

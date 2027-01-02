@@ -761,6 +761,7 @@ pub async fn stop_owned_inner(app: &Arc<App>, handle: &AppHandle) -> bool {
 /// Window close-to-tray hides the window but keeps the webview alive: stop Live first so the page
 /// receives live.stopped (and closes its capture) and the Pilot engine releases its VRAM.
 pub fn stop_for_window_hide(app: &Arc<App>, handle: &AppHandle) {
+    app.live.voice.page_hidden();
     let (app, handle) = (app.clone(), handle.clone());
     tauri::async_runtime::spawn(async move {
         let _ = stop(&app, &handle).await;
@@ -1280,6 +1281,14 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
 
 /// Like `append_audio_with_speaking`, with the optional headphone route that bypasses echo gating.
 pub async fn append_audio_with_options(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool) -> Result<Value, String> {
+    append_audio_for_shown(app, audio_b64, frame_b64, model_speaking, headphones, false, None).await
+}
+
+/// The same with the page's shown-card token and page-established quiet carried by the audio unit: speech captured
+/// for an earlier shown card never counts for the newly shown one, and gated loud audio is unknown unless the page
+/// established that the echo-cancelled residual was quiet.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_audio_for_shown(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool, voice_quiet: bool, shown_token: Option<u64>) -> Result<Value, String> {
     if audio_b64.is_empty() || audio_b64.len() > 400_000 {
         return Err(coded("live_invalid_audio", "audio chunk is empty or too large"));
     }
@@ -1310,16 +1319,20 @@ pub async fn append_audio_with_options(app: &Arc<App>, audio_b64: &str, frame_b6
         }
         // User speech for the voice confirmation guard (nothing of the audio is kept). When the page
         // says the model's playback is active, or the server-side playback estimate still has a short
-        // tail, TTS echo is never counted as the user; a quiet sample clears any disarmed state.
+        // tail, loud/gated audio is unknown: never assent and never proof of quiet. Real quiet the page
+        // established (echo-cancelled residual below speech level) may still count as quiet, and after
+        // playback ends a quiet unit clears any disarmed state before the user's answer counts.
+        let level = vconfirm::rms_of(&audio);
         gated = !headphones && (model_speaking || app.live.speech.is_audible());
         if gated {
-            app.live.voice.note_level(0.0);
+            if voice_quiet {
+                app.live.voice.note_level_for(0.0, shown_token);
+            }
         } else {
-            let level = vconfirm::rms_of(&audio);
             if level > vconfirm::SPEECH_RMS {
                 app.live.barge_suppress.store(false, Ordering::SeqCst);
             }
-            app.live.voice.note_unit(&audio);
+            app.live.voice.note_level_for(level, shown_token);
         }
         input_id = s.next_input_id();
         // While the page is playing the model's own voice, leaked speaker audio must not enter the
@@ -1386,6 +1399,11 @@ pub fn pump_typing_unit(app: &Arc<App>, section: &engine::LiveSession) {
 /// tool results already enter through), count it as user speech for confirmation cards, record it as a user entry, and
 /// send one silent unit so the model answers now. When the microphone works, no extra unit is sent: the next 1 s mic unit carries it.
 pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool) -> Result<Value, String> {
+    send_text_for_shown(app, text, frame_b64, typing, None).await
+}
+
+/// The same with the page's shown-card token; a typed answer from before a card switch cannot answer the new card.
+pub async fn send_text_for_shown(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool, shown_token: Option<u64>) -> Result<Value, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(coded("live_invalid_text", "typed input is empty"));
@@ -1400,8 +1418,8 @@ pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typi
     app.live.typing_pending.store(typing, Ordering::SeqCst);
     app.live.typing_nudges.store(0, Ordering::SeqCst);
     app.live.barge_suppress.store(false, Ordering::SeqCst);
-    // The user's typed yes/no answers the newest open card exactly like speech (the card still must have appeared first).
-    app.live.voice.note_text();
+    // The user's typed yes/no answers the currently shown card exactly like speech (the card must have appeared first).
+    app.live.voice.note_text_with_token(shown_token);
     let session = app.live.session.lock().await;
     let Some(s) = session.as_ref() else {
         return Err(coded("live_no_session", ""));

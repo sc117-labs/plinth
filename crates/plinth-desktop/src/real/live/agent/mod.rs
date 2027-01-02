@@ -46,12 +46,6 @@ struct TauriSink {
 
 impl Sink for TauriSink {
     fn live_event(&self, v: Value) {
-        // a card that appears is marked for the voice guard: only speech after it can answer it
-        if v["type"] == "live.confirm.request" {
-            if let (Some(app), Some(id)) = (self.app.upgrade(), v["card"]["id"].as_str()) {
-                app.live.voice.card_shown(id);
-            }
-        }
         let _ = self.handle.emit("live://event", v);
     }
     fn standalone(&self, content: String) {

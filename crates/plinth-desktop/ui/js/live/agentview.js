@@ -183,10 +183,13 @@ export function taskChipsHtml(entries, selectedKey, now = Date.now()) {
   if (entries.length === 1 && entries[0].key === selectedKey) return '';
   return entries.map((entry) => {
     const chip = taskChipView(entry, now);
+    const cls = Number(entry.cls) || (entry.pendingApproval ? 1 : 0);
     const pressed = entry.key === selectedKey ? 'true' : 'false';
     const pending = chip.pending ? ' data-pending="true"' : '';
+    const attention = (cls === 1 || cls === 2) ? ' data-attention="true"' : '';
+    const failed = cls === 2 ? ' data-failed="true"' : '';
     const label = [chip.name, chip.status, chip.elapsed].filter(Boolean).join(' ');
-    return `<button type="button" class="live-task-chip" data-action="live-task-select" data-task-key="${esc(entry.key)}" aria-pressed="${pressed}"${pending} title="${esc(label)}">${ico(chip.icon, true)}<span class="live-task-chip-name">${esc(chip.name)}</span><span class="live-task-chip-status">${esc(chip.status)}</span><span class="live-task-chip-elapsed" data-chip-elapsed="${esc(entry.key)}">${esc(chip.elapsed)}</span></button>`;
+    return `<button type="button" class="live-task-chip" data-action="live-task-select" data-task-key="${esc(entry.key)}" aria-pressed="${pressed}"${pending}${attention}${failed} title="${esc(label)}">${ico(chip.icon, true)}<span class="live-task-chip-name">${esc(chip.name)}</span><span class="live-task-chip-status">${esc(chip.status)}</span><span class="live-task-chip-elapsed" data-chip-elapsed="${esc(entry.key)}">${esc(chip.elapsed)}</span></button>`;
   }).join('');
 }
 

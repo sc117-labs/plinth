@@ -9,6 +9,7 @@ import { createAvatarRenderer, avatarPose, liveAvatarBaseMode, liveAvatarInput, 
 const root = document.getElementById('pet-root');
 const canvas = document.getElementById('pet-canvas');
 const orb = document.getElementById('pet-orb');
+const attentionEl = document.getElementById('pet-attention');
 
 const ACTIVE_RUN = (run) => !!run && !['done', 'failed', 'stopped'].includes(run.state);
 
@@ -163,6 +164,14 @@ function renderNow() {
     document.title = t('pet.title');
     root.setAttribute('aria-label', t('pet.title'));
   }
+  if (attentionEl) {
+    const needsAttention = snap.needsAttention === true;
+    attentionEl.hidden = !needsAttention;
+    attentionEl.dataset.kind = needsAttention ? (snap.attentionKind || '') : '';
+    const label = t('pet.attention');
+    attentionEl.setAttribute('aria-label', label);
+    attentionEl.title = label;
+  }
   // Both avatars use the ring layer: orb shows its core, 117-chan shows the rings behind the sprite.
   orb.dataset.orb = orbVisualMode();
   orb.style.setProperty('--lvl', Math.max(0, Math.min(1, Number(snap.level) || 0)).toFixed(3));
@@ -188,14 +197,22 @@ function applySnapshot(next) {
   renderNow();
 }
 
+function openAttention() {
+  if (!snap?.needsAttention) return;
+  void api.petShowMain(snap.attentionKey || null).catch(() => {});
+}
+
 function clickAction() {
-  trigger('jump');
   if (!snap) return;
+  if (snap.needsAttention) { openAttention(); return; }
+  trigger('jump');
   if (snap.speaking) { void api.petCommand('interrupt').catch(() => {}); return; }
   if (!snap.active) void api.petCommand('start').catch(() => {});
 }
 
 function setupPointer() {
+  attentionEl?.addEventListener('pointerdown', (e) => e.stopPropagation());
+  attentionEl?.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openAttention(); });
   let down = null;
   root.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
@@ -224,6 +241,7 @@ function setupPointer() {
     void api.petMenu().catch(() => {});
   });
   root.addEventListener('keydown', (e) => {
+    if (e.target === attentionEl) return;
     if (e.repeat) return;
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); clickAction(); }
     else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); void api.petMenu().catch(() => {}); }

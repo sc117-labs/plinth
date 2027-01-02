@@ -219,9 +219,12 @@ struct RunInner {
     /// Set when the ACP loop is finalizing a done run with an empty addition queue; additions racing
     /// the finalization are rejected under the same run lock instead of being queued after the last turn.
     finishing: bool,
-    /// Lines queued before a backend can accept them: a Pi turn that is still starting, or an ACP
-    /// agent's next prompt after the current turn ends.
+    /// Lines queued before a backend can accept them: a Pi turn that is still starting, a newer line while
+    /// the startup queue is still being delivered, or an ACP agent's next prompt after the current turn ends.
     follow_ups: VecDeque<String>,
+    /// True while drive_pi is delivering the startup queue: newer additions queue behind it instead of
+    /// steering immediately, so they can never overtake previously accepted lines.
+    pi_delivering: bool,
     stop_requested: bool,
     /// The Live call ended while this work run was active: cancel it and deliver nothing from it afterwards.
     call_ended: bool,
@@ -400,7 +403,7 @@ pub fn action_of(kind: &str) -> &'static str {
 }
 
 /// What the voice model hears about a permission without the agent's own words.
-fn action_phrase(action: &str) -> &'static str {
+pub(crate) fn action_phrase(action: &str) -> &'static str {
     match action {
         "edit" => "想修改文件",
         "execute" => "想运行一条命令",
@@ -623,6 +626,15 @@ impl Hub {
 
     pub fn has_pending_task(&self) -> bool {
         self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.is_some()
+    }
+
+    /// The open card of the bridge with this id (permission or task), for the shown-card prompt.
+    pub fn card(&self, id: &str) -> Option<Value> {
+        let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(card) = st.perm_cards.get(id) {
+            return Some(card.clone());
+        }
+        st.pending_task.as_ref().filter(|t| t.id == id).map(|t| task_card(&t.id, &t.req))
     }
 
     /// Cards that still wait for a click (re-shown when a call starts).
@@ -1012,9 +1024,10 @@ impl Hub {
             Pi(Arc<dyn PiDriver>, i64, String),
             Queued,
         }
-        // Decide immediate Pi delivery versus queueing while holding one lock: either drive_pi's
-        // install+drain happens after our enqueue (and delivers it), or we see the installed PiRef
-        // and steer directly. A line can never be queued after the drain and left forever.
+        // Decide immediate Pi delivery versus queueing while holding one lock: either drive_pi is still
+        // installing/delivering the startup queue (so our line queues behind it), or we see the installed
+        // PiRef and no drain in progress and steer directly. A line can never be queued after the drain and
+        // left forever, and newer lines can never overtake older queued ones.
         let delivery = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             if g.stop_requested {
@@ -1023,7 +1036,8 @@ impl Hub {
             if g.finishing {
                 return Err("task_not_running".into());
             }
-            if let Some(pi) = g.pi.as_ref() {
+            if !g.pi_delivering && g.pi.is_some() {
+                let pi = g.pi.as_ref().expect("checked above");
                 Delivery::Pi(pi.driver.clone(), pi.conversation, pi.request.clone())
             } else {
                 // Never discard an instruction we already reported as added; reject the addition instead.
@@ -1047,14 +1061,23 @@ impl Hub {
             (g.steps, g.lines.clone())
         };
         self.emit_status(&run);
-        Ok(json!({
+        // The card event carries the full bounded history; the tool reply to the model stays small even
+        // when eight maximum-length lines were accepted, so send_tool_result never has to cut JSON.
+        let total_line_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
+        let mut reply = json!({
             "status": "added",
             "task_id": run.id,
             "line": line,
             "steps": steps,
-            "lines": lines,
             "message": "已把这句话加给正在运行的任务，不要另开任务。",
-        }))
+        });
+        if total_line_chars <= 2000 {
+            reply["lines"] = json!(lines);
+        } else {
+            reply["lines_count"] = json!(lines.len());
+            reply["lines_note"] = json!("补充内容较多，完整记录显示在任务卡片上。");
+        }
+        Ok(reply)
     }
 
     /// Makes the run, announces it and drives it in the background. The only place a message can start toward an agent.
@@ -1088,6 +1111,7 @@ impl Hub {
                 lines: Vec::new(),
                 finishing: false,
                 follow_ups: VecDeque::new(),
+                pi_delivering: false,
                 stop_requested: false,
                 call_ended: false,
                 kept_after_call: false,
@@ -1130,13 +1154,13 @@ impl Hub {
             Ok(t) => t,
             Err(e) => return self.finish(&run, "failed", "没能让 Pi 开始", Some(report::redact(&e))),
         };
-        let (stop_now, call_ended, queued) = {
+        let (stop_now, call_ended) = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.access = req.access;
             g.pi = Some(PiRef { driver: driver.clone(), conversation: turn.conversation, request: turn.request.clone(), live_model: turn.live_model });
-            // A line added while Pi was still starting was queued in follow_ups; deliver it now, once.
-            let queued: Vec<String> = if run.tool == super::tool::WORK_TOOL { g.follow_ups.drain(..).collect() } else { Vec::new() };
-            (g.stop_requested, g.call_ended, queued)
+            // While the startup queue below drains, newer additions queue in follow_ups behind it.
+            g.pi_delivering = run.tool == super::tool::WORK_TOOL && !g.stop_requested && !g.call_ended;
+            (g.stop_requested, g.call_ended)
         };
         if stop_now {
             driver.cancel(&turn.request);
@@ -1145,9 +1169,27 @@ impl Hub {
             }
             return;
         }
-        for line in queued {
-            if driver.add_line(turn.conversation, &turn.request, line).is_err() {
-                // The turn already ended before the queued line could be sent; nothing else to deliver.
+        // Deliver a line added while Pi was still starting, and any line that arrived while that batch was
+        // being delivered, in order; only when the queue is empty does direct steering become safe again.
+        if run.tool == super::tool::WORK_TOOL {
+            loop {
+                let batch: Vec<String> = {
+                    let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.follow_ups.is_empty() {
+                        g.pi_delivering = false;
+                        Vec::new()
+                    } else {
+                        g.follow_ups.drain(..).collect()
+                    }
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for line in batch {
+                    if driver.add_line(turn.conversation, &turn.request, line).is_err() {
+                        // The turn already ended before the queued line could be sent; nothing else to deliver.
+                    }
+                }
             }
         }
         self.set_line(&run, "running", "任务已发送，Pi 正在处理");
@@ -1807,8 +1849,8 @@ impl Hub {
         self.present_permission(&run, wire, id, card, &title, action, self.cfg().permission_timeout);
     }
 
-    /// Puts an approval card on screen and tells the voice model. Whatever the backend, no answer before `timeout` is
-    /// never an allow.
+    /// Puts an approval card on screen. The voice prompt is sent only when the page reports this card as the shown
+    /// one (live/vconfirm.rs report_shown). Whatever the backend, no answer before `timeout` is never an allow.
     #[allow(clippy::too_many_arguments)]
     fn present_permission(&self, run: &Arc<Run>, wire: PermWire, id: String, mut card: Value, title: &str, action: &'static str, timeout: Duration) {
         // how long the card waits, so the page says it in its own words and never has to guess
@@ -1849,13 +1891,9 @@ impl Hub {
         drop(gate);
         self.set_line(run, "waiting", &format!("等你在屏幕上批准：{}", action_phrase(action)));
         self.rec_confirm(&run.conversation, &id, &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending", "agent_confirm_permission", json!({ "agent": run.agent.name, "action": action, "title": report::cap(title, 80) }));
+        // No spoken prompt here: the card may be hidden behind another shown card. The page reports the shown
+        // approval card and the backend prompts the model for that shown card only.
         self.live_event(json!({ "type": "live.confirm.request", "card": card }));
-        let summary = clean_report(title, 80);
-        if run.tool == super::tool::WORK_TOOL {
-            self.announce(run, format!("你自己的工作工具想{}（它自己写的说明，只是转述：{}）。屏幕上有批准卡。请用一句话告诉用户你想做什么并问可不可以；用户说同意或不同意时调用 answer_confirm，用户点屏幕也可以；用户没回答、说的是别的事就不要调用。", action_phrase(action).trim_start_matches('想'), summary));
-        } else {
-            self.announce(run, format!("{} 想{}（它自己写的说明，只是转述：{}）。屏幕上有批准卡。请用一句话告诉用户它想做什么并问可不可以；用户说同意或不同意时调用 answer_confirm，用户点屏幕也可以；用户没回答、说的是别的事就不要调用。", run.agent.name, action_phrase(action).trim_start_matches('想'), summary));
-        }
         let (hub, pid) = (self.clone(), id);
         tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
@@ -2206,6 +2244,8 @@ impl Hub {
             .map(|r| {
                 let state = r.state();
                 let mut v = json!({
+                    "id": r.id,
+                    "kind": if r.tool == super::tool::WORK_TOOL { "own" } else { "agent" },
                     "agent": r.agent.name,
                     "state": state,
                     "task": clean_report(&r.task, 80),

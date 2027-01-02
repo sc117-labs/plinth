@@ -12,7 +12,7 @@ use plinth_engines::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 type A<'a> = State<'a, Arc<App>>;
 type R<T> = Result<T, String>;
@@ -184,11 +184,18 @@ pub struct LiveAudioReq {
     /// True for recognised headphones: no speaker echo, so keep the microphone fully live.
     #[serde(default)]
     headphones: bool,
+    /// Token of the approval card shown when this audio unit was captured; speech for an older token never counts.
+    #[serde(default)]
+    shown_token: Option<u64>,
+    /// True when the page measured echo-cancelled residual below speech level even though the unit was gated
+    /// to silence for the model: real quiet may count for the voice guard while gated loud audio stays unknown.
+    #[serde(default)]
+    voice_quiet: bool,
 }
 
 #[tauri::command]
 pub async fn live_append_audio(app: A<'_>, req: LiveAudioReq) -> R<Value> {
-    super::append_audio_with_options(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking, req.headphones).await
+    super::append_audio_for_shown(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking, req.headphones, req.voice_quiet, req.shown_token).await
 }
 
 #[derive(Deserialize)]
@@ -200,13 +207,16 @@ pub struct LiveTextReq {
     /// False when the microphone is on (the next mic unit drives the turn); true in typing mode (send one silent unit now).
     #[serde(default)]
     typing: bool,
+    /// Token of the approval card shown when the text was sent; typed input for an older token never counts.
+    #[serde(default)]
+    shown_token: Option<u64>,
 }
 
 /// A typed user turn: recorded as the user, sent into the session's input_event_slot as a standalone event, and in typing
-/// mode followed by one on-demand silent unit. It counts as a spoken answer for the newest confirmation card.
+/// mode followed by one on-demand silent unit. It counts as a spoken answer for the shown confirmation card.
 #[tauri::command]
 pub async fn live_send_text(app: A<'_>, req: LiveTextReq) -> R<Value> {
-    super::send_text(app.inner(), &req.text, req.video_frame.as_deref(), req.typing).await
+    super::send_text_for_shown(app.inner(), &req.text, req.video_frame.as_deref(), req.typing, req.shown_token).await
 }
 
 #[derive(Deserialize)]
@@ -287,6 +297,34 @@ pub async fn live_confirm(handle: AppHandle, app: A<'_>, req: LiveConfirmReq) ->
         return res;
     }
     tools::confirm(app.inner(), &handle, &req.id, req.allow, req.offline_pilot).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveConfirmShownReq {
+    /// The approval card id currently shown on the page; absent/null when no approval card is shown.
+    #[serde(default)]
+    id: Option<String>,
+    /// Token of this shown-card epoch; audio/typed input tagged for another token never counts for it.
+    #[serde(default)]
+    shown_token: Option<u64>,
+}
+
+/// Page report of the approval card currently shown (None when no approval card is shown or the page is hidden/left/
+/// reloaded). Re-arms the voice guard and prompts the model only for this shown card.
+#[tauri::command]
+pub async fn live_confirm_shown(handle: AppHandle, app: A<'_>, req: LiveConfirmShownReq) -> R<Value> {
+    let id = req.id.as_deref().filter(|s| !s.is_empty());
+    if let Some(id) = id {
+        if id.len() > 80 || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+            return Err(err("live_invalid_confirmation", "bad confirmation id"));
+        }
+    }
+    // A hidden or minimized main window has no card on screen, even if the page still sends a report.
+    let visible = handle.get_webview_window("main").map(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)).unwrap_or(false);
+    let shown = if visible { id } else { None };
+    super::vconfirm::report_shown_with_token(app.inner(), shown, req.shown_token).await;
+    Ok(json!({ "ok": true, "shown": shown }))
 }
 
 #[tauri::command]

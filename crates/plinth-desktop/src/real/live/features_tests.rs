@@ -1074,7 +1074,8 @@ async fn stop_card_is_answered_by_a_spoken_yes_through_answer_confirm() {
     let initial: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
     let initial: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
     assert_eq!(initial["status"], "awaiting_confirmation");
-    // the user says yes after the card appeared; the model answers it with answer_confirm
+    // the page reports this card as shown; the user says yes after it became shown and the model answers it
+    app.live.voice.page_shown(Some(&id));
     app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-answer".into(), "answer_confirm".into(), Some(json!({ "allow": true }))).await;
@@ -1468,6 +1469,9 @@ async fn live_web_search_asks_first_then_speaks_short_answer_and_records_sources
     assert_eq!(init_content["query"], "富士 X100 固件");
     let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
     let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    let card_id = card["id"].as_str().unwrap().to_string();
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     assert_eq!(card["kind"], "web_search");
     assert_eq!(card["query"], "富士 X100 固件");
     assert_eq!(card["host"], "api.search.brave.com");
@@ -1530,7 +1534,10 @@ async fn live_web_search_declines_without_sending_and_full_access_skips_the_card
     // Ask access: a spoken no sends nothing.
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-no".into(), "web_search".into(), Some(json!({"query": "不要搜索"}))).await;
     assert_eq!(next_ws(&mut rx, "awaiting result").await["type"], "input.tool_result");
-    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_events = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_id = card_events.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": false}))).await;
     assert!(ok && spoken["status"] == "declined", "{spoken}");
@@ -1575,8 +1582,11 @@ async fn live_web_search_refuses_when_the_saved_service_changed_after_the_card()
 
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-change".into(), "web_search".into(), Some(json!({"query": "等待时换密钥"}))).await;
     assert_eq!(next_ws(&mut rx, "awaiting result").await["type"], "input.tool_result");
-    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_events = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_id = card_events.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
     app.chats.search_secrets.set("chat_search_key_brave", new_key).unwrap();
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
     assert!(ok && spoken["status"] == "confirmed", "{spoken}");
@@ -1727,6 +1737,8 @@ async fn live_web_search_without_a_key_names_all_recipients_then_searches_with_b
     assert!(mock.calls.lock().unwrap().is_empty(), "nothing is sent before the user confirms");
     let doc = conversation::get(&app, "conv-search-nokey").unwrap();
     assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending"), "{doc}");
+    app.live.voice.page_shown(Some(card["id"].as_str().unwrap()));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
     assert!(ok && spoken["status"] == "confirmed", "{spoken}");
@@ -1833,13 +1845,16 @@ async fn repeated_identical_live_web_search_keeps_one_pending_record_and_resolve
     search_setup(&app, &base, "BSA-live-repeat-secret-0123456789");
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-a".into(), "web_search".into(), Some(json!({"query": "重复 搜索"}))).await;
     assert_eq!(next_ws(&mut rx, "first awaiting result").await["type"], "input.tool_result");
-    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_events = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    let card_id = card_events.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-b".into(), "web_search".into(), Some(json!({"query": "重复 搜索"}))).await;
     assert_eq!(next_ws(&mut rx, "second awaiting result").await["type"], "input.tool_result");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let doc = conversation::get(&app, "conv-search-repeat").unwrap();
     let pending = doc["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending").count();
     assert_eq!(pending, 1, "the repeated call reuses the card and leaves only one pending history row: {doc}");
+    app.live.voice.page_shown(Some(&card_id));
+    app.live.voice.note_level(0.0);
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
     assert!(ok && spoken["status"] == "confirmed", "{spoken}");
@@ -1890,8 +1905,10 @@ async fn web_search_task_reports_steps_elapsed_and_accepts_an_added_line() {
     assert!(task["started_ms"].as_u64().is_some_and(|ms| ms > 0), "the card has a start time for elapsed: {task}");
     assert_eq!(task["steps"], 1, "a running search has one step: {task}");
 
-    // The voice tool task_add_line reaches the running web search and updates the card snapshot.
-    super::super::agent::tool::handle_tool(app.clone(), handle.clone(), 1, "call-add-line".into(), "task_add_line".into(), Some(json!({ "line": "只看第一条结果" }))).await;
+    // The voice tool sees the running search id in agent_status and task_add_line reaches that named task.
+    let (ok, status) = super::super::agent::tool::run_tool(&app, "agent_status", Some(&json!({}))).await;
+    assert!(ok && status["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"].as_str() == Some(task_id.as_str()) && t["query"] == "slow 搜索" && t["state"] == "running")), "agent_status lists the running web task id: {status}");
+    super::super::agent::tool::handle_tool(app.clone(), handle.clone(), 1, "call-add-line".into(), "task_add_line".into(), Some(json!({ "task": task_id, "line": "只看第一条结果" }))).await;
     let added = wait_events_until(&events, Duration::from_secs(3), |evs| {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_id.as_str()) && e["notes"].as_array().is_some_and(|n| n.iter().any(|x| x == "只看第一条结果")))
     }).await;
@@ -2153,4 +2170,259 @@ async fn web_search_added_line_overflow_is_rejected_and_all_accepted_notes_deliv
     let rec: Value = serde_json::from_str(doc["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("search record")["text"].as_str().unwrap()).unwrap();
     assert_eq!(rec["notes"].as_array().unwrap().len(), 8);
     server.abort();
+}
+
+fn synthetic_pending(app: &Arc<App>, id: &str, kind: &str, card: Value) {
+    let mut st = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
+    let generation = st.generation;
+    st.pending.insert(id.into(), tools::PendingConfirm {
+        id: id.into(),
+        generation,
+        kind: kind.into(),
+        tool_call_ids: Vec::new(),
+        signature: id.into(),
+        card,
+        payload: json!({}),
+        session: None,
+        search: None,
+    });
+}
+
+fn pending_ids(app: &Arc<App>) -> Vec<String> {
+    let mut ids: Vec<String> = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner()).pending.keys().cloned().collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answer_confirm_resolves_the_reported_shown_card_never_the_newest_hidden_one() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    synthetic_pending(&app, "confirm-old", "web_search", json!({ "id": "confirm-old", "kind": "web_search", "query": "旧卡搜索", "host": "api.search.brave.com", "requires_click": true }));
+    synthetic_pending(&app, "confirm-new", "deploy", json!({ "id": "confirm-new", "kind": "deploy", "model": { "name": "Hidden Model", "say": "Hidden Model" }, "params": { "context_length": 8192, "preset": "balanced" }, "requires_click": true }));
+    // The older card is the one on screen; speech happened while it is shown.
+    app.live.voice.page_shown(Some("confirm-old"));
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-new"], "the shown older card is answered; the newer hidden card is untouched");
+    let resolved = events.lock().unwrap().iter().find(|e| e["type"] == "live.confirm.resolved").cloned().expect("resolved event");
+    assert_eq!(resolved["id"], "confirm-old", "{resolved}");
+    // The newer card only becomes answerable after it is reported shown and the user speaks again.
+    app.live.voice.page_shown(Some("confirm-new"));
+    let (_, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert_eq!(r["status"], "waiting_for_user", "old speech/answer do not approve the newly shown card: {r}");
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert!(pending_ids(&app).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delayed_model_answer_for_an_older_card_never_settles_the_new_shown_card() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-a", "download_model", json!({ "id": "confirm-a", "kind": "download_model", "model": { "name": "Model A" }, "bytes": 1000000000u64, "requires_click": true }));
+    synthetic_pending(&app, "confirm-b", "stop_engine", json!({ "id": "confirm-b", "kind": "stop_engine", "target": "instance", "model": { "name": "Model B" }, "requires_click": true }));
+    // The page reports A and the user says yes to A; the model starts generating its answer.
+    app.live.voice.page_shown_with_token(Some("confirm-a"), Some(10));
+    app.live.voice.note_level_for(0.0, Some(10));
+    app.live.voice.note_level_for(0.3, Some(10));
+    // Before that answer arrives the page switches to B and the user speaks to B (say no).
+    app.live.voice.page_shown_with_token(Some("confirm-b"), Some(11));
+    app.live.voice.note_level_for(0.0, Some(11));
+    app.live.voice.note_level_for(0.3, Some(11));
+    // A's delayed answer names card A and must not approve B, even though B has fresh speech.
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-a" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "an answer naming the older card is refused: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a", "confirm-b"], "neither card was approved or denied by the delayed answer");
+    // Missing card is also refused for tokenized page reports (real UI).
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "a tokenized shown card requires its card id: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a", "confirm-b"]);
+    // B's own answer with card B works once the user answered B.
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false, "card": "confirm-b" }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"], "only the card named by the fresh answer is settled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn speech_crossing_a_card_switch_never_approves_the_new_shown_card() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-x", "web_search", json!({ "id": "confirm-x", "kind": "web_search", "query": "旧卡", "host": "api.search.brave.com" }));
+    synthetic_pending(&app, "confirm-y", "web_search", json!({ "id": "confirm-y", "kind": "web_search", "query": "新卡", "host": "api.search.brave.com" }));
+    // The user says yes to X after X appears.
+    app.live.voice.page_shown_with_token(Some("confirm-x"), Some(10));
+    app.live.voice.note_level_for(0.0, Some(10));
+    app.live.voice.note_level_for(0.3, Some(10));
+    assert_eq!(app.live.voice.shown_open_for_answer(|_| true), Some(("confirm-x".into(), true, true)));
+    // X resolves on its own (timeout/run end/renewal), the deck advances to Y, and the tail of the same
+    // sentence lands in units tagged with Y's token.
+    app.live.voice.page_shown_with_token(Some("confirm-y"), Some(11));
+    app.live.voice.note_level_for(0.3, Some(11));
+    assert_eq!(app.live.voice.shown_open_for_answer(|_| true), Some(("confirm-y".into(), false, true)), "speech already in progress at the switch does not count for Y");
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "the tail of the sentence said for X leaves Y pending: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x", "confirm-y"], "nothing was approved by the crossing utterance");
+    // Still talking with no quiet since the switch: still not counted.
+    app.live.voice.note_level_for(0.3, Some(11));
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "ongoing speech without quiet leaves Y pending: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x", "confirm-y"]);
+    // The user stops; a quiet unit is observed, but no yes after it yet: Y stays pending.
+    app.live.voice.note_level_for(0.0, Some(11));
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "quiet alone does not approve Y: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x", "confirm-y"]);
+    // A fresh yes after the quiet unit counts for Y.
+    app.live.voice.note_level_for(0.3, Some(11));
+    assert_eq!(app.live.voice.shown_open_for_answer(|_| true), Some(("confirm-y".into(), true, true)));
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false, "card": "confirm-y" }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-x"], "only Y is settled by the fresh answer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_the_shown_approval_after_speaking_rearms_the_guard() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-a", "download_model", json!({ "id": "confirm-a", "kind": "download_model", "model": { "name": "Model A" }, "bytes": 1000000000u64, "requires_click": true }));
+    synthetic_pending(&app, "confirm-b", "stop_engine", json!({ "id": "confirm-b", "kind": "stop_engine", "target": "instance", "model": { "name": "Model B" }, "requires_click": true }));
+    app.live.voice.page_shown(Some("confirm-a"));
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    app.live.voice.page_shown(Some("confirm-b")); // switch after speaking
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "speech from before the switch cannot answer the newly shown card: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a", "confirm-b"]);
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"], "the newly shown card B is answered, not A");
+    // Switching back re-arms the guard again.
+    app.live.voice.page_shown(Some("confirm-a"));
+    let (_, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert_eq!(r["status"], "waiting_for_user", "switching back to A needs a fresh answer: {r}");
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && r["status"] == "declined", "{r}");
+    assert!(pending_ids(&app).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reported_shown_card_returns_waiting_for_user_and_approves_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    synthetic_pending(&app, "confirm-a", "download_model", json!({ "id": "confirm-a", "kind": "download_model", "model": { "name": "Model A" }, "requires_click": true }));
+    // No page report yet, even with speech: approve nothing, never fall back to newest.
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"]);
+    // A stale id (not open) is also not a shown approval.
+    app.live.voice.page_shown(Some("confirm-gone"));
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "{r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"]);
+    // Showing the card re-arms: speech from before it was shown does not count; then hiding it clears the target.
+    app.live.voice.page_shown(Some("confirm-a"));
+    let (_, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert_eq!(r["status"], "waiting_for_user", "speech before the report cannot approve it: {r}");
+    app.live.voice.page_shown(None);
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && r["status"] == "waiting_for_user", "hidden/no shown card approves nothing: {r}");
+    assert_eq!(pending_ids(&app), vec!["confirm-a"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answer_confirm_shared_path_handles_download_deploy_stop_and_web_search_cards() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    let cards = [
+        ("confirm-dl", "download_model", json!({ "id": "confirm-dl", "kind": "download_model", "model": { "name": "Downloaded Model" }, "bytes": 1000000000u64 })),
+        ("confirm-deploy", "deploy", json!({ "id": "confirm-deploy", "kind": "deploy", "model": { "name": "Deployed Model" }, "params": { "context_length": 8192, "preset": "balanced" } })),
+        ("confirm-stop", "stop_engine", json!({ "id": "confirm-stop", "kind": "stop_engine", "target": "instance", "model": { "name": "Stopped Model" } })),
+        ("confirm-web", "web_search", json!({ "id": "confirm-web", "kind": "web_search", "query": "shared path", "host": "api.search.brave.com" })),
+    ];
+    for (id, kind, card) in cards {
+        synthetic_pending(&app, id, kind, card);
+        app.live.voice.page_shown(Some(id));
+        app.live.voice.note_level(0.0);
+        app.live.voice.note_level(0.3);
+        let (ok, r) = super::super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+        assert!(ok && r["status"] == "declined", "{kind}: {r}");
+        assert!(!pending_ids(&app).iter().any(|p| p == id), "{kind} card was resolved by the shared shown-card path");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn report_shown_prompts_the_model_with_only_the_shown_card_description() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-voice-prompt".into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    synthetic_pending(&app, "confirm-old", "web_search", json!({ "id": "confirm-old", "kind": "web_search", "query": "旧卡搜索", "host": "api.search.brave.com" }));
+    synthetic_pending(&app, "confirm-new", "download_model", json!({ "id": "confirm-new", "kind": "download_model", "model": { "name": "Hidden Model" }, "bytes": 1000000000u64 }));
+    // Showing the old card prompts only about the old card.
+    super::super::vconfirm::report_shown(&app, Some("confirm-old")).await;
+    let first = next_ws(&mut rx, "prompt for the shown old card").await;
+    let first_text = first["content"].as_str().unwrap_or("");
+    assert_eq!(first["type"], "input.standalone_event");
+    assert!(first_text.contains("旧卡搜索") && first_text.contains("联网搜索"), "{first_text}");
+    assert!(first_text.contains("confirm-old") && first_text.contains("card"), "the shown prompt carries the card id for answer_confirm: {first_text}");
+    assert!(!first_text.contains("Hidden Model"), "the hidden newer card is not described or offered for voice approval: {first_text}");
+    // Repeating the same report sends no duplicate prompt; switching prompts about the newly shown card only.
+    super::super::vconfirm::report_shown(&app, Some("confirm-old")).await;
+    assert!(rx.try_recv().is_err(), "a repeated shown report does not prompt again");
+    super::super::vconfirm::report_shown(&app, Some("confirm-new")).await;
+    let second = next_ws(&mut rx, "prompt for the newly shown card").await;
+    let second_text = second["content"].as_str().unwrap_or("");
+    assert!(second_text.contains("Hidden Model") && second_text.contains("下载"), "{second_text}");
+    assert!(second_text.contains("confirm-new"), "the new shown prompt carries the new card id: {second_text}");
+    assert!(!second_text.contains("旧卡搜索"), "{second_text}");
+    // Clearing the shown card sends no spoken prompt.
+    super::super::vconfirm::report_shown(&app, None).await;
+    assert!(rx.try_recv().is_err(), "hiding the card prompts nothing");
+    // A new token for the same card (page re-report after a reduced modal, renewal's replacement model)
+    // prompts again with the card id; repeating the same token does not.
+    super::super::vconfirm::report_shown_with_token(&app, Some("confirm-old"), Some(7)).await;
+    let token_prompt = next_ws(&mut rx, "token card prompt").await;
+    assert!(token_prompt["content"].as_str().unwrap_or("").contains("confirm-old"));
+    super::super::vconfirm::report_shown_with_token(&app, Some("confirm-old"), Some(8)).await;
+    let renewed_prompt = next_ws(&mut rx, "renewed model prompt for the same card").await;
+    assert!(renewed_prompt["content"].as_str().unwrap_or("").contains("confirm-old") && renewed_prompt["content"].as_str().unwrap_or("").contains("card"));
+    super::super::vconfirm::report_shown_with_token(&app, Some("confirm-old"), Some(8)).await;
+    assert!(rx.try_recv().is_err(), "the same card and token do not prompt twice");
 }

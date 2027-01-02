@@ -83,6 +83,14 @@ function seed() {
     live_set_typing: (req) => { window.__mockLive.typing.push(!!req.typing); return { ok: true }; },
     live_barge_in: () => ({ ok: true, expired: [] }),
     live_confirm: () => ({ ok: true }),
+    live_confirm_shown: (req) => {
+      const id = req && req.id || null;
+      if (window.__mockLive) {
+        if (!Array.isArray(window.__mockLive.shownReports)) window.__mockLive.shownReports = [];
+        window.__mockLive.shownReports.push(id);
+      }
+      return { ok: true, shown: id };
+    },
     live_history_list: () => [],
     live_history_get: () => ({ id: 'none', title: '', entries: [], updated_ms: now }),
     live_history_delete: () => ({ ok: true }),
