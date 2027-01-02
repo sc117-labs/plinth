@@ -114,7 +114,8 @@ changes the control bundle. It goes through the same launcher and limits as any 
 bounded (#863): before starting the converter Plinth checks the first GGUF header read-only (at most 64 MiB metadata in
 total, 16 MiB for one string, 1,000,000 `tokenizer.ggml.tokens` entries, 2,000,000 `tokenizer.ggml.merges` entries and
 2,000,000 entries for any other array) and refuses an oversized/abnormal input without writing; the work/output folder is
-held to a hard 128 MiB ceiling (a user-approved cap may only be smaller), and crossing it stops the converter and removes
+held to a hard 128 MiB ceiling (a user-approved cap may only be smaller), and crossing it stops the converter: a smaller
+approved cap keeps its resumable partial state for a larger approval, while the hard ceiling removes
 only Plinth's marked unfinished folder while holding its conversion lock (a pre-check before the lock deletes nothing,
 and a failed removal names the remaining folder and error), leaving existing tokenizer folders and the GGUF file unchanged. Unknown tokenizer
 rules are still refused by the pinned converter itself, and Plinth never edits GGUF tokenizer tags.

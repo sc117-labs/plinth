@@ -901,7 +901,8 @@ conversion lock is still held the executor removes only Plinth's own marked unfi
 folder (a pre-check that fails before the lock removes nothing, so another running converter's
 work is never touched; an unmarked folder, an existing finished `derived/polystrata/...` folder or
 the model is never deleted or overwritten), and the user sees a sentence naming the 128 MiB hard
-limit. If removal fails, the error names the remaining folder and the cleanup error instead of
+limit. A smaller user-approved cap keeps the existing resumable partial state and reached note so
+raising the approval continues; only the hard ceiling discards. If removal fails, the error names the remaining folder and the cleanup error instead of
 claiming it was removed. This does not edit GGUF tokenizer tags or decide tokenizer rules: unknown pre-tokenizer
 rules are still refused by the pinned converter itself (for example `UnknownPreTokenizer` for a
 rule it does not implement), and the GGUF file is never rewritten. Pushing the scanner into

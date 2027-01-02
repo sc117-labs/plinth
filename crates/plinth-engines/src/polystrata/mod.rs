@@ -1047,7 +1047,15 @@ impl EngineAdapter for PolyStrataAdapter {
             // automatic tokenizer path is still bounded by `TOKENIZER_MAX_OUTPUT_BYTES`.
             let cap = tokenizer_limits::tokenizer_output_cap(plan.write_cap);
             let hard_ceiling = plan.write_cap.is_none_or(|approved| approved >= hard);
-            if let Err(e) = convert::run_capped_hard_ceiling(&self.library, &job, sink, Some(cap)) {
+            let result = if hard_ceiling {
+                // No approval can go past the hard ceiling: clean the marked work folder under the lock.
+                convert::run_capped_hard_ceiling(&self.library, &job, sink, Some(cap))
+            } else {
+                // A smaller approved cap stays resumable: keep the partial folder and its reached note so the next
+                // plan asks for more than was written and a new approval continues where it stopped.
+                convert::run_capped(&self.library, &job, sink, Some(cap))
+            };
+            if let Err(e) = result {
                 if hard_ceiling && matches!(&e, Error::Refused { code: plinth_core::msg::Code::ConvertWriteCapReached, .. }) {
                     // The converter crossed the hard automatic ceiling. The executor removed Plinth's marked unfinished
                     // work folder while holding the conversion lock (never another run's folder and never an existing

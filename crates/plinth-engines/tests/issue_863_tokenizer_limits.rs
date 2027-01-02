@@ -210,6 +210,37 @@ with open(os.path.join(d, "tokenizer.json"), "wb") as f:
     assert!(!derived_dir.exists() || std::fs::read_dir(&derived_dir).unwrap().flatten().all(|e| e.path() == old), "no new tokenizer or .partial folder remains");
 }
 
+/// A smaller approved cap (below the 128 MiB hard ceiling) keeps the resumable retry metadata (`steps/tokenizer.reached`)
+/// instead of discarding the partial folder, so a new larger approval can continue. (Regression: main 6489b62b also kept
+/// approved-cap partial state.)
+#[test]
+fn an_approved_cap_below_the_hard_ceiling_keeps_retry_metadata_for_a_larger_approval() {
+    let Some(python) = test_python() else {
+        eprintln!("no Python here: an_approved_cap_below_the_hard_ceiling_keeps_retry_metadata_for_a_larger_approval is skipped");
+        return;
+    };
+    let script = r#"
+import os, sys
+out = sys.argv[sys.argv.index("--out") + 1]
+d = os.path.join(out, "tokenizer")
+os.makedirs(d, exist_ok=True)
+with open(os.path.join(d, "tokenizer.json"), "wb") as f:
+    f.write(b"x" * (2 * 1024 * 1024))
+"#;
+    let f = fixture(&python, script);
+    let model = gguf_file(f._dir.path(), "approved-cap.gguf", &valid_gguf());
+    let mut plan = f.adapter.resolve_inputs(plan_for(&f, &model), &NoProgress).unwrap();
+    plan.write_cap = Some(1_000_000);
+    let err = f.adapter.prepare(&plan, &NoProgress).expect_err("2 MiB crosses the 1 MB approved cap").to_string();
+    assert!(err.contains("approved") && !err.contains("hard limit"), "{err}");
+    let job = f.adapter.tokenizer_job(&f.build, &model).unwrap();
+    let partial = job.partial_dir(&f.lib).unwrap();
+    assert!(partial.join("steps").join("tokenizer.reached").is_file(), "the reached note for a larger approval is kept");
+    assert!(!partial.join("tokenizer").exists(), "the stopped step's output is removed");
+    let (_, status) = f.adapter.tokenizer_status_for(&f.build, &model).unwrap();
+    assert!(!status.usable(), "no tokenizer is stamped from the stopped run");
+}
+
 /// Unknown tokenizer rules are still rejected by the pinned converter itself, with no GGUF tokenizer-tag changes and no
 /// partial/output left behind. (Regression: main 6489b62b also passed this boundary.)
 #[test]
