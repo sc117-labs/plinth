@@ -1375,6 +1375,23 @@ mod tests {
     #[cfg(unix)]
     struct ChildGuard(Option<std::process::Child>);
 
+    /// Runs the copied system sleep executable from its fixture path with argv[0] = `sleep`.
+    /// Ubuntu 26.04 ships `/bin/sleep` as a multi-call coreutils binary that chooses its applet
+    /// from argv[0]; the copied file is deliberately named after the server, so without `arg0`
+    /// the multi-call binary would exit immediately instead of holding the fixture executable.
+    #[cfg(unix)]
+    fn spawn_sleep_holder(server: &Path) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new(server)
+            .arg0("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the isolated copied executable starts from the old build")
+    }
+
     #[cfg(unix)]
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -1399,13 +1416,7 @@ mod tests {
         replace_server_and_record(&lib, "b100", sleep);
         let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
         let server = old.join(builds::server_exe_name());
-        let child = std::process::Command::new(&server)
-            .arg("30")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("the isolated copied executable starts from the old build");
+        let child = spawn_sleep_holder(&server);
         let mut guard = ChildGuard(Some(child));
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert!(guard.0.as_mut().unwrap().try_wait().unwrap().is_none(), "the fixture executable is still running");
@@ -1446,13 +1457,7 @@ mod tests {
         let server_name_for_hook = server_name.clone();
         set_before_delete_hook(move |quarantine| {
             let server = quarantine.join(&server_name_for_hook);
-            let child = std::process::Command::new(&server)
-                .arg("30")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("the isolated copied executable starts from the quarantined old build");
+            let child = spawn_sleep_holder(&server);
             *slot_for_hook.lock().unwrap() = Some(child);
             std::thread::sleep(std::time::Duration::from_millis(150));
         });
