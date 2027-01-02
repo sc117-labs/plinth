@@ -762,6 +762,42 @@ async fn model_playback_and_tts_tail_never_arm_the_voice_confirmation_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn model_playback_sends_silence_to_the_engine_instead_of_leaked_speaker_audio() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let loud = pcm_unit(&vec![0.3f32; 16000]);
+    append_audio_with_speaking(&app, &loud, None, true).await.unwrap();
+    let leaked_through: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    let sent = leaked_through["input"]["audio_base64"].as_str().unwrap();
+    let bytes = super::decode_b64_loose(sent, 256 * 1024).unwrap();
+    assert_eq!(bytes.len(), 16000 * 4, "the silent unit keeps the original length");
+    assert!(bytes.iter().all(|&b| b == 0), "model playback is not sent back as a user turn");
+    // Recognised headphones: no echo to keep out, so playback does not gate the engine uplink,
+    // captions route, or voice confirmation guard.
+    app.live.voice.card_shown("card-headphones");
+    append_audio_with_options(&app, &loud, None, true, true).await.unwrap();
+    let headphone: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(headphone["input"]["audio_base64"].as_str().unwrap(), loud, "headphones keep the microphone live");
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-headphones".into(), true)));
+    // After a barge-in / playback stop, real user audio is forwarded unchanged.
+    append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
+    let real: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(real["input"]["audio_base64"].as_str().unwrap(), loud);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn terminal_session_close_clears_the_active_session_for_status_and_reloads() {
     let d = tempfile::tempdir().unwrap();
     let app = Arc::new(App::for_test(d.path()));

@@ -111,6 +111,15 @@ test('capture accumulator emits 1 s 16 kHz units and resamples source rates', ()
   assert.equal(down.length, 16000);
   assert.equal(down[100], 0.25);
   assert.equal(rms(new Float32Array([0, 0, 0])), 0);
+  // Units carry their own sample-boundary end time, not the callback's later time.
+  const stamped = [];
+  const timed = new Pcm16kAccumulator((u, at) => stamped.push({ len: u.length, at }), 16000);
+  let end = 0;
+  for (let i = 0; i < 8; i += 1) {
+    end += 256;
+    timed.push(new Float32Array(4096), 16000, end);
+  }
+  assert.deepEqual(stamped, [{ len: 16000, at: 1000 }, { len: 16000, at: 2000 }]);
 });
 
 const deferred = () => {
@@ -943,7 +952,8 @@ test('local user speech captions show partial text, then a final user transcript
   const protocol = readFileSync(path.join(ui, 'js/live/protocol.js'), 'utf8');
   assert.match(protocol, /live\.transcript/);
   const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
-  assert.match(controller, /liveAppendAudio\(audio, frame, !!call\.playback\?\.playing\)/);
+  assert.match(controller, /api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones\)/);
+  assert.match(controller, /uplinkPacker\.push\(outUnit\)/);
   const rust = readFileSync(path.join(desktop, 'src/real/live/speech.rs'), 'utf8');
   assert.match(rust, /response\.spoken\.delta/);
   assert.match(rust, /is_audible/);

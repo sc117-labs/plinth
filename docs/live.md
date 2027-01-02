@@ -252,20 +252,57 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   typing mode and switches back when one appears.
 - While the panel is open with no call, a temporary microphone probe (analyser only, nothing uploaded) drives
   the level bar and is closed when the panel or page closes; during a call the session capture level is used.
-- **Echo:** capture asks `getUserMedia` for `echoCancellation: true` together with noise suppression and
-  auto gain, and records the real `getSettings()` values (including `browserEchoCancellation`). Playback stays
-  on Web Audio and now sets the output sink explicitly so Chromium's echo reference follows the chosen
-  device. Because WebView2/Edge does not reliably reference Web Audio playback in the browser canceller (and
-  CPM-o Desktop documents that speaker leakage can make MiniCPM-o stop answering), an in-page software echo
-  guard (`ui/js/live/echo.js`) runs alongside it: playback PCM is timestamped against `getOutputTimestamp()`, a
-  short NLMS filter with delay search and Geigel double-talk freeze linearly subtracts the correlated echo
-  from the 16 kHz uplink, and barge-in still works. The guard is bypassed only when the output is recognised
-  as headphones.
-- The button shows one small dot only when leakage is **likely** (recognised speakers + built-in microphone)
-  or **detected** (the filter's reference correlation and echo estimate show speaker audio in the mic); the
-  panel repeats the short status only in that case. Headphones, headset microphones and unknown labels stay
-  unmarked. Real speaker echo cannot be produced on a machine without an active speaker/microphone pair; the
-  synthetic checks are in `tools/test-live-audio.mjs`.
+- **Echo:** capture asks `getUserMedia` for `channelCount: 1`, `echoCancellation: true`,
+  `noiseSuppression: true`, `autoGainControl: true` and `deviceId: { exact }` for a chosen microphone, and
+  keeps the real `getSettings()` values (`capture.micTrackSettings`, including `browserEchoCancellation`).
+  Playback stays on Web Audio and calls `setSinkId` on the live `AudioContext`. WebView2/Edge does not
+  reliably reference Web Audio playback in the browser canceller, so an in-page software echo guard
+  (`ui/js/live/echo.js`) runs alongside it: playback PCM is timestamped against `getOutputTimestamp()`, a
+  short NLMS filter with delay search linearly subtracts the correlated echo from the 16 kHz uplink, and an
+  echo-dominant block whose raw correlation with the reference is high adapts even when the Geigel near-end
+  threshold would otherwise freeze it (loud laptop speakers close to the microphone). The guard is bypassed
+  only when the output is recognised as headphones.
+- **Barge-in and uplink gate:** a loudness threshold alone never interrupts playback. The residual unit is
+  split into 20 ms frames; a frame counts as speech only when it is above the speech level, has speech-band
+  zero crossings and spectral tilt, a pitch-periodicity peak (80-400 Hz) and the sustained run (at least
+  240 ms, pauses up to 140 ms) also has amplitude modulation. Residual blocks explained by the playback
+  reference (`EchoGuard.recentEchoSpans`, correlation at or above 0.7) are skipped as echo, not the user,
+  and never barge; earlier echo blocks never block a later clean phrase, and tail gating only counts spans
+  overlapping the current unit. `ui/js/live/barge.js` owns this
+  decision (`BargeGate`): it latches one barge per utterance, clears after 400 ms of silence (checked per
+  frame too), and resets on mute. While the model is playing on speakers or unknown output, or an echo tail
+  is still explained by the reference, the page holds the last gated units and sends a same-length silent
+  unit to `live_append_audio`; when a real user barge is accepted it clears playback and the backend audible
+  window first, joins the held speech from just before its onset (`collectSpeechAudio`) and feeds it to an
+  `UplinkPacker`: complete one-second 16 kHz units are appended immediately and any partial remainder is
+  carried into the following captured units instead of padding silence, so every append stays one second
+  without splitting the utterance; mute, switching to headphones or a new model-speaking gate discards any
+  pending remainder rather than splicing it into later or muted audio. A post-playback unit that still has
+  reference-explained echo stays gated until a qualifying speech run can be recovered from its onset, so
+  explained echo is never forwarded with a tiny voice burst. If playback ends naturally while a speech run
+  is still building across a unit boundary, the qualifying run exposes its start so the gated onset is
+  recovered and sent with the following half. Audio units carry their actual sample-boundary end time from
+  `Pcm16kAccumulator` (not the later callback time), so echo spans, gate frames and retained history stay
+  aligned. Rust also replaces
+  the engine uplink with silence whenever the page reports `model_speaking`, so leaked speaker audio cannot
+  become a model user turn even if it reaches the page. Recognised headphones (no speaker echo) bypass echo
+  gating on the page and in Rust (`headphones: true` on `live_append_audio`): the microphone stays fully live
+  in both directions while the model speaks, and barge detection only stops playback. A click or typed
+  message still interrupts directly.
+- The button shows one small dot and the panel status row only when residual audio is above speech level and
+  still explained by the playback reference (real leakage that got past the guard); a device-name guess or
+  handled echo stays unmarked. Headphones, headset microphones and unknown labels stay unmarked. Real speaker
+  echo cannot be produced on a machine without an active speaker/microphone pair; the synthetic checks are in
+  `tools/test-live-audio.mjs`.
+- The optional desktop pet (`ui/js/pet-sync.js`, `src/pet.rs`) owns no audio and no call: the main window
+  still captures and plays, and the pet only mirrors the Live snapshot and sends start/interrupt/mute/stop
+  commands to the main window. Whether a minimized/hidden main window behaves the same on real hardware is
+  not verified here.
+- WebView2 (Edge 159) exposes `AudioContext.createMediaStreamDestination`, `HTMLMediaElement.setSinkId` and a
+  loopback `RTCPeerConnection` (a local peer connection reaches `connected` with a live remote audio track),
+  but routing playback through a media element or peer connection to feed the browser echo canceller was not
+  adopted because acoustic cancellation cannot be verified without the laptop speaker/microphone loop.
+  Playback stays on Web Audio; the software guard and uplink gate above are the local protections.
 
 ## Session bridge
 

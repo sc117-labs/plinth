@@ -165,14 +165,17 @@ pub struct LiveAudioReq {
     audio_base64: String,
     #[serde(default)]
     video_frame: Option<String>,
-    /// True while the page's playback queue is playing the model's own voice.
+    /// True while the page's playback queue is playing the model's own voice on speakers.
     #[serde(default)]
     model_speaking: bool,
+    /// True for recognised headphones: no speaker echo, so keep the microphone fully live.
+    #[serde(default)]
+    headphones: bool,
 }
 
 #[tauri::command]
 pub async fn live_append_audio(app: A<'_>, req: LiveAudioReq) -> R<Value> {
-    super::append_audio_with_speaking(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking).await
+    super::append_audio_with_options(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking, req.headphones).await
 }
 
 #[derive(Deserialize)]

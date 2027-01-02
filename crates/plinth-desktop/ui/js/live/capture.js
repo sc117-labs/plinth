@@ -33,9 +33,12 @@ export class Pcm16kAccumulator {
     this.filled = 0;
     this.sourceRate = rate;
     this.carry = new Float32Array(0);
+    this.lastEndMs = null;
   }
 
-  push(input, sourceRate) {
+  /** Push one input block; `endMs` is the block's last-sample timestamp, and emitted units carry
+   *  their own sample-boundary end timestamp (not the callback time after later samples). */
+  push(input, sourceRate, endMs = null) {
     this.sourceRate = sourceRate || 16000;
     let data = input;
     if (this.sourceRate !== this.rate) {
@@ -45,8 +48,10 @@ export class Pcm16kAccumulator {
       data = resampleLinear(joined, this.sourceRate, this.rate);
       this.carry = new Float32Array(0);
     }
+    const dataMs = (data.length * 1000) / this.rate;
+    const dataEndMs = Number.isFinite(endMs) ? endMs : (Number.isFinite(this.lastEndMs) ? this.lastEndMs + dataMs : dataMs);
     if (this.transform) {
-      const next = this.transform(data);
+      const next = this.transform(data, dataEndMs);
       if (next?.length) data = next;
     }
     let offset = 0;
@@ -59,9 +64,11 @@ export class Pcm16kAccumulator {
         const unit = this.buffer;
         this.buffer = new Float32Array(this.rate);
         this.filled = 0;
-        this.onUnit(unit);
+        const remainingMs = ((data.length - offset) * 1000) / this.rate;
+        this.onUnit(unit, dataEndMs - remainingMs);
       }
     }
+    this.lastEndMs = dataEndMs;
   }
 
   flush() {
@@ -73,18 +80,19 @@ export class Pcm16kAccumulator {
       padded.set(out, 0);
       this.filled = 0;
       this.buffer = new Float32Array(this.rate);
-      this.onUnit(padded);
+      this.onUnit(padded, Number.isFinite(this.lastEndMs) ? this.lastEndMs : 0);
       return;
     }
     this.filled = 0;
     this.buffer = new Float32Array(this.rate);
-    this.onUnit(out);
+    this.onUnit(out, Number.isFinite(this.lastEndMs) ? this.lastEndMs : 0);
   }
 
   reset() {
     this.buffer = new Float32Array(this.rate);
     this.filled = 0;
     this.carry = new Float32Array(0);
+    this.lastEndMs = null;
   }
 }
 
@@ -390,27 +398,29 @@ export class LiveCapture {
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     this.source = source;
     this.processor = processor;
-    this.acc = new Pcm16kAccumulator((unit) => {
+    this.acc = new Pcm16kAccumulator((unit, unitEndMs) => {
       if (!this.active || !this.micReady || this.processor !== processor) return;
-      this.onUnit?.(unit);
-    }, 16000, (samples) => {
+      this.onUnit?.(unit, unitEndMs);
+    }, 16000, (samples, blockEndMs) => {
       // No ready microphone (ended track, no replacement yet): suspend units and never subtract a
       // learned estimate from silence; resuming starts from a clean accumulator.
       if (!this.micReady) return new Float32Array(samples.length);
       // Muted tracks deliver zeros; never subtract a learned echo estimate from those zeros (that
       // would synthesize inverted playback audio into the uplink). Bypassing also freezes adaptation.
       if (this.muted) {
-        try { this.echo?.dropBefore?.(globalThis.performance?.now?.() ?? Date.now()); } catch { /* ignore */ }
+        const now = Number.isFinite(blockEndMs) ? blockEndMs : (globalThis.performance?.now?.() ?? Date.now());
+        try { this.echo?.dropBefore?.(now); } catch { /* ignore */ }
         return new Float32Array(samples.length);
       }
       if (!this.echo) return samples;
-      const now = globalThis.performance?.now?.() ?? Date.now();
+      const now = Number.isFinite(blockEndMs) ? blockEndMs : (globalThis.performance?.now?.() ?? Date.now());
       return this.echo.processMic(samples, now);
     });
     processor.onaudioprocess = (ev) => {
       if (!this.active || !this.micReady) return;
       const input = ev.inputBuffer.getChannelData(0);
-      this.acc?.push(input, ctx.sampleRate || 16000);
+      const now = globalThis.performance?.now?.() ?? Date.now();
+      this.acc?.push(input, ctx.sampleRate || 16000, now);
     };
     source.connect(processor);
     // The level meter under the orb reads the microphone directly.
