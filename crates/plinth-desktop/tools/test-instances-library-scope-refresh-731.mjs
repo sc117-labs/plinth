@@ -427,10 +427,13 @@ test('github://state late settings reply after A -> B switch cannot overwrite B 
   const lateSettingsReq = pendingSettings.shift();
 
   // The active library switches A -> B while that read is still in flight (host has no library_generation).
+  const newSaved = { repo: 'org/new', file: 'new-model.gguf', engine: 'llama_cpp' };
+  const oldSaved = { repo: 'org/old', file: 'old-model.gguf', engine: 'llama_cpp' };
   settingsRoot = 'C:/new-lib';
-  currentSettingsPayload = settingsFor('C:/new-lib');
+  currentSettingsPayload = { ...settingsFor('C:/new-lib'), current_model: JSON.parse(JSON.stringify(newSaved)) };
   deferSettings = false;
-  S.settings = settingsFor('C:/new-lib');
+  await store.refresh(['settings']);
+  assert.deepEqual(S.current, newSaved, 'adopting B reconciled its saved model');
   currentInstancesPayload = payload([newShared], 'C:/new-lib');
   await store.loadInstances();
   assert.equal(S.settings.library_root, 'C:/new-lib');
@@ -438,9 +441,11 @@ test('github://state late settings reply after A -> B switch cannot overwrite B 
   const scopeBeforeLate = String(store.instancesScopeToken());
 
   // The old A reply now answers the github listener; it must be discarded, not adopted as a new switch.
-  lateSettingsReq.resolve(settingsFor('C:/old-lib'));
+  lateSettingsReq.resolve({ ...settingsFor('C:/old-lib'), current_model: JSON.parse(JSON.stringify(oldSaved)) });
   await flush(30);
   assert.equal(S.settings.library_root, 'C:/new-lib', 'late old settings reply did not overwrite B settings');
+  assert.deepEqual(S.settings.current_model, newSaved, 'late old settings did not replace B saved model');
+  assert.deepEqual(S.current, newSaved, 'late old settings did not replace B selection');
   assert.ok(!S.settings.library_generation, 'the shipped host shape carries no generation');
   assert.equal(S.instances.library, 'C:/new-lib', 'B instance library stayed current');
   assert.equal(S.instances.loaded, true, 'B instances were not cleared or left unloaded');
@@ -457,8 +462,10 @@ test('github://state late settings reply after A -> B switch cannot overwrite B 
 test('github://state settings reply for the current library still applies normally', async () => {
   const currentShared = row('shared', 'new-model', 'running', 7301, 17892);
   reset({ rows: [currentShared], root: 'C:/new-lib' });
+  const savedModel = { repo: 'org/current', file: 'current-model.gguf', engine: 'llama_cpp' };
   currentSettingsPayload = { ...settingsFor('C:/new-lib'), network_source: 'default', github_token: { saved: false } };
   S.settings = { ...currentSettingsPayload };
+  S.current = null;
   screen.render();
   const scopeBefore = String(store.instancesScopeToken());
 
@@ -467,17 +474,56 @@ test('github://state settings reply for the current library still applies normal
   await flush(10);
   assert.equal(pendingSettings.length, 1, 'the github listener issued settings_get');
   const currentReq = pendingSettings.shift();
-  const currentReply = { ...settingsFor('C:/new-lib'), network_source: 'manual', github_token: { saved: true, source: 'store' } };
+  const currentReply = { ...settingsFor('C:/new-lib'), network_source: 'manual', github_token: { saved: true, source: 'store' }, current_model: JSON.parse(JSON.stringify(savedModel)) };
   currentSettingsPayload = currentReply;
   currentReq.resolve(currentReply);
   await flush(30);
   assert.equal(S.settings.library_root, 'C:/new-lib');
   assert.equal(S.settings.network_source, 'manual', 'the current settings reply updated the store');
   assert.equal(S.settings.github_token.saved, true, 'the github fields from the reply are visible');
+  assert.deepEqual(S.current, savedModel, 'a current settings reply still reconciles the saved model');
   assert.equal(S.instances.library, 'C:/new-lib');
   assert.deepEqual(S.instances.rows.map((r) => r.model_alias), ['new-model'], 'current settings reply leaves instance rows intact');
   assert.equal(String(store.instancesScopeToken()), scopeBefore, 'current settings reply does not invalidate the scope');
 });
+
+for (const order of ['refresh-first', 'github-first']) {
+  test(`overlapping refresh + github settings reads reconcile the saved model (${order})`, async () => {
+    const savedModel = { repo: 'org/saved', file: 'saved-model.gguf', engine: 'llama_cpp', library_id: 'local/saved/saved-model.gguf' };
+    reset({ rows: [row('shared', 'new-model')], root: 'C:/new-lib' });
+    S.current = null;
+    S.settings = settingsFor('C:/new-lib'); // page copy starts without current_model
+    currentSettingsPayload = { ...settingsFor('C:/new-lib'), current_model: JSON.parse(JSON.stringify(savedModel)) };
+
+    deferSettings = true;
+    const refreshing = store.refresh(['settings']);
+    await flush(10);
+    assert.equal(pendingSettings.length, 1, 'refresh settings read is in flight');
+    listeners['github://state']({ payload: { state: 'signed_in' } });
+    await flush(10);
+    assert.equal(pendingSettings.length, 2, 'github://state started a second settings read');
+    const refreshReq = pendingSettings.shift();
+    const githubReq = pendingSettings.shift();
+    const reply = () => ({ ...settingsFor('C:/new-lib'), current_model: JSON.parse(JSON.stringify(savedModel)) });
+    if (order === 'refresh-first') {
+      refreshReq.resolve(reply());
+      await flush(20);
+      githubReq.resolve(reply());
+    } else {
+      githubReq.resolve(reply());
+      await flush(20);
+      refreshReq.resolve(reply());
+    }
+    await flush(30);
+    await refreshing;
+    await flush(20);
+    assert.equal(S.settings.library_root, 'C:/new-lib');
+    assert.deepEqual(S.settings.current_model, savedModel, 'the adopted settings snapshot keeps the saved model');
+    assert.deepEqual(S.current, savedModel, 'the winning settings read reconciled S.current');
+    assert.equal(S.instances.library, 'C:/new-lib');
+    assert.equal(S.instances.rows.length, 1, 'B instance rows stayed current');
+  });
+}
 
 test('host-provided library_generation: stale settings/actions reject while the new generation works', async () => {
   const oldShared = row('shared', 'old-model', 'running', 6201, 17891);

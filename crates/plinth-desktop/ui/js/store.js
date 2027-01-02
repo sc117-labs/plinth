@@ -256,12 +256,32 @@ export async function readSettings() {
   return answer;
 }
 
+/**
+ * Keep the selection in step with an adopted settings snapshot. Every winning settings read (refresh, init, a direct
+ * listener read, or a fallback read) runs this; a superseded read returns null before it can touch S.current.
+ */
+async function reconcileCurrentFromSettings() {
+  const saved = S.settings?.current_model ?? null;
+  S.current = withPackEngine(saved);
+  if (saved && S.current !== saved) {
+    S.settings.current_model = S.current;
+    // Only a .basalt correction needs the backend's card hint and waits for hardware. The fixed readers
+    // (.strata/.ninfer) must still be persisted when settings arrive first; otherwise the correction would live
+    // only in memory and never reach the saved selection.
+    const needsHardware = /\.basalt$/i.test(String(saved.file || ''));
+    if (!needsHardware || backendBasaltEngine()) {
+      try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
+    }
+  }
+}
+
 /** Read and adopt the settings snapshot under the same read/epoch guard. Returns null when the reply was stale. */
 export async function loadSettings() {
   const answer = await readSettings();
   if (!answer) return null;
   S.settings = answer;
   if (S.settings !== answer) { markStaleSettings(answer); return null; }
+  await reconcileCurrentFromSettings();
   return answer;
 }
 
@@ -272,22 +292,7 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     library: () => readLibrary(),
     engines: async () => { S.enginesRev = (S.enginesRev || 0) + 1; S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
-    settings: async () => {
-        const answer = await loadSettings();
-        if (!answer) return;
-        const saved = S.settings.current_model ?? null;
-        S.current = withPackEngine(saved);
-        if (saved && S.current !== saved) {
-          S.settings.current_model = S.current;
-          // Only a .basalt correction needs the backend's card hint and waits for hardware. The fixed
-          // readers (.strata/.ninfer) must still be persisted when settings arrive first; otherwise the
-          // correction would live only in memory and never reach the saved selection.
-          const needsHardware = /\.basalt$/i.test(String(saved.file || ''));
-          if (!needsHardware || backendBasaltEngine()) {
-            try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
-          }
-        }
-      },
+    settings: async () => { await loadSettings(); },
     instances: () => loadInstances(),
     hw: async () => { S.hw = await api.hardware(); },
   };

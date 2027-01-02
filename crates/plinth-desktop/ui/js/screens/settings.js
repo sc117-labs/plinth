@@ -1,7 +1,7 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
 import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts, infoButton, infoLine, showSection } from '../util.js';
 import { parse } from '../routes.js';
-import { S, refresh, notify, refreshRemote, invalidateInstancesScope, loadSettings, readSettings } from '../store.js';
+import { S, refresh, notify, refreshRemote, invalidateInstancesScope, loadSettings } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime, fmtBytes } from '../i18n.js';
@@ -1187,8 +1187,7 @@ async function saveUiFont(target, rawForRetry) {
     return true;
   } catch {
     try {
-      const now = await readSettings();
-      if (now && typeof now === 'object') S.settings = { ...(S.settings || {}), ...now };
+      await loadSettings();
     } catch { /* keep the previous saved snapshot for the revert */ }
     applyUiFont(S.settings?.ui_font);
     T.fontDraft = rawForRetry;
