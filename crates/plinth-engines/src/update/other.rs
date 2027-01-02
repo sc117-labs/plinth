@@ -1006,18 +1006,28 @@ impl Updater {
                 .find(|a| crate::update::asset_matches_backend(EngineId::Polystrata, backend, &a.name))
                 .cloned()
         };
-        let matching = |rel: &github::GhRelease| -> Option<(github::GhAsset, assets::Asset)> {
-            Some((matching_asset(rel)?, self.poly_control_pin(&rel.tag_name)?))
+        let test_pin = |tag: &str| self.poly_control_pins.iter().any(|(t, _)| t == tag);
+        let matching = |rel: &github::GhRelease| -> Option<(github::GhAsset, assets::Asset, Option<assets::Asset>)> {
+            let asset = matching_asset(rel)?;
+            let control = self.poly_control_pin(&rel.tag_name)?;
+            // Production pins only offer a release whose engine archive for this backend/platform is pinned together
+            // with its Control source. A test-only Control pin for a stand-in release allows its synthetic archive.
+            let pinned_engine = if test_pin(&rel.tag_name) {
+                None
+            } else {
+                Some(assets::poly_pinned_engine_for_release(&rel.tag_name, backend, platform)?)
+            };
+            Some((asset, control, pinned_engine))
         };
-        let (rel, asset, control, fetched, fallback_from, latest_had_package) = match matching(&latest) {
-            Some((asset, control)) => (latest, asset, control, latest_fetched, None, false),
+        let (rel, asset, control, pinned_engine, fetched, fallback_from, latest_had_package) = match matching(&latest) {
+            Some((asset, control, pinned_engine)) => (latest, asset, control, pinned_engine, latest_fetched, None, false),
             None => {
                 // The newest PolyStrata release can omit some backends (for example the Windows HIP packages of
                 // v0.2.20-poly.20) or have no verified Control pair pinned in Plinth. Check the most recent releases
                 // (one GitHub page, up to `POLY_RELEASE_PAGE`; not paginated) and fall back to the newest release
-                // that ships this platform's package for the requested backend and has its own pinned Control source;
-                // never pair one release's engine with another release's Control, substitute another backend or card
-                // family, or claim the whole history was checked.
+                // that ships this platform's package for the requested backend and has its own pinned Control source
+                // and pinned engine package; never pair one release's engine with another release's Control,
+                // substitute another backend or card family, or claim the whole history was checked.
                 let latest_has_package = matching_asset(&latest).is_some();
                 let (releases, list_fetched) = self.gh.releases(POLYSTRATA_REPO, POLY_RELEASE_PAGE, force).map_err(|e| {
                     let detail = match &e {
@@ -1026,7 +1036,7 @@ impl Updater {
                     };
                     let lacked = if latest_has_package {
                         format!(
-                            "The newest PolyStrata release {} has no verified Control source pinned in Plinth for a {} {} engine package",
+                            "The newest PolyStrata release {} has no verified Control source and pinned engine package in Plinth for a {} {} build",
                             latest.tag_name,
                             platform.word(),
                             backend.label()
@@ -1043,26 +1053,26 @@ impl Updater {
                 })?;
                 let mut checked = std::collections::BTreeSet::new();
                 checked.insert(latest.tag_name.clone());
-                let mut found: Option<(github::GhRelease, github::GhAsset, assets::Asset, github::Fetched)> = None;
+                let mut found: Option<(github::GhRelease, github::GhAsset, assets::Asset, Option<assets::Asset>, github::Fetched)> = None;
                 for rel in releases {
                     if rel.prerelease {
                         continue;
                     }
                     checked.insert(rel.tag_name.clone());
-                    let Some((asset, control)) = matching(&rel) else { continue };
+                    let Some((asset, control, pinned_engine)) = matching(&rel) else { continue };
                     // Pick the newest matching release by version order (not mere list position, which a mirror or a
                     // test fixture may present differently); an unorderable tag keeps the first one seen.
-                    let newer = found.as_ref().is_none_or(|(best, _, _, _)| {
+                    let newer = found.as_ref().is_none_or(|(best, _, _, _, _)| {
                         matches!(crate::update::issues::compare_versions(&rel.tag_name, &best.tag_name), Some(std::cmp::Ordering::Greater))
                     });
                     if newer {
-                        found = Some((rel, asset, control, list_fetched.clone()));
+                        found = Some((rel, asset, control, pinned_engine, list_fetched.clone()));
                     }
                 }
                 match found {
-                    Some((rel, asset, control, f)) => {
+                    Some((rel, asset, control, pinned_engine, f)) => {
                         let fallback = (rel.tag_name != latest.tag_name).then(|| latest.tag_name.clone());
-                        (rel, asset, control, f, fallback, latest_has_package)
+                        (rel, asset, control, pinned_engine, f, fallback, latest_has_package)
                     }
                     None => {
                         if list_fetched.origin == FetchOrigin::StaleCache {
@@ -1102,7 +1112,7 @@ impl Updater {
         if let Some(from) = fallback_from {
             let more = if latest_had_package {
                 format!(
-                    "The newest PolyStrata release {from} has no verified Control source pinned in Plinth for this {} {} engine package; Plinth uses {}, the most recent release that ships it with its own pinned Control pair.",
+                    "The newest PolyStrata release {from} has no verified pinned Control engine pair in Plinth for this {} {} build; Plinth uses {}, the most recent release that ships it with its own pinned pair.",
                     platform.word(),
                     backend.label(),
                     rel.tag_name
@@ -1118,9 +1128,20 @@ impl Updater {
             note = Some(join_note(note, more));
         }
         let mut engine_file = self.file_from_asset(&rel, &asset, POLYSTRATA_REPO, official);
-        // For the release this platform has pinned, GitHub's asset has to agree with Plinth's own pin (size and SHA-256);
-        // the pinned values then carry the stronger trust, as for Basalt's pinned release.
-        if let Some(pkg) = assets::poly_package_for(backend, platform) {
+        // For a release this platform has pinned, GitHub's asset has to be exactly Plinth's pinned archive (name, size
+        // and SHA-256); the pinned values then carry the stronger trust, as for Basalt's pinned release.
+        if let Some(pin) = pinned_engine {
+            if asset.name != pin.name || asset.sha256().is_some_and(|d| d != pin.sha256) || (asset.size != 0 && asset.size != pin.size) {
+                return Err(Error::Unsupported(format!(
+                    "GitHub's checksum, size or name for {} differs from the one pinned in Plinth ({}), so nothing was offered.",
+                    asset.name, pin.name
+                )));
+            }
+            engine_file.sha256 = Some(pin.sha256.into());
+            engine_file.size = pin.size;
+            engine_file.trust = ChecksumTrust::Pinned;
+        } else if let Some(pkg) = assets::poly_package_for(backend, platform) {
+            // A test-only Control pin with an asset named like a shipped pin still has to agree with that pin.
             if pkg.asset.name == asset.name {
                 if asset.sha256().is_some_and(|d| d != pkg.asset.sha256) || (asset.size != 0 && asset.size != pkg.asset.size) {
                     return Err(Error::Unsupported(format!(
@@ -1628,6 +1649,16 @@ impl Updater {
             && self.strata_companion_ok(current, t).is_err()
     }
 
+    /// PolyStrata already on the target release (for example an engine updated by an older Plinth that kept the old
+    /// `461eeedf` Control) but whose recorded Control folder is not the target release's verified pair.
+    fn poly_needs_control_repair(&self, current: &InstalledBuild, t: &EngineTarget) -> bool {
+        t.engine == EngineId::Polystrata
+            && current.mode == InstallMode::Downloaded
+            && current.root.starts_with(self.lib.engines_dir(EngineId::Polystrata))
+            && release_of(current).as_deref() == Some(t.release_tag.as_str())
+            && self.poly_control_reusable(current, t).is_err()
+    }
+
     pub(crate) fn check_other(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
         let mut info = self.blank(engine);
         let builds = engine_build::installed_builds(&self.lib, engine);
@@ -1657,7 +1688,7 @@ impl Updater {
                 info.source = Some(t.origin);
                 info.note = t.note.clone();
                 info.other_gpus = t.other_gpus.clone();
-                info.control_repair = current.is_some_and(|c| self.strata_needs_companion_repair(c, &t));
+                info.control_repair = current.is_some_and(|c| self.strata_needs_companion_repair(c, &t) || self.poly_needs_control_repair(c, &t));
                 info.update_available = info.control_repair || current.is_some_and(|c| self.offered_is_newer(c, &t));
                 info.known_issues = issues::evaluate(&issues::all(), engine, current.map(|b| (b.build.version.as_str(), b.commit.as_deref())), Some(&t.version), t.notes.as_deref());
                 if info.update_available {
@@ -1799,7 +1830,9 @@ impl Updater {
         }
         let same_version = target.engine == EngineId::Strata
             && crate::strata::packages::component_order(&target.version, &current.build.version) == Some(Ordering::Equal);
-        let needs_repair = same_version && self.strata_needs_companion_repair(&current, &target);
+        let strata_repair = same_version && self.strata_needs_companion_repair(&current, &target);
+        let poly_repair = self.poly_needs_control_repair(&current, &target);
+        let needs_repair = strata_repair || poly_repair;
         if !self.offered_is_newer(&current, &target) && !needs_repair {
             return Ok(UpdateReport {
                 engine,
@@ -1831,8 +1864,11 @@ impl Updater {
         if let Err(f) = self.establish_other_trust(&mut target) {
             return Ok(self.failed_other(&current, Some(&target), f, t0, None));
         }
-        if needs_repair {
+        if strata_repair {
             return self.repair_strata_companion(&current, &target, opts, sink, t0);
+        }
+        if poly_repair {
+            return self.repair_poly_control(&current, &target, opts, sink, t0);
         }
         // The wanted build is already in the library (an update that was gone back from). Nothing in it is started, and no
         // script of it is run, before its files have been checked against the manifest the trusted install wrote and the manifest
@@ -2812,8 +2848,10 @@ impl Updater {
 
     /// PolyStrata: the Control source and the engine are one release pair. The Control component is verified and
     /// installed (or reused when its receipt matches this release) from the same target as the engine; the engine zip
-    /// holds the executables and `BUILD.json`, and its `polystrata` field must name this release. The old build and its
-    /// Control folder are never modified or deleted.
+    /// holds the executables and `BUILD.json`. CUDA packages must declare `polystrata == release`; the real poly.19
+    /// Windows HIP packages have no `polystrata` field and are proven by their pinned archive/exe plus
+    /// `release-hip`/`hip`/`family`/`platform`/`version`/`src` fields. The old build and its Control folder are never
+    /// modified or deleted.
     fn assemble_poly(&self, current: &InstalledBuild, t: &EngineTarget, paths: &[PathBuf], staging: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> std::result::Result<(BuildMeta, Option<DerivedCompat>), OFail> {
         let _ = self.take_poly_control_created();
         let Some(ci) = t.files.iter().position(|f| f.name.starts_with("polystrata-control-") && f.name.ends_with(".zip")) else {
@@ -2840,12 +2878,9 @@ impl Updater {
             extract::extract_zip(engine_path, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
         }
         let build: Value = std::fs::read(staging.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| Self::unpack_error(name, "no BUILD.json"))?;
-        let declared_release = build.get("polystrata").and_then(Value::as_str).unwrap_or("");
-        if declared_release != t.release_tag {
-            return Err(Self::unpack_error(
-                name,
-                format!("BUILD.json declares release {declared_release:?}, not the paired release {}", t.release_tag),
-            ));
+        let platform = if t.backend.is_hip() { crate::platform::HostPlatform::Windows } else { crate::platform::HostPlatform::host() };
+        if let Some(why) = crate::polystrata::poly_build_release_problem(&build, &t.release_tag, t.backend, platform) {
+            return Err(Self::unpack_error(name, format!("BUILD.json does not match the paired release {}: {why}", t.release_tag)));
         }
         let exe_name = crate::platform::exe_file("strata-poly");
         if !staging.join(&exe_name).is_file() {
@@ -2853,26 +2888,6 @@ impl Updater {
         }
         crate::platform::make_executable(&staging.join(&exe_name));
         crate::platform::make_executable(&staging.join("strata-vision"));
-        if t.backend.is_cuda() {
-            if !build.get("cuda").and_then(Value::as_str).is_some_and(|c| c.starts_with("13")) {
-                return Err(Self::unpack_error(name, "it is not a CUDA 13 build"));
-            }
-        } else {
-            // A HIP package names its backend and the card family its kernels were compiled for; the executable is
-            // checked against the pin for that family after unpacking, in `detect_engine`.
-            let family = build.get("family").and_then(Value::as_str).unwrap_or("");
-            let want = match t.backend {
-                Backend::HipRdna1 => "rdna1",
-                Backend::HipRdna2 => "rdna2",
-                Backend::HipRdna3 => "rdna3",
-                Backend::HipRdna4 => "rdna4",
-                Backend::HipIgpu => "igpu",
-                _ => "",
-            };
-            if build.get("backend").and_then(Value::as_str) != Some("hip") || family != want {
-                return Err(Self::unpack_error(name, "it is not the HIP package for this card's family"));
-            }
-        }
         let version = build.get("version").and_then(Value::as_str).unwrap_or("").to_string();
         let src = build.get("src").and_then(Value::as_str).map(str::to_string);
         if version.is_empty() {
@@ -2890,6 +2905,17 @@ impl Updater {
             };
             for d in crate::polystrata::cuda_predecessor_files() {
                 link_or_copy(&cuda_from.join(d), &staging.join(d)).map_err(|e| Self::unpack_error(d, e))?;
+            }
+        }
+        // For a release with a pinned engine package, the target archive must be that exact pinned package and its
+        // executable must match the per-backend EXE_PINS (detect_engine); synthetic test releases keep their test pins.
+        if let Some(pin) = assets::poly_pinned_engine_for_release(&t.release_tag, t.backend, platform) {
+            let f = &t.files[ei];
+            if f.name != pin.name || f.size != pin.size || f.sha256.as_deref() != Some(pin.sha256) || f.trust != ChecksumTrust::Pinned {
+                return Err(Self::unpack_error(name, format!("the engine archive is not the pinned {} package of release {}", t.backend.label(), t.release_tag)));
+            }
+            if crate::polystrata::detect_engine(staging, t.backend).is_none() {
+                return Err(Self::unpack_error(name, "the engine executable or BUILD.json is not the pinned build for this backend"));
             }
         }
         // The engine archive has declared the paired release; verify and install the paired Control source from the
@@ -3114,6 +3140,302 @@ impl Updater {
             return Err("its control folder is not the terminal tree of its paired component".into());
         }
         Ok(())
+    }
+
+    /// Validates that a same-release PolyStrata build can be repaired in place: its manifest still matches its folder,
+    /// names this engine/version/backend and release, its recorded engine archive is the target release's engine
+    /// archive, and every target file has a trusted size/SHA-256. Returns the upstream record for the rewritten manifest.
+    fn verified_poly_repair_upstream(&self, current: &InstalledBuild, manifest: &crate::build_manifest::BuildManifest, t: &EngineTarget) -> std::result::Result<crate::build_manifest::Upstream, String> {
+        if t.engine != EngineId::Polystrata {
+            return Err(format!("{} is not a PolyStrata release.", t.engine.label()));
+        }
+        manifest.check_build(EngineId::Polystrata, &current.build.version)?;
+        if current.build.backend != t.backend {
+            return Err(format!(
+                "the installed build is PolyStrata {}, not the release's {} package.",
+                current.build.backend.label(),
+                t.backend.label()
+            ));
+        }
+        if manifest.upstream.repo != t.repo {
+            return Err(format!("its manifest records repository {}, not {}.", manifest.upstream.repo, t.repo));
+        }
+        if !manifest.upstream.trust.is_trusted() {
+            return Err("its recorded source is not a trusted source (its checksums did not come from GitHub itself or Plinth's pins).".into());
+        }
+        if !t.checksum_trust().is_trusted() {
+            return Err("this release's file checksums are not from a trusted source.".into());
+        }
+        for f in &t.files {
+            let valid_sha = f.sha256.as_deref().is_some_and(plinth_core::hash::is_valid_sha256);
+            if f.name.is_empty() || f.size == 0 || !f.trust.is_trusted() || !valid_sha {
+                return Err(format!(
+                    "the release does not give a complete trusted size and SHA-256 for {}.",
+                    if f.name.is_empty() { "a file" } else { f.name.as_str() }
+                ));
+            }
+        }
+        if manifest.upstream.release_tag != t.release_tag {
+            return Err(format!(
+                "its manifest records release {}, not {}; only the same release's Control pair is repaired in place.",
+                manifest.upstream.release_tag, t.release_tag
+            ));
+        }
+        let engine = t.files.first().ok_or_else(|| "the release lists no engine archive to compare with the installed build.".to_string())?;
+        let engine_sha = engine.sha256.as_deref().unwrap_or_default();
+        let recorded = manifest
+            .upstream
+            .assets
+            .iter()
+            .find(|a| a.name == engine.name)
+            .ok_or_else(|| format!("its manifest does not record the engine archive {} from a trusted release.", engine.name))?;
+        if recorded.size != engine.size || !recorded.sha256.eq_ignore_ascii_case(engine_sha) {
+            return Err(format!(
+                "the engine archive {} in the installed build's manifest differs from the target release {} (size or SHA-256).",
+                engine.name, t.release_tag
+            ));
+        }
+        Ok(t.upstream())
+    }
+
+    /// Same PolyStrata release already installed, but its recorded Control folder is missing, old (`461eeedf`), damaged
+    /// or another source. Install the release's paired Control from its verified archive (private generation when the
+    /// canonical component is not valid), verify its receipt/files, smoke-test the existing engine folder with the new
+    /// Control reference, then rewrite only the build records (`engine.json` Control path and install manifest) under
+    /// the destination lock.
+    /// The engine folder, the old Control folder and the previous build are kept; a failed repair leaves the old
+    /// records and Control untouched and removes only this repair's own private generation.
+    fn repair_poly_control(&self, current: &InstalledBuild, t: &EngineTarget, opts: &UpdateOptions, sink: &dyn Progress, t0: Instant) -> Result<UpdateReport> {
+        let fail = |f: OFail, log: Option<PathBuf>| self.failed_other(current, Some(t), f, t0, log);
+        if current.mode != InstallMode::Downloaded || !current.root.starts_with(self.lib.engines_dir(EngineId::Polystrata)) {
+            return Ok(fail(
+                OFail::new(
+                    "verify",
+                    Coded::new(Code::UpdateVerifyFailed).with("name", "control"),
+                    format!(
+                        "PolyStrata {} is not a Plinth-managed downloaded build, so Plinth cannot repair its Control pair in place; nothing was changed.",
+                        current.build.version
+                    ),
+                ),
+                None,
+            ));
+        }
+        let manifest = match crate::build_manifest::verify(&current.root) {
+            Ok(m) => m,
+            Err(why) => {
+                return Ok(fail(
+                    OFail::new(
+                        "verify",
+                        Coded::new(Code::UpdateVerifyFailed).with("name", "control"),
+                        format!("The installed PolyStrata {} build cannot be repaired in place: {why} Nothing was changed.", current.build.version),
+                    ),
+                    None,
+                ))
+            }
+        };
+        let repair_upstream = match self.verified_poly_repair_upstream(current, &manifest, t) {
+            Ok(upstream) => upstream,
+            Err(why) => {
+                return Ok(fail(
+                    OFail::new(
+                        "verify",
+                        Coded::new(Code::UpdateVerifyFailed).with("name", "control"),
+                        format!(
+                            "The installed PolyStrata {} build cannot be repaired from release {}: {why} Nothing was changed.",
+                            current.build.version, t.release_tag
+                        ),
+                    ),
+                    None,
+                ));
+            }
+        };
+        let Some(ci) = t.files.iter().position(|f| f.name.starts_with("polystrata-control-") && f.name.ends_with(".zip")) else {
+            return Ok(fail(
+                OFail::new("lookup", Coded::new(Code::UpdateLookupFailed).with("detail", "the release lists no control source".to_string()), "The PolyStrata release lists no paired Control source to repair the installed build with. Nothing was changed."),
+                None,
+            ));
+        };
+        let f = &t.files[ci];
+        let sha = f.sha256.clone().unwrap_or_default();
+        if f.trust != ChecksumTrust::Pinned || f.size == 0 || !plinth_core::hash::is_valid_sha256(&sha) {
+            return Ok(fail(
+                OFail::new("lookup", Coded::new(Code::UpdateLookupFailed).with("detail", "the control target has no pinned checksum".to_string()), "The PolyStrata release's Control source has no trusted pinned size and checksum to repair the installed build with. Nothing was changed."),
+                None,
+            ));
+        }
+        if f.size > opts.max_download_bytes {
+            return Err(Error::Unsupported(format!(
+                "Repairing the PolyStrata {} Control pair is a {} download, above the {} limit, so Plinth did not start it.",
+                current.build.version,
+                gb(f.size),
+                gb(opts.max_download_bytes)
+            )));
+        }
+        let log_dir = self.lib.root().join("updates").join(format!(
+            "{}-{}-control-repair",
+            crate::library::utc_compact(SystemTime::now()),
+            EngineId::Polystrata.as_str()
+        ));
+        std::fs::create_dir_all(&log_dir).at(&log_dir)?;
+        let budget = self.budget()?;
+        if let Some(b) = &budget {
+            if let Err(e) = b.check(&format!("repair PolyStrata {} Control pair", current.build.version), f.size) {
+                return Ok(fail(OFail::new("download", e.coded(), e.to_string()), Some(log_dir)));
+            }
+        }
+        let path = self.lib.downloads_dir().join(&f.name);
+        if sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        step(sink, "download", format!("{} ({}) [Control repair]", f.name, gb(f.size)));
+        match self.dl.download(&DownloadRequest { urls: self.gh.download_urls(&f.url), dest: path.clone(), expected_sha256: sha.clone(), expected_size: f.size }, sink) {
+            Ok(()) => {}
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(Error::HashMismatch { .. }) => {
+                let _ = std::fs::remove_file(&path);
+                return Ok(fail(
+                    OFail::new("download", Coded::new(Code::UpdateDownloadDamaged).with("name", f.name.clone()), format!("The downloaded file {} did not match the checksum (it was damaged or changed on the way), so it was thrown away.", f.name)),
+                    Some(log_dir),
+                ));
+            }
+            Err(e) => {
+                return Ok(fail(
+                    OFail::new("download", Coded::new(Code::UpdateDownloadFailed).with("name", f.name.clone()).with("detail", plain_error(&e)), format!("Downloading {} failed: {}", f.name, plain_error(&e))),
+                    Some(log_dir),
+                ))
+            }
+        }
+        step(sink, "verify", format!("checking {}", f.name));
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size != f.size || sha256_file(&path).unwrap_or_default() != sha {
+            let _ = std::fs::remove_file(&path);
+            return Ok(fail(
+                OFail::new("verify", Coded::new(Code::UpdateVerifyFailed).with("name", f.name.clone()), format!("The downloaded file {} failed the check against the checksum, so it was thrown away.", f.name)),
+                Some(log_dir),
+            ));
+        }
+        if sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let downloaded = size;
+        let _ = self.take_poly_control_created();
+        let ctl_terminal = match self.ensure_poly_control(t, ci, &path, budget.as_ref(), sink) {
+            Ok(dir) => dir,
+            Err(fail_msg) => {
+                let _guard = RemoveCreatedControlOnDrop(self.take_poly_control_created());
+                let _ = std::fs::remove_file(&path);
+                return Ok(fail(fail_msg, Some(log_dir)));
+            }
+        };
+        let mut control_guard = RemoveCreatedControlOnDrop(self.take_poly_control_created());
+        let mut updated = current.clone();
+        updated.components.insert("control_dir".into(), ctl_terminal.clone());
+        if let Err(why) = self.poly_control_reusable(&updated, t) {
+            let _ = std::fs::remove_file(&path);
+            return Ok(fail(
+                OFail::new("verify", Coded::new(Code::UpdateVerifyFailed).with("name", "control"), format!("The repaired PolyStrata {} Control pair did not verify: {why} Nothing was changed.", current.build.version)),
+                Some(log_dir),
+            ));
+        }
+        step(sink, "smoke_test", format!("starting PolyStrata {} with the repaired Control pair", current.build.version));
+        let mut smoke = self.smoke_other(&updated, t, &log_dir.join("smoke"));
+        force_smoke_failure(opts, &mut smoke);
+        if !smoke.passed {
+            let why = smoke.failure.clone().unwrap_or_else(|| "it did not pass".into());
+            let _ = std::fs::remove_file(&path);
+            return Ok(fail(
+                OFail { step: "smoke_test", message: format!("The repaired PolyStrata {} Control pair did not pass the start-up test. {why}", current.build.version), coded: Coded::new(Code::UpdateSmokeFailed).with("build", current.build.version.clone()).with("detail", why), smoke: Some(smoke) },
+                Some(log_dir),
+            ));
+        }
+        let _lock = match engine_build::lock_destination(&self.lib, EngineId::Polystrata, &active::dir_name(current)) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Ok(fail(
+                    OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build record could not be locked for the Control repair: {e}.")),
+                    Some(log_dir),
+                ));
+            }
+        };
+        let updates = [("control_dir", ctl_terminal.clone())];
+        let new_engine_json = match engine_build::rewritten_library_components(&current.root, self.lib.root(), &updates) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Ok(fail(
+                    OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build record could not point at the repaired Control source: {e}.")),
+                    Some(log_dir),
+                ));
+            }
+        };
+        let mut record_changes = BTreeMap::new();
+        record_changes.insert("engine.json".to_string(), Some(new_engine_json.clone()));
+        let manifest_bytes = match crate::build_manifest::render_with_changes(&current.root, EngineId::Polystrata, &manifest.version, repair_upstream, &record_changes) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Ok(fail(
+                    OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build manifest could not be rewritten after the Control repair: {e}.")),
+                    Some(log_dir),
+                ));
+            }
+        };
+        let changes = vec![
+            ("engine.json".to_string(), Some(new_engine_json)),
+            (crate::build_manifest::MANIFEST_FILE.to_string(), Some(manifest_bytes)),
+        ];
+        let interrupt_before = if opts.test_interrupt_repair_before_engine_json {
+            Some("engine.json")
+        } else if opts.test_interrupt_repair_before_manifest {
+            Some(crate::build_manifest::MANIFEST_FILE)
+        } else {
+            None
+        };
+        if let Err(e) = crate::build_manifest::commit_record_changes_until(&current.root, &changes, interrupt_before) {
+            let _ = std::fs::remove_file(&path);
+            return Ok(fail(
+                OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build records could not be rewritten after the Control repair: {e}.")),
+                Some(log_dir),
+            ));
+        }
+        // The build records now reference this verified Control; keep it even if recording capabilities fails.
+        control_guard.0 = None;
+        let rewritten = engine_build::installed_from(&current.root).unwrap_or_else(|| updated.clone());
+        let _ = crate::caps::record_build(&self.lib, &rewritten);
+        let _ = std::fs::remove_file(&path);
+        let derived = self.derived_after(current, &rewritten, t);
+        Ok(UpdateReport {
+            engine: EngineId::Polystrata,
+            outcome: UpdateOutcome::Updated,
+            from: Some(current.build.version.clone()),
+            to: Some(t.version.clone()),
+            backend: Some(current.build.backend),
+            active_version: Some(current.build.version.clone()),
+            previous_build: active::read(&self.lib, EngineId::Polystrata).and_then(|p| p.previous),
+            message: format!(
+                "PolyStrata {} was already on {} but its Control source did not match the release pair; Plinth installed the paired Control and updated the build's Control reference without replacing its engine folder. The old Control folder and previous build are kept.",
+                current.build.version, t.release_tag
+            ),
+            result: Coded::new(Code::UpdateUpdated)
+                .with("engine", "PolyStrata")
+                .with("from", current.build.version.clone())
+                .with("to", t.version.clone())
+                .with("with_model", false)
+                .with("removed", 0)
+                .with("reclaimed", 0u64)
+                .with("unverified", false),
+            failed_step: None,
+            smoke: Some(smoke),
+            downloaded_bytes: downloaded,
+            metadata_via: Some(t.metadata_via.clone()),
+            checksum_trust: Some(t.checksum_trust()),
+            pruned: vec![],
+            reclaimed_bytes: 0,
+            derived,
+            log_dir: Some(log_dir),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        })
     }
 
     /// A folder already holds the build this update would unpack, and it is not Plinth's own install of that release: it was put
@@ -4778,54 +5100,40 @@ mod tests {
     #[test]
     fn polystrata_falls_back_to_the_newest_release_that_has_this_platforms_package() {
         use crate::platform::HostPlatform;
-        let (name19, name18) = match HostPlatform::host() {
-            HostPlatform::Linux => (
-                "strata-poly-linux-x64-cuda13-1111111111111111.tar.gz",
-                "strata-poly-linux-x64-cuda13-2222222222222222.tar.gz",
-            ),
-            _ => (
-                "strata-poly-windows-x64-1111111111111111.zip",
-                "strata-poly-windows-x64-2222222222222222.zip",
-            ),
-        };
-        let sha19 = "19".repeat(32);
-        let sha18 = "18".repeat(32);
+        let pin = crate::assets::poly_pinned_engine_for_release(crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::host()).unwrap();
         let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
-        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
-        let older = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", name19, 100, &sha19)]);
-        let even_older = poly_release_json("v0.2.20-poly.18", vec![poly_asset_json("v0.2.20-poly.18", name18, 90, &sha18)]);
+        let latest = poly_release_json("v0.2.20-poly.21", vec![poly_asset_json("v0.2.20-poly.21", wrong, 10, &"20".repeat(32))]);
+        let older = poly_release_json(crate::assets::POLY_RELEASE, vec![poly_asset_json(crate::assets::POLY_RELEASE, pin.name, pin.size, pin.sha256)]);
+        let even_older = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", "strata-poly-windows-x64-1111111111111111.zip", 100, &"19".repeat(32))]);
         let list = serde_json::json!([latest.clone(), older, even_older]);
         let (addr, seen) = serve_poly_releases_fixture(latest, list, true);
         let (_t, u) = poly_updater_for_server(addr);
         let target = u.poly_target(true, Backend::Cuda13).unwrap();
-        assert_eq!((target.release_tag.as_str(), target.version.as_str()), ("v0.2.20-poly.19", "v0.2.20-poly.19"), "the newest matching release is used");
+        assert_eq!((target.release_tag.as_str(), target.version.as_str()), (crate::assets::POLY_RELEASE, crate::assets::POLY_RELEASE), "the newest matching pinned release is used");
         assert_eq!(target.backend, Backend::Cuda13, "the requested backend is kept");
         assert_eq!(target.files.len(), 2, "the engine and its paired Control source");
-        assert_eq!((target.files[0].name.as_str(), target.files[0].size), (name19, 100));
-        assert_eq!(target.files[0].sha256.as_deref(), Some(sha19.as_str()));
-        assert_eq!(target.files[0].trust, ChecksumTrust::GithubOfficial);
-        assert_eq!((target.files[1].name.as_str(), target.files[1].size, target.files[1].sha256.as_deref()), (crate::assets::POLY_CONTROL_HIP.name, crate::assets::POLY_CONTROL_HIP.size, Some(crate::assets::POLY_CONTROL_HIP.sha256)));
-        assert_eq!(target.files[1].trust, ChecksumTrust::Pinned, "the Control source is the poly.19 release's own pinned source");
+        assert_eq!((target.files[0].name.as_str(), target.files[0].size), (pin.name, pin.size));
+        assert_eq!(target.files[0].sha256.as_deref(), Some(pin.sha256));
+        assert_eq!(target.files[0].trust, ChecksumTrust::Pinned);
+        assert_eq!((target.files[1].name.as_str(), target.files[1].size, target.files[1].sha256.as_deref()), (crate::assets::POLY_CONTROL.name, crate::assets::POLY_CONTROL.size, Some(crate::assets::POLY_CONTROL.sha256)));
+        assert_eq!(target.files[1].trust, ChecksumTrust::Pinned, "the Control source is the poly.20 release's own pinned source");
         assert_eq!(target.origin, FetchOrigin::Network);
         assert!(seen.lock().unwrap().iter().any(|p| p.contains("/releases?")), "the earlier releases were asked");
-        assert!(target.note.as_deref().is_some_and(|n| n.contains("v0.2.20-poly.20") && n.contains("v0.2.20-poly.19")), "the fallback is stated, not silent: {:?}", target.note);
+        assert!(target.note.as_deref().is_some_and(|n| n.contains("v0.2.20-poly.21") && n.contains(crate::assets::POLY_RELEASE)), "the fallback is stated, not silent: {:?}", target.note);
     }
 
     #[test]
     fn polystrata_latest_with_its_package_is_used_without_asking_the_release_list() {
         use crate::platform::HostPlatform;
-        let name = match HostPlatform::host() {
-            HostPlatform::Linux => "strata-poly-linux-x64-cuda13-3333333333333333.tar.gz",
-            _ => "strata-poly-windows-x64-3333333333333333.zip",
-        };
-        let sha = "33".repeat(32);
-        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", name, 55, &sha)]);
+        let pin = crate::assets::poly_pinned_engine_for_release(crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::host()).unwrap();
+        let latest = poly_release_json(crate::assets::POLY_RELEASE, vec![poly_asset_json(crate::assets::POLY_RELEASE, pin.name, pin.size, pin.sha256)]);
         let (addr, seen) = serve_poly_releases_fixture(latest, serde_json::json!([]), false);
         let (_t, u) = poly_updater_for_server(addr);
         let target = u.poly_target(true, Backend::Cuda13).unwrap();
-        assert_eq!(target.release_tag, "v0.2.20-poly.20");
-        assert_eq!(target.files[0].name, name);
-        assert_eq!(target.files[0].sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(target.release_tag, crate::assets::POLY_RELEASE);
+        assert_eq!(target.files[0].name, pin.name);
+        assert_eq!(target.files[0].sha256.as_deref(), Some(pin.sha256));
+        assert_eq!(target.files[0].trust, ChecksumTrust::Pinned);
         assert_eq!(target.files.len(), 2);
         assert_eq!((target.files[1].name.as_str(), target.files[1].size, target.files[1].sha256.as_deref()), (crate::assets::POLY_CONTROL.name, crate::assets::POLY_CONTROL.size, Some(crate::assets::POLY_CONTROL.sha256)), "latest CUDA uses the poly.20 Control pair");
         assert_eq!(target.files[1].trust, ChecksumTrust::Pinned);
@@ -4835,20 +5143,22 @@ mod tests {
     #[test]
     fn polystrata_latest_with_a_package_but_no_pinned_control_falls_back_to_the_verified_pair() {
         use crate::platform::HostPlatform;
+        let pin = crate::assets::poly_pinned_engine_for_release(crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::host()).unwrap();
         let name = match HostPlatform::host() {
             HostPlatform::Linux => "strata-poly-linux-x64-cuda13-5555555555555555.tar.gz",
             _ => "strata-poly-windows-x64-5555555555555555.zip",
         };
         let latest = poly_release_json("v0.2.20-poly.21", vec![poly_asset_json("v0.2.20-poly.21", name, 55, &"55".repeat(32))]);
-        let older = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", name, 54, &"54".repeat(32))]);
+        let older = poly_release_json(crate::assets::POLY_RELEASE, vec![poly_asset_json(crate::assets::POLY_RELEASE, pin.name, pin.size, pin.sha256)]);
         let list = serde_json::json!([latest.clone(), older]);
         let (addr, seen) = serve_poly_releases_fixture(latest, list, true);
         let (_t, u) = poly_updater_for_server(addr);
         let target = u.poly_target(true, Backend::Cuda13).unwrap();
-        assert_eq!((target.release_tag.as_str(), target.backend), ("v0.2.20-poly.20", Backend::Cuda13), "an unpinned newest release is not paired with another release's Control");
+        assert_eq!((target.release_tag.as_str(), target.backend), (crate::assets::POLY_RELEASE, Backend::Cuda13), "an unpinned newest release is not paired with another release's Control");
+        assert_eq!((target.files[0].name.as_str(), target.files[0].sha256.as_deref()), (pin.name, Some(pin.sha256)));
         assert_eq!((target.files[1].name.as_str(), target.files[1].sha256.as_deref()), (crate::assets::POLY_CONTROL.name, Some(crate::assets::POLY_CONTROL.sha256)), "the fallback carries the verified pair's own Control");
         assert_eq!(target.files[1].trust, ChecksumTrust::Pinned);
-        assert!(target.note.as_deref().is_some_and(|n| n.contains("v0.2.20-poly.21") && n.contains("no verified Control") && n.contains("v0.2.20-poly.20")), "{:?}", target.note);
+        assert!(target.note.as_deref().is_some_and(|n| n.contains("v0.2.20-poly.21") && n.contains("no verified") && n.contains(crate::assets::POLY_RELEASE)), "{:?}", target.note);
         assert!(seen.lock().unwrap().iter().any(|p| p.contains("/releases?")), "the earlier releases were asked");
     }
 
@@ -4927,31 +5237,27 @@ mod tests {
     #[test]
     fn polystrata_stale_cached_list_with_the_fallback_package_keeps_the_stale_and_fallback_notes() {
         use crate::platform::HostPlatform;
-        let name = match HostPlatform::host() {
-            HostPlatform::Linux => "strata-poly-linux-x64-cuda13-4444444444444444.tar.gz",
-            _ => "strata-poly-windows-x64-4444444444444444.zip",
-        };
-        let sha = "44".repeat(32);
+        let pin = crate::assets::poly_pinned_engine_for_release(crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::host()).unwrap();
         let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
-        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
-        let older = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", name, 100, &sha)]);
+        let latest = poly_release_json("v0.2.20-poly.21", vec![poly_asset_json("v0.2.20-poly.21", wrong, 10, &"20".repeat(32))]);
+        let older = poly_release_json(crate::assets::POLY_RELEASE, vec![poly_asset_json(crate::assets::POLY_RELEASE, pin.name, pin.size, pin.sha256)]);
         let list = serde_json::json!([latest.clone(), older]);
         let (addr, _seen, fail_list) = serve_poly_releases_fixture_switching(latest, list);
         let (_t, u) = poly_updater_for_server(addr);
         // First, a fresh list with a matching fallback package: the target is offered with the usual fallback note.
         let fresh = u.poly_target(false, Backend::Cuda13).unwrap();
-        assert_eq!(fresh.release_tag, "v0.2.20-poly.19");
+        assert_eq!(fresh.release_tag, crate::assets::POLY_RELEASE);
         assert_eq!(fresh.origin, FetchOrigin::Network);
-        assert!(fresh.note.as_deref().is_some_and(|n| n.contains("Plinth uses v0.2.20-poly.19")));
+        assert!(fresh.note.as_deref().is_some_and(|n| n.contains("Plinth uses v0.2.20-poly.20")));
         // Then the list request fails: the saved list still has the matching package, so the same fallback is offered, with
         // both the stale-cache note and the fallback sentence kept.
         fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
         let target = u.poly_target(true, Backend::Cuda13).unwrap();
-        assert_eq!((target.release_tag.as_str(), target.files[0].name.as_str(), target.files[0].sha256.as_deref()), ("v0.2.20-poly.19", name, Some(sha.as_str())));
+        assert_eq!((target.release_tag.as_str(), target.files[0].name.as_str(), target.files[0].sha256.as_deref()), (crate::assets::POLY_RELEASE, pin.name, Some(pin.sha256)));
         assert_eq!(target.origin, FetchOrigin::StaleCache);
         let note = target.note.as_deref().unwrap_or("");
         assert!(note.contains("older saved answer") && note.contains("HTTP 500"), "the stale note is kept: {note}");
-        assert!(note.contains("v0.2.20-poly.20") && note.contains("Plinth uses v0.2.20-poly.19"), "the fallback note is kept: {note}");
+        assert!(note.contains("v0.2.20-poly.21") && note.contains("Plinth uses v0.2.20-poly.20"), "the fallback note is kept: {note}");
     }
 
     #[test]
@@ -5405,16 +5711,36 @@ mod tests {
         TargetFile { name: asset.name.into(), url: asset.url.into(), size: asset.size, sha256: Some(asset.sha256.into()), trust: ChecksumTrust::Pinned }
     }
 
-    fn poly_engine_zip() -> Vec<u8> {
+    fn poly_engine_zip_with_build(build: &serde_json::Value) -> Vec<u8> {
         use std::io::Write;
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default();
         w.start_file(crate::platform::exe_file("strata-poly"), opts).unwrap();
         w.write_all(b"exe").unwrap();
         w.start_file("BUILD.json", opts).unwrap();
-        let build = serde_json::json!({"version": "0.1.66", "src": crate::assets::POLY_CONTROL_COMMIT, "backend": "hip", "family": "rdna3", "polystrata": POLY_FIXTURE_RELEASE});
-        w.write_all(serde_json::to_vec(&build).unwrap().as_slice()).unwrap();
+        w.write_all(serde_json::to_vec(build).unwrap().as_slice()).unwrap();
         w.finish().unwrap().into_inner()
+    }
+
+    fn poly_engine_build() -> serde_json::Value {
+        // Real upstream poly.19 Windows HIP BUILD.json shape: no `polystrata` field, `release-hip` source,
+        // platform/version/src, and no CUDA fields.
+        serde_json::json!({
+            "source": "release-hip",
+            "backend": "hip",
+            "platform": "windows-x64",
+            "family": "rdna3",
+            "version": "0.1.66",
+            "src": "3232ad0b3c8f8aaf",
+            "vision": "none",
+            "lib_dirs": ["rocm/bin"],
+            "rocm": "10.2.0a20260930",
+            "portable": true
+        })
+    }
+
+    fn poly_engine_zip() -> Vec<u8> {
+        poly_engine_zip_with_build(&poly_engine_build())
     }
 
     fn poly_update_paths(dir: &Path) -> Vec<PathBuf> {
@@ -6017,6 +6343,42 @@ mod tests {
         assert_eq!(snapshot_tree(&canonical), tampered, "the tampered canonical folder is never overwritten or deleted");
     }
 
+    /// A HIP engine archive missing the pinned poly.19 release identity (wrong src commit, family, backend, platform,
+    /// version, or a wrong declared release) is refused before any Control component is published.
+    #[test]
+    fn a_hip_engine_archive_that_is_not_the_pinned_poly19_shape_is_refused() {
+        let (t, u) = strata_updater();
+        let old = poly_control_folder(&u.lib.root().join("components").join("polystrata-control-461eeedf"));
+        receipt(&old, &[old_461_poly_control()]);
+        let before = snapshot_tree(&old);
+        let python = u.lib.root().join("components").join("strata-control-0.1.77");
+        let current = poly_current(&u.lib, &old.join("PolyStrata-461eeedf").join("terminal"), &python);
+        let mut target = poly_target();
+        target.release_tag = crate::assets::POLY_RELEASE_HIP.into();
+        target.version = crate::assets::POLY_RELEASE_HIP.into();
+        for (what, key, value) in [
+            ("wrong src commit", "src", serde_json::json!("deadbeefdeadbeef")),
+            ("wrong family", "family", serde_json::json!("rdna2")),
+            ("wrong backend", "backend", serde_json::json!("cuda")),
+            ("wrong platform", "platform", serde_json::json!("linux-x64")),
+            ("wrong version", "version", serde_json::json!("0.1.67")),
+            ("wrong declared release", "polystrata", serde_json::json!("v0.2.20-poly.20")),
+        ] {
+            let mut build = poly_engine_build();
+            build[key] = value;
+            let engine = t.path().join(format!("engine-{}.zip", what.replace(' ', "-")));
+            std::fs::write(&engine, poly_engine_zip_with_build(&build)).unwrap();
+            let control = t.path().join(format!("control-{}.zip", what.replace(' ', "-")));
+            std::fs::write(&control, poly_fixture_control().1).unwrap();
+            let staging = t.path().join(format!("staging-{}", what.replace(' ', "-")));
+            std::fs::create_dir_all(&staging).unwrap();
+            let e = match u.assemble_poly(&current, &target, &[engine, control], &staging, None, &crate::adapter::NoProgress) { Err(e) => e, Ok(_) => panic!("{what} must be refused") };
+            assert!(e.message.contains("pair") || e.message.contains("BUILD.json") || e.message.contains("HIP") || e.message.contains("pinned"), "{what}: {}", e.message);
+            assert_eq!(snapshot_tree(&old), before, "{what}: old Control untouched");
+            assert!(fixture_control_dirs(&u.lib).is_empty(), "{what}: no Control component is published for a wrong engine");
+        }
+    }
+
     /// A missing, damaged, mismatched or wrong-release Control target fails before the new build is written, leaving the
     /// old build and every old Control folder untouched and no partial component behind.
     #[test]
@@ -6110,7 +6472,7 @@ mod tests {
             w.start_file(crate::platform::exe_file("strata-poly"), opts).unwrap();
             w.write_all(b"exe").unwrap();
             w.start_file("BUILD.json", opts).unwrap();
-            let build = serde_json::json!({"version": "0.1.66", "src": "abc", "backend": "hip", "family": "rdna3", "polystrata": crate::assets::POLY_RELEASE});
+            let build = serde_json::json!({"source": "release-hip", "version": "0.1.66", "platform": "windows-x64", "src": crate::assets::POLY_ENGINE_SRC, "backend": "hip", "family": "rdna3"});
             w.write_all(serde_json::to_vec(&build).unwrap().as_slice()).unwrap();
             w.finish().unwrap();
             let paths = poly_update_paths(t.path());

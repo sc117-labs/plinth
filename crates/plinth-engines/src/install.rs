@@ -1611,9 +1611,9 @@ pub fn install_polystrata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBu
             let build_json: serde_json::Value = std::fs::read(staging.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| {
                 Error::Unsupported("The downloaded PolyStrata engine has no usable BUILD.json; it was not installed.".into())
             })?;
-            if build_json.get("polystrata").and_then(|v| v.as_str()) != Some(release) {
+            if let Some(why) = crate::polystrata::poly_build_release_problem(&build_json, release, backend, platform) {
                 return Err(Error::Unsupported(format!(
-                    "The downloaded PolyStrata {} engine does not declare the paired release {release} in BUILD.json; it was not installed.",
+                    "The downloaded PolyStrata {} engine does not match the pinned release pair {release}: {why}; it was not installed.",
                     backend.label()
                 )));
             }
@@ -2293,6 +2293,37 @@ mod tests {
         assert_eq!(restored, dir);
         assert!(component_ready(&lib, Component::PolyControl));
         assert_eq!(std::fs::read(&tokenizer).unwrap(), b"# tokenizer\n");
+    }
+
+    /// Fresh-install validation accepts the real poly.19 Windows HIP `BUILD.json` shape (no `polystrata` field) and
+    /// rejects wrong release, source, family or platform.
+    #[test]
+    fn the_fresh_install_accepts_real_poly19_hip_build_json_without_polystrata() {
+        let hip = serde_json::json!({
+            "archs": ["gfx1100", "gfx1101", "gfx1102", "gfx1151"],
+            "backend": "hip",
+            "family": "rdna3",
+            "hipblaslt_version": 100500,
+            "lib_dirs": ["rocm/bin"],
+            "platform": "windows-x64",
+            "portable": true,
+            "rocm": "10.2.0a20260930",
+            "source": "release-hip",
+            "src": "3232ad0b3c8f8aaf",
+            "version": "0.1.66",
+            "vision": "none"
+        });
+        assert_eq!(crate::polystrata::poly_build_release_problem(&hip, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows), None);
+        let mut wrong = hip.clone();
+        wrong["family"] = serde_json::json!("rdna2");
+        assert!(crate::polystrata::poly_build_release_problem(&wrong, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows).is_some());
+        let mut wrong = hip.clone();
+        wrong["src"] = serde_json::json!("0000000000000000");
+        assert!(crate::polystrata::poly_build_release_problem(&wrong, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows).is_some());
+        let mut wrong = hip.clone();
+        wrong["platform"] = serde_json::json!("linux-x64");
+        assert!(crate::polystrata::poly_build_release_problem(&wrong, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows).is_some());
+        assert!(crate::polystrata::poly_build_release_problem(&hip, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Linux).is_some(), "a Windows HIP package is never paired on Linux");
     }
 
     #[test]

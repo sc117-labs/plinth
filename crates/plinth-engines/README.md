@@ -846,10 +846,18 @@ verifies both size/SHA-256 and the Control's archive root and receipt, records e
 Control file's size/SHA-256 in the component receipt, and reuses an existing canonical component
 (`polystrata-control-6d1d4bc6` or `polystrata-control-9a018224`) only while those file digests
 still match; otherwise it publishes a private `-g...` generation for this update and never
-overwrites or deletes the old folder. The new build records that Control tree. Old builds and their
-old Control folders (including `461eeedf` and the legacy `df2c3ff3` name) are never moved, rewritten
-or deleted, so rollback keeps working, and a failed update removes only its own private Control
-generation. A release without
+overwrites or deletes the old folder. The new build records that Control tree. The Windows HIP
+poly.19 `BUILD.json` has no `polystrata` field (the CUDA poly.20 one does): a pinned engine is
+validated by its exact archive size/SHA-256 and per-family `strata-poly.exe` pin plus
+`source`/`backend`/`family`/`platform`/`version`/`src` (`release-hip`, `hip`, card family,
+`windows-x64`, `0.1.66`, `3232ad0b3c8f8aaf`); CUDA also requires `polystrata == release` and
+`cc56147e82546a39`. If the engine is already on the target release but its recorded Control is old
+(`461eeedf`), missing or damaged, the check reports a Control repair and the update installs the
+paired Control into a private generation, smoke-tests it and rewrites only the build's Control
+reference and manifest under the destination lock (no engine replacement; old Control folders and
+the previous build stay). Old builds and their old Control folders (including `461eeedf` and the
+legacy `df2c3ff3` name) are never moved, rewritten or deleted, so rollback keeps working, and a
+failed update or repair removes only its own private Control generation. A release without
 a pinned Control pair is never offered, and the update keeps #842's fallback: the newest release
 without this card's package falls back to the newest release that ships it with its own pinned pair
 (for example poly.20 has no Windows HIP, so HIP falls back to poly.19). The old converted tokenizer

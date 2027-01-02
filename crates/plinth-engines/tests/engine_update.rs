@@ -69,7 +69,10 @@ fn engine_exe() -> Vec<u8> {
 }
 
 fn poly_zip(label: &str, src: &str) -> (String, Vec<u8>) {
-    let build = format!(r#"{{"version": "0.1.66", "cuda": "13.0", "src": "{src}", "polystrata": "{label}"}}"#);
+    let platform = if cfg!(target_os = "linux") { "linux-x64" } else { "windows-x64" };
+    let build = format!(
+        r#"{{"source": "release", "version": "0.1.66", "platform": "{platform}", "cuda": "13.0", "src": "{src}", "polystrata": "{label}"}}"#
+    );
     (
         format!("strata-poly-windows-x64-{src}.zip"),
         zip_of(&[("strata-poly.exe", engine_exe()), ("strata-vision.exe", engine_exe()), ("BUILD.json", build.into_bytes()), ("version.txt", label.as_bytes().to_vec())]),
@@ -77,6 +80,16 @@ fn poly_zip(label: &str, src: &str) -> (String, Vec<u8>) {
 }
 
 const POLY_FIXTURE_CONTROL_COMMIT: &str = "2b4f42c548a8bd87aaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn poly_hip_zip(_label: &str, src: &str) -> (String, Vec<u8>) {
+    let build = format!(
+        r#"{{"source":"release-hip","backend":"hip","platform":"windows-x64","family":"rdna3","version":"0.1.66","src":"{src}","vision":"none","lib_dirs":["rocm/bin"],"rocm":"10.2.0a20260930","portable":true}}"#
+    );
+    (
+        format!("strata-poly-windows-x64-hip-rdna3-{src}.zip"),
+        zip_of(&[("strata-poly.exe", engine_exe()), ("strata-vision.exe", engine_exe()), ("BUILD.json", build.into_bytes())]),
+    )
+}
 
 fn poly_control_fixture() -> (String, Vec<u8>) {
     let root = format!("PolyStrata-{POLY_FIXTURE_CONTROL_COMMIT}/terminal");
@@ -1058,6 +1071,255 @@ fn a_failed_update_never_removes_an_existing_canonical_control_component() {
     assert_eq!(tree_files(&canonical), before, "the canonical Control component is reused read-only and survives the failed update");
     assert!(fixture_control_generation_components(&lib).is_empty(), "no private generation is left by the failed update");
     assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66");
+}
+
+fn install_old_461_control(lib: &Library) -> (PathBuf, PathBuf, Vec<(String, Vec<u8>)>) {
+    let old = lib.root().join("components").join("polystrata-control-461eeedf");
+    let old_terminal = old.join("PolyStrata-461eeedf").join("terminal");
+    std::fs::create_dir_all(old_terminal.join("serve")).unwrap();
+    std::fs::create_dir_all(old_terminal.join("tools")).unwrap();
+    std::fs::write(old_terminal.join("serve").join("server.py"), "# serves strata-poly old\n").unwrap();
+    std::fs::write(old_terminal.join("tools").join("strata_tokenizer.py"), "# old tokenizer\n").unwrap();
+    let old_receipt = serde_json::json!({"component": "polystrata-control-461eeedf", "assets": [{"name": old_461_control().name, "size": old_461_control().size, "sha256": old_461_control().sha256}], "installed_at": "2026-01-01T00:00:00Z"});
+    std::fs::write(old.join("component.json"), serde_json::to_vec_pretty(&old_receipt).unwrap()).unwrap();
+    let before = tree_files(&old);
+    (old, old_terminal, before)
+}
+
+fn assert_control_bound_to_fixture_pair(lib: &Library, ctl: &Path) {
+    assert_fixture_control_generation(lib, ctl);
+    let comp = ctl.parent().unwrap().parent().unwrap();
+    let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(comp.join("component.json")).unwrap()).unwrap();
+    let (name, bytes) = poly_control_fixture();
+    assert_eq!(receipt["assets"], serde_json::json!([{"name": name, "size": bytes.len(), "sha256": sha(&bytes)}]), "the repaired control receipt names the release's pinned Control archive");
+    assert!(receipt.get("files").and_then(|f| f.as_array()).is_some_and(|f| !f.is_empty()), "the repaired control receipt records file digests");
+    assert_eq!(std::fs::read(ctl.join("tools").join("strata_tokenizer.py")).unwrap(), b"# tokenizer llama4\n");
+}
+
+struct SameReleaseCudaState {
+    u: Updater,
+    build_dir: PathBuf,
+    old: PathBuf,
+    old_terminal: PathBuf,
+    old_before: Vec<(String, Vec<u8>)>,
+    first_gens: Vec<(PathBuf, Vec<(String, Vec<u8>)>)>,
+    engine_files: Vec<(String, Vec<u8>)>,
+}
+
+fn prepare_same_release_cuda(lib: &Library, fake: &Fake) -> SameReleaseCudaState {
+    publish_poly(fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
+    let u = fake.updater(lib);
+    let first = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(first.outcome, UpdateOutcome::Updated, "{}: {:?}", first.message, first.failed_step);
+    let build_dir = lib.build_dir(EngineId::Polystrata, "0.1.66+2b4f42c5-cuda13");
+    let paired = engine_build::installed_from(&build_dir).unwrap();
+    let manifest = plinth_engines::build_manifest::verify(&build_dir).unwrap();
+    let engine_asset = manifest.upstream.assets.iter().find(|a| !a.name.starts_with("polystrata-control-")).unwrap().clone();
+    let trust = manifest.upstream.trust;
+    let first_gens: Vec<(PathBuf, Vec<(String, Vec<u8>)>)> = fixture_control_generation_components(lib).into_iter().map(|p| { let t = tree_files(&p); (p, t) }).collect();
+    let engine_files: Vec<(String, Vec<u8>)> = tree_files(&build_dir).into_iter().filter(|(p, _)| p == "strata-poly.exe" || p == "strata-vision.exe" || p.ends_with(".dll") || p == "version.txt").collect();
+    let (old, old_terminal, old_before) = install_old_461_control(lib);
+    // Make this same-release build reference the old 461eeedf Control and rewrite its manifest the way the old updater
+    // did (engine archive recorded, Control not yet part of the pair).
+    let ej = build_dir.join("engine.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&ej).unwrap()).unwrap();
+    let rel = old_terminal.strip_prefix(&lib.root()).unwrap().to_string_lossy().replace('\\', "/");
+    record["components"]["control_dir"] = serde_json::json!(format!("lib:{rel}"));
+    std::fs::write(&ej, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    plinth_engines::build_manifest::write(
+        &build_dir,
+        EngineId::Polystrata,
+        &paired.build.version,
+        plinth_engines::build_manifest::Upstream::new("simplexai-labs/PolyStrata", "v0.2.20-poly.13", vec![engine_asset], trust),
+    )
+    .unwrap();
+    let current = engine_build::installed_from(&build_dir).unwrap();
+    assert_eq!(current.components.get("control_dir"), Some(&old_terminal), "the fixture is the old 461eeedf state");
+    SameReleaseCudaState { u, build_dir, old, old_terminal, old_before, first_gens, engine_files }
+}
+
+/// Exact issue #854 state: the engine is already on the target release (manifest/update record says poly.13) but its
+/// Control folder is the old 461eeedf source. Check must offer the paired Control repair, update must perform it in place
+/// without replacing the engine folder or deleting old builds/Control, and the next check/update must be AlreadyLatest.
+#[test]
+fn a_same_release_cuda_build_with_old_461eeedf_control_is_repaired_instead_of_already_latest() {
+    let (_t, lib, fake) = setup();
+    let SameReleaseCudaState { u, build_dir, old, old_terminal, old_before, first_gens, engine_files } = prepare_same_release_cuda(&lib, &fake);
+
+    let check = u.check(EngineId::Polystrata, true);
+    assert!(check.update_available, "the same-release old-Control state is offered a repair: {check:?}");
+    assert!(check.control_repair, "the check marks it as a Control repair: {check:?}");
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(rep.active_version.as_deref(), Some("0.1.66+2b4f42c5"));
+    assert!(rep.smoke.as_ref().is_some_and(|s| s.passed));
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+    let repaired = engine_build::installed_from(&build_dir).unwrap();
+    let new_ctl = repaired.components.get("control_dir").expect("the repaired build records the new Control tree");
+    assert_ne!(new_ctl, &old_terminal);
+    assert_control_bound_to_fixture_pair(&lib, new_ctl);
+    assert_eq!(tree_files(&old), old_before, "the old 461eeedf Control folder is untouched and kept");
+    for (p, tree) in &first_gens {
+        assert_eq!(tree_files(p), *tree, "the earlier private generation is kept untouched");
+    }
+    for (name, bytes) in &engine_files {
+        assert_eq!(&std::fs::read(build_dir.join(name)).unwrap(), bytes, "the engine folder is not replaced");
+    }
+    let rewritten = plinth_engines::build_manifest::verify(&build_dir).unwrap();
+    assert!(rewritten.upstream.assets.iter().any(|a| a.name.starts_with("polystrata-control-")), "the manifest records the paired Control archive");
+    assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").join("strata-poly.exe").is_file(), "the previous build is kept");
+    let check = u.check(EngineId::Polystrata, true);
+    assert!(!check.update_available && !check.control_repair, "the repaired build is up to date: {check:?}");
+    let again = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+    let back = u.rollback(EngineId::Polystrata, false).unwrap();
+    assert_eq!(back.to, "0.1.66", "rollback to the previous build still works");
+    assert_eq!(tree_files(&old), old_before);
+}
+
+/// A missing old Control in the exact same-release state enters the repair too; a failed repair (smoke test) leaves the
+/// build records, the missing old Control state and every other Control generation untouched (only its own fresh
+/// private generation is removed), and a retry can still repair.
+#[test]
+fn a_failed_same_release_control_repair_cleans_only_its_own_generation_and_keeps_the_records() {
+    let (_t, lib, fake) = setup();
+    let SameReleaseCudaState { u, build_dir, old, old_terminal, first_gens, .. } = prepare_same_release_cuda(&lib, &fake);
+    std::fs::remove_dir_all(&old).unwrap();
+    assert!(!old.exists());
+    let engine_json_before = std::fs::read(build_dir.join("engine.json")).unwrap();
+    let manifest_before = std::fs::read(build_dir.join(plinth_engines::build_manifest::MANIFEST_FILE)).unwrap();
+    let first_gen_paths: Vec<PathBuf> = first_gens.iter().map(|(p, _)| p.clone()).collect();
+    let check = u.check(EngineId::Polystrata, true);
+    assert!(check.update_available && check.control_repair, "a missing same-release Control enters repair: {check:?}");
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions { test_fail_smoke: true, ..Default::default() }, &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(rep.failed_step.as_deref(), Some("smoke_test"));
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+    let build = engine_build::installed_from(&build_dir).unwrap();
+    assert_eq!(build.components.get("control_dir"), Some(&old_terminal), "the failed repair leaves the old Control reference alone");
+    assert_eq!(std::fs::read(build_dir.join("engine.json")).unwrap(), engine_json_before);
+    assert_eq!(std::fs::read(build_dir.join(plinth_engines::build_manifest::MANIFEST_FILE)).unwrap(), manifest_before);
+    assert_eq!(fixture_control_generation_components(&lib), first_gen_paths, "only the failed repair's own new generation is removed");
+    for (p, tree) in &first_gens {
+        assert_eq!(tree_files(p), *tree, "other Control generations stay untouched");
+    }
+    let check = u.check(EngineId::Polystrata, true);
+    assert!(check.update_available && check.control_repair, "the failed repair is still offered on retry: {check:?}");
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "retry repairs: {}: {:?}", rep.message, rep.failed_step);
+    let build = engine_build::installed_from(&build_dir).unwrap();
+    let new_ctl = build.components.get("control_dir").expect("the repaired Control tree");
+    assert_ne!(new_ctl, &old_terminal);
+    assert_control_bound_to_fixture_pair(&lib, new_ctl);
+}
+
+/// Same repair path for a Windows HIP build already on the poly.19 target release with old 461eeedf Control.
+#[test]
+fn a_same_release_hip_build_with_old_461eeedf_control_is_repaired_instead_of_already_latest() {
+    if !cfg!(windows) {
+        return;
+    }
+    let (_t, lib, fake) = setup();
+    let tag = "v0.2.20-poly.13";
+    let src = "2b4f42c548a8bd87";
+    let (hip_name, hip_bytes) = poly_hip_zip(tag, src);
+    fake.publish(POLY, tag, vec![(hip_name.clone(), hip_bytes.clone()), poly_control_fixture()]);
+    let (old, old_terminal, old_before) = install_old_461_control(&lib);
+    let build_dir = lib.build_dir(EngineId::Polystrata, "0.1.66+2b4f42c5-hip_rdna3");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    for n in ["strata-poly.exe", "strata-vision.exe"] {
+        std::fs::write(build_dir.join(n), engine_exe()).unwrap();
+    }
+    std::fs::write(
+        build_dir.join("BUILD.json"),
+        format!(r#"{{"source":"release-hip","backend":"hip","platform":"windows-x64","family":"rdna3","version":"0.1.66","src":"{src}","vision":"none","lib_dirs":["rocm/bin"],"rocm":"10.2.0a20260930","portable":true}}"#),
+    )
+    .unwrap();
+    let python = lib.root().join("components").join("strata-control-0.1.77").join("python").join("python.exe");
+    let rel = |p: &Path| p.strip_prefix(lib.root()).unwrap().to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        build_dir.join("engine.json"),
+        serde_json::json!({
+            "engine": "polystrata", "version": "0.1.66+2b4f42c5", "backend": "hip_rdna3", "commit": null, "mode": "downloaded",
+            "server_exe": "strata-poly.exe", "bin_dir": "", "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z", "manifest": true,
+            "components": {"python": format!("lib:{}", rel(&python)), "control_dir": format!("lib:{}", rel(&old_terminal))}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let asset = plinth_engines::build_manifest::UpstreamAsset { name: hip_name, size: hip_bytes.len() as u64, sha256: sha(&hip_bytes) };
+    plinth_engines::build_manifest::write(
+        &build_dir,
+        EngineId::Polystrata,
+        "0.1.66+2b4f42c5",
+        plinth_engines::build_manifest::Upstream::new("simplexai-labs/PolyStrata", tag, vec![asset], ChecksumTrust::GithubOfficial),
+    )
+    .unwrap();
+    plinth_engines::active::write(&lib, EngineId::Polystrata, "0.1.66+2b4f42c5-hip_rdna3", Some("0.1.66-cuda13"), "test").unwrap();
+    let current = engine_build::installed_from(&build_dir).unwrap();
+    assert_eq!(current.build.backend, Backend::HipRdna3);
+    assert_eq!(current.components.get("control_dir"), Some(&old_terminal));
+    let u = fake.updater(&lib);
+    let check = u.check(EngineId::Polystrata, true);
+    assert!(check.update_available && check.control_repair, "a same-release HIP old-Control build is offered repair: {check:?}");
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert!(rep.smoke.as_ref().is_some_and(|s| s.passed));
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+    let repaired = engine_build::installed_from(&build_dir).unwrap();
+    let new_ctl = repaired.components.get("control_dir").expect("the repaired HIP build records the new Control tree");
+    assert_ne!(new_ctl, &old_terminal);
+    assert_control_bound_to_fixture_pair(&lib, new_ctl);
+    assert_eq!(tree_files(&old), old_before, "the old 461eeedf Control folder is untouched and kept");
+    assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").join("strata-poly.exe").is_file());
+    let check = u.check(EngineId::Polystrata, true);
+    assert!(!check.update_available && !check.control_repair, "the repaired HIP build is up to date: {check:?}");
+    let again = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+}
+
+/// A normal Windows HIP update from an older build accepts the real poly.19 HIP BUILD.json shape without a `polystrata`
+/// field; the old `f34b91e1` code rejected every real HIP package here.
+#[test]
+fn a_hip_polystrata_update_accepts_real_hip_build_json_without_polystrata() {
+    if !cfg!(windows) {
+        return;
+    }
+    let (_t, lib, fake) = setup();
+    let tag = "v0.2.20-poly.13";
+    let src = "2b4f42c548a8bd87";
+    let (hip_name, hip_bytes) = poly_hip_zip(tag, src);
+    fake.publish(POLY, tag, vec![(hip_name, hip_bytes), poly_control_fixture()]);
+    let (old_control, old_terminal, old_before) = install_old_461_control(&lib);
+    let old_dir = lib.build_dir(EngineId::Polystrata, "0.1.65-hip_rdna3");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    for n in ["strata-poly.exe", "strata-vision.exe"] {
+        std::fs::write(old_dir.join(n), engine_exe()).unwrap();
+    }
+    let python = lib.root().join("components").join("strata-control-0.1.77").join("python").join("python.exe");
+    let rel = |p: &Path| p.strip_prefix(lib.root()).unwrap().to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        old_dir.join("engine.json"),
+        serde_json::json!({
+            "engine": "polystrata", "version": "0.1.65", "backend": "hip_rdna3", "commit": null, "mode": "downloaded",
+            "server_exe": "strata-poly.exe", "bin_dir": "", "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z",
+            "components": {"python": format!("lib:{}", rel(&python)), "control_dir": format!("lib:{}", rel(&old_terminal))}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    plinth_engines::active::write(&lib, EngineId::Polystrata, "0.1.65-hip_rdna3", Some("0.1.66-cuda13"), "test").unwrap();
+    let u = fake.updater(&lib);
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "a real poly.19 HIP BUILD.json without polystrata must update: {}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+    let new_dir = lib.build_dir(EngineId::Polystrata, "0.1.66+2b4f42c5-hip_rdna3");
+    let build = engine_build::installed_from(&new_dir).expect("the updated HIP build");
+    assert_eq!(build.build.backend, Backend::HipRdna3);
+    let ctl = build.components.get("control_dir").expect("paired HIP Control");
+    assert_control_bound_to_fixture_pair(&lib, ctl);
+    assert_eq!(tree_files(&old_control), old_before, "old Control untouched");
+    assert!(old_dir.join("strata-poly.exe").is_file(), "old build kept");
 }
 
 // ---- Basalt ---------------------------------------------------------------------------------------

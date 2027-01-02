@@ -241,6 +241,21 @@ pub const STRATA_MAKE_PROFILE: Asset = Asset {
 pub const POLY_RELEASE: &str = "v0.2.20-poly.20";
 pub const POLY_RELEASE_HIP: &str = "v0.2.20-poly.19";
 
+/// The `src` build identity inside the pinned engine archives of each release
+/// (`BUILD.json.src`): poly.20 CUDA/Windows and Linux use `cc56147e82546a39`;
+/// the poly.19 Windows HIP packages use `3232ad0b3c8f8aaf` (and carry no
+/// `polystrata` release field, unlike the CUDA packages).
+pub const POLY_ENGINE_SRC: &str = "cc56147e82546a39";
+pub const POLY_ENGINE_HIP_SRC: &str = "3232ad0b3c8f8aaf";
+
+pub fn poly_engine_src_for_release(tag: &str) -> Option<&'static str> {
+    match tag {
+        POLY_RELEASE => Some(POLY_ENGINE_SRC),
+        POLY_RELEASE_HIP => Some(POLY_ENGINE_HIP_SRC),
+        _ => None,
+    }
+}
+
 /// Windows CUDA 13 engine package of `v0.2.20-poly.20`.
 pub const POLY_ENGINE: Asset = Asset {
     name: "strata-poly-windows-x64-9b8bb75e38333349.zip",
@@ -376,6 +391,12 @@ pub fn poly_release_of_asset(asset: &Asset) -> Option<&'static str> {
 pub fn poly_control_for_backend(backend: Backend, platform: HostPlatform) -> Option<Asset> {
     let pkg = poly_package_for(backend, platform)?;
     poly_release_of_asset(&pkg.asset).and_then(poly_control_for_release)
+}
+
+/// The pinned engine archive of `release` for `backend` on `platform`, when that release has a complete pair.
+pub fn poly_pinned_engine_for_release(release: &str, backend: Backend, platform: HostPlatform) -> Option<Asset> {
+    let pkg = poly_package_for(backend, platform)?;
+    (poly_release_of_asset(&pkg.asset) == Some(release)).then_some(pkg.asset)
 }
 
 /// The full commit a pinned PolyStrata Control archive is the source of (from its codeload URL).
@@ -655,6 +676,28 @@ mod tests {
         }
         assert_eq!(poly_control_for_release("v0.2.20-poly.18"), None, "poly.18 has no llama4 and no pinned pair");
         assert_eq!(basalt_release_asset().name.contains("linux").eq(&cfg!(target_os = "linux")), true);
+    }
+
+    #[test]
+    fn poly_pinned_engine_assets_belong_to_their_release_and_backend() {
+        assert_eq!(poly_pinned_engine_for_release(POLY_RELEASE, Backend::Cuda13, HostPlatform::Windows), Some(POLY_ENGINE));
+        assert_eq!(poly_pinned_engine_for_release(POLY_RELEASE, Backend::Cuda13, HostPlatform::Linux), Some(POLY_ENGINE_LINUX));
+        for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu] {
+            assert_eq!(poly_pinned_engine_for_release(POLY_RELEASE, b, HostPlatform::Windows), None, "poly.20 publishes no HIP package");
+        }
+        for (b, asset) in [
+            (Backend::HipRdna1, POLY_ENGINE_HIP_RDNA1),
+            (Backend::HipRdna2, POLY_ENGINE_HIP_RDNA2),
+            (Backend::HipRdna3, POLY_ENGINE_HIP_RDNA3),
+            (Backend::HipRdna4, POLY_ENGINE_HIP_RDNA4),
+            (Backend::HipIgpu, POLY_ENGINE_HIP_IGPU),
+        ] {
+            assert_eq!(poly_pinned_engine_for_release(POLY_RELEASE_HIP, b, HostPlatform::Windows), Some(asset));
+            assert_eq!(poly_pinned_engine_for_release(POLY_RELEASE_HIP, Backend::Cuda13, HostPlatform::Windows), None, "poly.19 CUDA is not a pinned pair");
+        }
+        assert_eq!(poly_engine_src_for_release(POLY_RELEASE), Some(POLY_ENGINE_SRC));
+        assert_eq!(poly_engine_src_for_release(POLY_RELEASE_HIP), Some(POLY_ENGINE_HIP_SRC));
+        assert_eq!(poly_engine_src_for_release("v0.2.20-poly.18"), None);
     }
 
     /// Every pinned asset of every engine takes the mirror first, whatever host it comes from: a mainland network

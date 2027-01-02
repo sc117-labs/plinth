@@ -155,6 +155,88 @@ pub(crate) fn detect_engine_any(dir: &Path) -> Option<(EngineFolder, Backend)> {
     EXE_PINS.iter().find_map(|p| detect_engine(dir, p.backend).map(|e| (e, p.backend)))
 }
 
+/// Why a pinned PolyStrata engine archive is not the `release` package for `backend` on `platform`, or `None` when its
+/// `BUILD.json` declares the expected pinned identity. CUDA packages carry `polystrata == release` and the CUDA 13
+/// fields; the Windows HIP packages of poly.19 carry no `polystrata` field (their release is proven by the pinned archive
+/// asset and the `release-hip`/`hip`/`family`/`platform`/`version`/`src` fields), while a HIP package that declares
+/// `polystrata` must still declare this release.
+pub(crate) fn poly_build_release_problem(build: &Value, release: &str, backend: Backend, platform: crate::platform::HostPlatform) -> Option<String> {
+    use crate::platform::HostPlatform;
+    let expected_platform = if backend.is_hip() {
+        if platform != HostPlatform::Windows {
+            return Some(format!("a Windows HIP package cannot be paired on {}", platform.word()));
+        }
+        "windows-x64"
+    } else {
+        match platform {
+            HostPlatform::Linux => "linux-x64",
+            _ => "windows-x64",
+        }
+    };
+    if build.get("platform").and_then(Value::as_str) != Some(expected_platform) {
+        return Some(format!("BUILD.json does not declare platform {expected_platform}"));
+    }
+    let expected_version = crate::assets::poly_engine_version_for(backend, platform).unwrap_or(ENGINE_VERSION);
+    if build.get("version").and_then(Value::as_str) != Some(expected_version) {
+        return Some(format!("BUILD.json does not declare engine version {expected_version}"));
+    }
+    let src = build.get("src").and_then(Value::as_str).unwrap_or("");
+    match crate::assets::poly_engine_src_for_release(release) {
+        Some(want) => {
+            if !src.starts_with(want) {
+                return Some(format!("BUILD.json src {src:?} is not the pinned {want} of release {release}"));
+            }
+        }
+        None => {
+            if src.len() < 8 || !src.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some("BUILD.json has no usable engine src".into());
+            }
+        }
+    }
+    if let Some(source) = build.get("source").and_then(Value::as_str) {
+        let want = if backend.is_hip() { "release-hip" } else { "release" };
+        if source != want {
+            return Some(format!("BUILD.json source {source:?} is not {want}"));
+        }
+    }
+    if backend.is_hip() {
+        if build.get("backend").and_then(Value::as_str) != Some("hip") {
+            return Some("BUILD.json is not a HIP build".into());
+        }
+        let want_family = match backend {
+            Backend::HipRdna1 => "rdna1",
+            Backend::HipRdna2 => "rdna2",
+            Backend::HipRdna3 => "rdna3",
+            Backend::HipRdna4 => "rdna4",
+            Backend::HipIgpu => "igpu",
+            _ => "",
+        };
+        if want_family.is_empty() || build.get("family").and_then(Value::as_str) != Some(want_family) {
+            return Some(format!("BUILD.json is not the HIP package for {want_family:?}"));
+        }
+        if let Some(declared) = build.get("polystrata").and_then(Value::as_str) {
+            if declared != release {
+                return Some(format!("BUILD.json declares release {declared:?}, not the paired release {release}"));
+            }
+        }
+    } else {
+        if build.get("polystrata").and_then(Value::as_str) != Some(release) {
+            return Some(format!("BUILD.json does not declare the paired release {release}"));
+        }
+        if release == crate::assets::POLY_RELEASE {
+            if let Some(commit) = build.get("commit").and_then(Value::as_str) {
+                if commit != crate::assets::POLY_CONTROL_COMMIT {
+                    return Some(format!("BUILD.json commit {commit:?} is not the pinned source {}", crate::assets::POLY_CONTROL_COMMIT));
+                }
+            }
+        }
+        if !build.get("cuda").and_then(Value::as_str).is_some_and(|c| c.starts_with("13")) {
+            return Some("BUILD.json is not a CUDA 13 build".into());
+        }
+    }
+    None
+}
+
 /// A PolyStrata control folder: `serve/server.py` that names `strata-poly`, plus the tools.
 pub(crate) fn is_poly_control(p: &Path) -> bool {
     p.join("tools").join("strata_tokenizer.py").is_file() && std::fs::read_to_string(p.join("serve").join("server.py")).is_ok_and(|s| s.contains("strata-poly"))
@@ -1488,6 +1570,89 @@ mod tests {
         std::fs::write(u.path().join("tokenizer/tokenizer.json"), b"{}").unwrap();
         assert!(resolve_tokenizer(u.path()).is_some());
         assert!(resolve_tokenizer(&t.path().join("nothing")).is_none());
+    }
+
+    /// The real upstream poly.19 Windows HIP BUILD.json has no `polystrata` field (five packages); the CUDA poly.20
+    /// BUILD.json declares it. Both are accepted only with their pinned source/platform/backend/family, and wrong
+    /// fields, commit or family are refused.
+    #[test]
+    fn a_real_poly19_hip_build_json_without_polystrata_is_the_pinned_windows_hip_pair() {
+        use crate::platform::HostPlatform;
+        let hip = serde_json::json!({
+            "archs": ["gfx1030", "gfx1031", "gfx1032"],
+            "backend": "hip",
+            "family": "rdna2",
+            "hipblaslt_version": 100500,
+            "lib_dirs": ["rocm/bin"],
+            "platform": "windows-x64",
+            "portable": true,
+            "rocm": "10.2.0a20260930",
+            "source": "release-hip",
+            "src": "3232ad0b3c8f8aaf",
+            "version": "0.1.66",
+            "vision": "none"
+        });
+        assert!(hip.get("polystrata").is_none(), "the real HIP package has no release field");
+        assert_eq!(poly_build_release_problem(&hip, crate::assets::POLY_RELEASE_HIP, Backend::HipRdna2, HostPlatform::Windows), None);
+        // If a future HIP package does declare the release field, it must match this release.
+        let mut declared = hip.clone();
+        declared["polystrata"] = serde_json::json!(crate::assets::POLY_RELEASE_HIP);
+        assert_eq!(poly_build_release_problem(&declared, crate::assets::POLY_RELEASE_HIP, Backend::HipRdna2, HostPlatform::Windows), None);
+        for (what, change) in [
+            ("wrong declared release", serde_json::json!({"polystrata": "v0.2.20-poly.18"})),
+            ("missing src", serde_json::json!({"src": null})),
+            ("wrong src commit", serde_json::json!({"src": "deadbeefdeadbeef"})),
+            ("wrong family", serde_json::json!({"family": "rdna3"})),
+            ("wrong backend", serde_json::json!({"backend": "cuda"})),
+            ("wrong platform", serde_json::json!({"platform": "linux-x64"})),
+            ("wrong version", serde_json::json!({"version": "0.1.67"})),
+            ("wrong source", serde_json::json!({"source": "release"})),
+        ] {
+            let mut build = hip.clone();
+            for (k, v) in change.as_object().unwrap() {
+                if v.is_null() {
+                    build.as_object_mut().unwrap().remove(k);
+                } else {
+                    build[k] = v.clone();
+                }
+            }
+            assert!(poly_build_release_problem(&build, crate::assets::POLY_RELEASE_HIP, Backend::HipRdna2, HostPlatform::Windows).is_some(), "{what} must be refused: {build}");
+        }
+    }
+
+    #[test]
+    fn a_real_poly20_cuda_build_json_declares_the_pinned_release_source_platform_and_commit() {
+        use crate::platform::HostPlatform;
+        let make = |platform: &str| serde_json::json!({
+            "source": "release",
+            "version": "0.1.66",
+            "archs": [75, 80, 86, 89, 120],
+            "src": "cc56147e82546a39",
+            "engine_source_hash": "cc56147e82546a39",
+            "vision": "gpu",
+            "platform": platform,
+            "commit": "6d1d4bc6a21e001c523b2534456b1f67b8f65153",
+            "polystrata": "v0.2.20-poly.20",
+            "cuda": "13.0"
+        });
+        assert_eq!(poly_build_release_problem(&make("windows-x64"), crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::Windows), None);
+        assert_eq!(poly_build_release_problem(&make("linux-x64"), crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::Linux), None);
+        for (what, key, value) in [
+            ("missing declared release", "polystrata", serde_json::Value::Null),
+            ("wrong declared release", "polystrata", serde_json::json!("v0.2.20-poly.19")),
+            ("wrong src commit", "src", serde_json::json!("3232ad0b3c8f8aaf")),
+            ("wrong commit", "commit", serde_json::json!("9a01822424c06dafb7811f2abb2f0eb14f4b8b4b")),
+            ("wrong platform", "platform", serde_json::json!("linux-x64")),
+            ("missing cuda", "cuda", serde_json::Value::Null),
+        ] {
+            let mut build = make("windows-x64");
+            if value.is_null() {
+                build.as_object_mut().unwrap().remove(key);
+            } else {
+                build[key] = value;
+            }
+            assert!(poly_build_release_problem(&build, crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::Windows).is_some(), "{what} must be refused: {build}");
+        }
     }
 
     #[test]
