@@ -17,6 +17,7 @@ import {
 import { createLivePlayback } from './playback.js';
 import { LiveCapture } from './capture.js';
 import { EchoGuard, SPEECH_RMS } from './echo.js';
+import { BargeGate, collectSpeechAudio, UplinkPacker } from './barge.js';
 import {
   loadAudioPrefs,
   saveAudioPrefs,
@@ -28,9 +29,11 @@ import {
   sinkSelectionSupported,
 } from './audio.js';
 
-const BARGE_RMS = 0.045;
 const initialAudioPrefs = loadAudioPrefs();
 let echoGuard = null;
+let bargeGate = new BargeGate();
+let gatedHistory = [];
+let uplinkPacker = new UplinkPacker();
 let audioSync = null;
 let audioAgain = false;
 let deviceListenerInstalled = false;
@@ -50,7 +53,8 @@ export const call = {
   activeRequest: false,
   engineHeld: false,
   lastError: null,
-  bargeLatched: false,
+  /** Numbers from the latest audio unit (barge gate + echo explanation) for real-machine diagnostics. */
+  audioDiag: null,
   /** Camera or screen chosen before the call starts; during a call the capture's own mode counts. */
   videoChoice: 'none',
   micId: initialAudioPrefs.input?.deviceId || '',
@@ -278,7 +282,10 @@ function updateEchoState() {
   const speaker = currentSpeakerLabel();
   const active = outputKind(speaker) !== 'headphones';
   if (echoGuard) {
-    if (echoGuard.active !== active) echoGuard.setActive(active);
+    if (echoGuard.active !== active) {
+      echoGuard.setActive(active);
+      uplinkPacker.reset();
+    }
   }
   call.echoActive = echoGuard ? echoGuard.active : active;
   if (!call.echoActive && call.echoDetected) call.echoDetected = false;
@@ -565,6 +572,11 @@ export function setSpeaker(id) {
 
 export function setMuted(muted) {
   call.muted = !!muted;
+  if (call.muted) {
+    gatedHistory = [];
+    uplinkPacker.reset();
+    bargeGate.reset();
+  }
   call.capture?.setMuted?.(call.muted);
   changed();
 }
@@ -610,6 +622,7 @@ export async function setVideo(mode) {
 }
 
 export async function bargeIn() {
+  gatedHistory = [];
   try { call.playback?.clear(); } catch { /* already gone */ }
   reduceLiveEvent(call.state, { type: 'live.barge_in' }, { now: performance.now() });
   try { await api.liveBargeIn(); } catch { /* the next audio unit still reaches the engine */ }
@@ -627,6 +640,9 @@ function releaseCapture() {
   call.echoDetected = false;
   call.echoActive = false;
   call.browserEchoCancellation = null;
+  bargeGate.reset();
+  gatedHistory = [];
+  uplinkPacker.reset();
 }
 
 function clearPlayback() {
@@ -654,6 +670,9 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   call.echoActive = true;
   micDirtyDuringStart = false;
   echoGuard = makeEchoGuard();
+  bargeGate = new BargeGate();
+  gatedHistory = [];
+  uplinkPacker.reset();
   const playback = ensurePlayback();
   const initialSink = call.sinkSupported && call.speakerId && !call.speakerMissing ? call.speakerId : '';
   if ((playback.sinkId || '') !== initialSink) {
@@ -663,7 +682,7 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   // Create and resume the output context inside the click, before any await can lose the gesture.
   try { void playback.prepare?.(); } catch { /* later play reports */ }
   const capture = new LiveCapture({
-    onUnit: (unit) => { void onAudioUnit(unit, token); },
+    onUnit: (unit, unitEndMs) => { void onAudioUnit(unit, token, unitEndMs); },
     onError: (err) => {
       if (call.token !== token || call.capture !== capture) return;
       call.lastError = String(err?.message || err);
@@ -873,37 +892,116 @@ export async function sendText(text) {
   }
 }
 
-async function onAudioUnit(unit, token) {
+async function onAudioUnit(unit, token, unitEndMs) {
   const capture = call.capture;
   if (call.token !== token || !capture?.active) return;
   if (call.state.status !== 'listening') return;
   // No microphone ready (typing mode / device lost): never upload periodic units or touch the
   // backend's typing flag until a replacement microphone is open.
   if (!capture.micReady || call.typing) return;
-  // Muted uplink stays exactly zero even if a transform produced anything.
-  if (call.muted) unit = new Float32Array(unit.length);
-  const level = rms(unit);
-  const hasSpeech = level > SPEECH_RMS;
-  if (hasSpeech) call.heardSound = true;
-  if (hasSpeech && call.playback?.playing && level > BARGE_RMS && !call.bargeLatched) {
-    call.bargeLatched = true;
-    await bargeIn();
-  } else if (level < SPEECH_RMS * 0.5) {
-    call.bargeLatched = false;
+  // Muted uplink stays exactly zero even if a transform produced anything; discard any retained speech.
+  if (call.muted) {
+    unit = new Float32Array(unit.length);
+    gatedHistory = [];
+    uplinkPacker.reset();
   }
+  const now = Number.isFinite(unitEndMs) ? unitEndMs : performance.now();
+  const playbackActive = !!call.playback?.playing;
+  const echoGuarded = !!call.echoActive;
+  const headphones = !echoGuarded;
+  const echoInfo = echoGuard?.explanationForWindow?.(now) || { active: false, correlation: 0, residualRms: 0 };
+  const echoSpans = echoGuard?.recentEchoSpans?.(now) || [];
+  const decision = bargeGate.update(unit, {
+    atMs: now,
+    playbackActive,
+    echoGuarded,
+    echoReferenceActive: !!echoInfo.active,
+    echoCorrelation: echoInfo.correlation || 0,
+    echoSpans,
+    silent: call.muted,
+  });
+  const level = decision.level ?? rms(unit);
+  call.audioDiag = {
+    at: Math.round(now),
+    level: Number(level.toFixed(4)),
+    speechMs: Math.round(decision.speechMs || 0),
+    variation: Number((decision.variation || 0).toFixed(2)),
+    speechLike: !!decision.speechLike,
+    echoCorrelation: Number((echoInfo.correlation || 0).toFixed(3)),
+    echoActive: !!echoInfo.active,
+    echoResidualRms: Number((echoInfo.residualRms || 0).toFixed(4)),
+    barge: !!decision.barge,
+    gated: !!decision.gated,
+    headphones,
+  };
+  let outUnit = unit;
+  let collectedOnset = false;
+  if (echoGuarded && decision.speechStartMs != null && (decision.barge || gatedHistory.length > 0 || decision.echoExplained)) {
+    // Speakers held the onset while gated; recover it for a barge or when the qualifying speech
+    // run finishes after playback ended naturally. Headphones already sent every unit unchanged.
+    const speechAudio = collectSpeechAudio(gatedHistory, unit, now, decision.speechStartMs);
+    if (speechAudio.length) {
+      outUnit = speechAudio;
+      collectedOnset = true;
+    }
+    gatedHistory = [];
+  }
+  if (decision.barge) {
+    gatedHistory = [];
+    await bargeIn();
+    if (call.token !== token) return;
+  }
+  const stillPlaying = !!call.playback?.playing;
+  // Only recognised speakers need echo gating. With headphones the microphone stays live in
+  // both directions while the model speaks; barge detection still stops playback.
+  const sendSilence = decision.barge ? false : (echoGuarded && (decision.gated || stillPlaying));
+  if (sendSilence) {
+    gatedHistory.push({ endMs: now, samples: new Float32Array(unit) });
+    if (gatedHistory.length > 3) gatedHistory.shift();
+  } else if (!decision.barge) {
+    const keepsOnset = echoGuarded && decision.speechLike && gatedHistory.length > 0;
+    if (!keepsOnset) gatedHistory = [];
+  }
+  const modelSpeaking = echoGuarded && (sendSilence || stillPlaying);
+  let chunks;
+  if (call.muted) chunks = [unit];
+  else if (sendSilence) {
+    // A gating boundary ends the previous utterance; never splice its remainder into later speech.
+    uplinkPacker.reset();
+    chunks = [new Float32Array(unit.length)];
+  } else if (headphones) {
+    uplinkPacker.reset();
+    chunks = [unit];
+  } else if (collectedOnset) chunks = uplinkPacker.push(outUnit);
+  else if (uplinkPacker.pendingSamples > 0) chunks = uplinkPacker.push(unit);
+  else chunks = [unit];
+  if (call.audioDiag) {
+    call.audioDiag.sentSilence = sendSilence;
+    call.audioDiag.modelSpeaking = modelSpeaking;
+    call.audioDiag.headphones = headphones;
+    call.audioDiag.forwardedSamples = outUnit.length;
+    call.audioDiag.forwardedUnits = chunks.length;
+  }
+  const hasSpeech = !sendSilence && (decision.speechLike || level > SPEECH_RMS);
+  if (hasSpeech) call.heardSound = true;
+  if (!chunks.length) return;
   let frame = null;
   if (capture.videoMode !== 'none') {
     try { frame = await capture.graspFrame(); } catch { frame = null; }
   }
   if (call.token !== token) return;
-  const audio = float32ToBase64(unit);
   noteAudioUnitSent(call.state, performance.now(), hasSpeech);
-  try {
-    await api.liveAppendAudio(audio, frame, !!call.playback?.playing);
-  } catch (e) {
-    if (call.token !== token || e?.code === 'live_no_session') return;
-    call.lastError = null;
-    call.state.error = { code: e?.code || 'live_start_failed', params: e?.params || { detail: e?.message || String(e) } };
+  for (let i = 0; i < chunks.length; i += 1) {
+    if (call.token !== token) return;
+    const audio = float32ToBase64(chunks[i]);
+    try {
+      await api.liveAppendAudio(audio, i === 0 ? frame : null, modelSpeaking, headphones);
+    } catch (e) {
+      if (call.token !== token || e?.code === 'live_no_session') return;
+      call.lastError = null;
+      call.state.error = { code: e?.code || 'live_start_failed', params: e?.params || { detail: e?.message || String(e) } };
+      break;
+    }
   }
   changed('unit');
 }

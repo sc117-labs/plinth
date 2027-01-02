@@ -432,7 +432,46 @@ try {
   });
   console.log('real WebView2 getUserMedia echo settings', JSON.stringify(aec));
   check('real WebView2 applies echoCancellation=true from the capture constraints', aec.settings.echoCancellation === true, JSON.stringify(aec.settings));
+  check('real WebView2 applies noiseSuppression=true from the capture constraints', aec.settings.noiseSuppression === true, JSON.stringify(aec.settings));
+  check('real WebView2 applies autoGainControl=true from the capture constraints', aec.settings.autoGainControl === true, JSON.stringify(aec.settings));
   check('real WebView2 exposes echoCancellation in track capabilities', Array.isArray(aec.caps.echoCancellation) && aec.caps.echoCancellation.includes(true), JSON.stringify(aec.caps.echoCancellation));
+  const selectedAec = await ev(page, async () => {
+    const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId);
+    const chosen = inputs.find((d) => d.deviceId !== 'default') || inputs[0];
+    if (!chosen) return { skipped: true };
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true, deviceId: { exact: chosen.deviceId } },
+        video: false,
+      });
+      const track = stream.getAudioTracks()[0];
+      const settings = track?.getSettings?.() || {};
+      const caps = track?.getCapabilities?.() || {};
+      stream.getTracks().forEach((t) => t.stop());
+      return {
+        requested: chosen.deviceId,
+        settings: {
+          deviceId: settings.deviceId,
+          echoCancellation: settings.echoCancellation,
+          noiseSuppression: settings.noiseSuppression,
+          autoGainControl: settings.autoGainControl,
+          sampleRate: settings.sampleRate,
+          channelCount: settings.channelCount,
+        },
+        caps: { echoCancellation: caps.echoCancellation, noiseSuppression: caps.noiseSuppression, autoGainControl: caps.autoGainControl },
+      };
+    } catch (e) {
+      return { requested: chosen.deviceId, error: String(e?.message || e) };
+    }
+  });
+  console.log('real WebView2 selected-device capture settings', JSON.stringify(selectedAec));
+  if (!selectedAec.skipped) {
+    check('real WebView2 applies all three constraints with an exact selected deviceId',
+      !selectedAec.error && selectedAec.settings?.deviceId === selectedAec.requested
+      && selectedAec.settings?.echoCancellation === true
+      && selectedAec.settings?.noiseSuppression === true
+      && selectedAec.settings?.autoGainControl === true, JSON.stringify(selectedAec));
+  }
 
   await stubLive(page);
   await installFakeAudio(page);

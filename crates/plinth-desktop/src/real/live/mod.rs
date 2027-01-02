@@ -1197,8 +1197,14 @@ pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&st
 }
 
 /// The same with the page's playback state: audio units sent while the model is speaking are kept out of the user
-/// caption worker so the model's own TTS voice is never transcribed as the user.
+/// caption worker so the model's own TTS voice is never transcribed as the user. On recognised headphones
+/// (`headphones = true`) there is no speaker echo to keep out, so the microphone stays fully live in both directions.
 pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool) -> Result<Value, String> {
+    append_audio_with_options(app, audio_b64, frame_b64, model_speaking, false).await
+}
+
+/// Like `append_audio_with_speaking`, with the optional headphone route that bypasses echo gating.
+pub async fn append_audio_with_options(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool, headphones: bool) -> Result<Value, String> {
     if audio_b64.is_empty() || audio_b64.len() > 400_000 {
         return Err(coded("live_invalid_audio", "audio chunk is empty or too large"));
     }
@@ -1218,6 +1224,7 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
         }
     };
     let input_id;
+    let gated;
     {
         let session = app.live.session.lock().await;
         let Some(s) = session.as_ref() else {
@@ -1229,7 +1236,7 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
         // User speech for the voice confirmation guard (nothing of the audio is kept). When the page
         // says the model's playback is active, or the server-side playback estimate still has a short
         // tail, TTS echo is never counted as the user; a quiet sample clears any disarmed state.
-        let gated = model_speaking || app.live.speech.is_audible();
+        gated = !headphones && (model_speaking || app.live.speech.is_audible());
         if gated {
             app.live.voice.note_level(0.0);
         } else {
@@ -1240,7 +1247,15 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
             app.live.voice.note_unit(&audio);
         }
         input_id = s.next_input_id();
-        let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
+        // While the page is playing the model's own voice, leaked speaker audio must not enter the
+        // model as a user turn. Keep the unit timing with silence of the same size; a real user
+        // barge-in stops playback first (and clears the audible window), so its unit is forwarded.
+        let uplink_audio = if !headphones && model_speaking {
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; audio.len()])
+        } else {
+            audio_b64.to_string()
+        };
+        let mut input = json!({ "input_id": input_id, "audio_base64": uplink_audio });
         if let Some(f) = frame {
             input["video_frames"] = json!([f]);
         }
@@ -1250,9 +1265,9 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
     app.live.typing.store(false, Ordering::SeqCst);
     app.live.typing_pending.store(false, Ordering::SeqCst);
     app.live.typing_nudges.store(0, Ordering::SeqCst);
-    // In-memory copy for local captions; the bridge drops it while the model is audible.
+    // In-memory copy for local captions; the bridge drops it while the model is audible (speakers only).
     let pcm: Vec<f32> = audio.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    app.live.speech.audio(pcm, model_speaking);
+    app.live.speech.audio_units(pcm, gated);
     Ok(json!({ "ok": true, "input_id": input_id }))
 }
 

@@ -142,7 +142,12 @@ impl SpeechBridge {
 
     /// Feed one user audio unit unless the model is speaking; audio from the model's voice is dropped.
     pub fn audio(&self, pcm: Vec<f32>, model_speaking: bool) {
-        if model_speaking || self.is_audible() {
+        self.audio_units(pcm, model_speaking || self.is_audible());
+    }
+
+    /// Feed one unit when the caller already decided whether echo gating applies (headphones bypass it).
+    pub fn audio_units(&self, pcm: Vec<f32>, gated: bool) {
+        if gated {
             self.flush(None);
             return;
         }

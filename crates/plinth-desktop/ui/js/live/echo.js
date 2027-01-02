@@ -289,8 +289,8 @@ export class EchoCanceller {
       if (a > nearMax) nearMax = a;
       micE += d * d;
     }
-    const doubleTalk = farActive && nearMax > this.geigelT * farMax;
-    const adapt = farActive && !doubleTalk;
+    let doubleTalk = farActive && nearMax > this.geigelT * farMax;
+    let adapt = farActive && !doubleTalk;
     // Estimate the delay even during double talk when no path is locked yet: loud uncancelled echo
     // can look like double talk, and we still need its reference alignment to judge residual leakage.
     if (farActive && this.pushed >= this.maxDelay + this.taps && (adapt || !this.delayLocked)) {
@@ -311,6 +311,23 @@ export class EchoCanceller {
     const w = this.weights;
     const taps = this.taps;
     const ref = this.refHist;
+    // A loud direct echo (laptop speakers close to the microphone) can exceed the Geigel near-end
+    // threshold and freeze adaptation forever. If the microphone is still tightly correlated with
+    // the aligned reference, it is echo-dominant: adapt and cancel it instead of treating it as
+    // double talk. Genuine near-end speech is uncorrelated and still freezes adaptation.
+    if (doubleTalk) {
+      let rawDot = 0;
+      let rawRefE = 0;
+      for (let i = 0; i < n; i += 1) {
+        const r = ref[base + i - delay] ?? 0;
+        rawDot += (mic[i] ?? 0) * r;
+        rawRefE += r * r;
+      }
+      if (micE > 0 && rawRefE > 0 && Math.abs(rawDot) / Math.sqrt(micE * rawRefE) > 0.65) {
+        doubleTalk = false;
+        adapt = true;
+      }
+    }
     let errE = 0;
     let echoE = 0;
     let refE = 0;
@@ -449,6 +466,7 @@ export class EchoGuard {
     this.leakBlocks = 0;
     this.cleanBlocks = 0;
     this.cleanSamples = 0;
+    this.recentBlocks = [];
   }
 
   setActive(active) {
@@ -459,6 +477,7 @@ export class EchoGuard {
     this.leakBlocks = 0;
     this.cleanBlocks = 0;
     this.cleanSamples = 0;
+    this.recentBlocks = [];
     if (!next) this.setDetected(false);
   }
 
@@ -489,6 +508,7 @@ export class EchoGuard {
     this.leakBlocks = 0;
     this.cleanBlocks = 0;
     this.cleanSamples = 0;
+    this.recentBlocks = [];
     this.setDetected(false);
     if (!this.timeline.started) return;
     const idx = this.timeline.idxOf(nowMs);
@@ -539,7 +559,49 @@ export class EchoGuard {
       this.cleanSamples += n;
       if (this.detected && this.cleanSamples >= CLEAN_CLEAR_SAMPLES) this.setDetected(false);
     }
+    this.recentBlocks.push({ endMs: end, durationMs: (n / AEC_SAMPLE_RATE) * 1000, residualRms, explained, referenceActive });
+    if (this.recentBlocks.length > 16) this.recentBlocks.shift();
     return cleaned;
+  }
+
+  /** Recent blocks whose residual is above the floor, with their time span and echo correlation. */
+  recentEchoSpans(atMs, { windowMs = 2400, minRms = this.speechRms * 0.5 } = {}) {
+    const from = atMs - windowMs;
+    const spans = [];
+    for (const block of this.recentBlocks) {
+      if (block.endMs < from || !block.referenceActive || block.residualRms < minRms) continue;
+      const durationMs = block.durationMs || 256;
+      const startMs = block.endMs - durationMs;
+      if (startMs >= atMs) continue;
+      spans.push({
+        startMs,
+        endMs: block.endMs,
+        correlation: block.explained || 0,
+        active: true,
+      });
+    }
+    return spans;
+  }
+
+  /** How much of the recent residual audio is explained by playback reference (for barge/gate decisions). */
+  explanationForWindow(atMs, { windowMs = 1200, minRms = this.speechRms * 0.5 } = {}) {
+    const from = atMs - windowMs;
+    let weight = 0;
+    let explainedEnergy = 0;
+    let active = false;
+    let residualRms = 0;
+    let blocks = 0;
+    for (const block of this.recentBlocks) {
+      if (block.endMs < from) continue;
+      if (block.referenceActive) active = true;
+      if (block.residualRms < minRms) continue;
+      const w = block.residualRms * block.residualRms;
+      weight += w;
+      explainedEnergy += w * (block.explained || 0);
+      if (block.residualRms > residualRms) residualRms = block.residualRms;
+      blocks += 1;
+    }
+    return { active, correlation: weight > 0 ? explainedEnergy / weight : 0, residualRms, blocks };
   }
 
   diagnostics() {
@@ -553,6 +615,7 @@ export class EchoGuard {
     this.leakBlocks = 0;
     this.cleanBlocks = 0;
     this.cleanSamples = 0;
+    this.recentBlocks = [];
     this.setDetected(false);
   }
 
@@ -562,6 +625,7 @@ export class EchoGuard {
     this.leakBlocks = 0;
     this.cleanBlocks = 0;
     this.cleanSamples = 0;
+    this.recentBlocks = [];
     this.setDetected(false);
   }
 }

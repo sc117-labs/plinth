@@ -24,6 +24,7 @@ import {
 } from '../ui/js/live/audio.js';
 import { EchoGuard, EchoCanceller, ReferenceTimeline, resampleTo16k, SPEECH_RMS } from '../ui/js/live/echo.js';
 import { paintAudioPanel } from '../ui/js/live/audiopanel.js';
+import { BargeGate, analyzeFrame, analyzeUnit, collectSpeechAudio, UplinkPacker } from '../ui/js/live/barge.js';
 import { setCatalogs, setLanguage } from '../ui/js/i18n.js';
 import { createLivePlayback } from '../ui/js/live/playback.js';
 import { LiveCapture, Pcm16kAccumulator } from '../ui/js/live/capture.js';
@@ -289,6 +290,39 @@ function synthEcho({ seconds = 6, gain = 0.35, delayMs = 80, noise = 0.01, speec
   return { guard, inRms: Math.sqrt(inE / samples), outRms: Math.sqrt(outE / samples), nearRms: Math.sqrt(nearE / samples), outNearRms: Math.sqrt(outNearE / samples) };
 }
 
+function synthSpeechUnit({ sylMs = 220, gapMs = 60, amp = 0.22, count = 2, pitch = 180, sr = 16000, seconds = 1 } = {}) {
+  const unit = new Float32Array(sr * seconds);
+  const rnd = rng(5);
+  let offset = 0.05 * sr;
+  for (let s = 0; s < count; s += 1) {
+    const start = Math.floor(offset);
+    const dur = Math.floor((sylMs / 1000) * sr);
+    for (let i = 0; i < dur && start + i < unit.length; i += 1) {
+      const x = i / dur;
+      const env = Math.sin(Math.PI * x) ** 0.5;
+      const t = i / sr;
+      const f = pitch * (1 + 0.05 * Math.sin(2 * Math.PI * 2.3 * t));
+      const v = (Math.sin(2 * Math.PI * f * t) + 0.5 * Math.sin(2 * Math.PI * 2 * f * t) + 0.25 * Math.sin(2 * Math.PI * 3 * f * t)) / 1.75;
+      unit[start + i] = amp * env * v + (rnd() * 2 - 1) * 0.002;
+    }
+    offset += ((sylMs + gapMs) / 1000) * sr;
+  }
+  return unit;
+}
+
+function synthNoiseUnit(amp = 0.2, sr = 16000, seconds = 1) {
+  const unit = new Float32Array(sr * seconds);
+  const rnd = rng(9);
+  for (let i = 0; i < unit.length; i += 1) unit[i] = (rnd() * 2 - 1) * amp;
+  return unit;
+}
+
+function synthToneUnit(freq = 200, amp = 0.25, sr = 16000, seconds = 1) {
+  const unit = new Float32Array(sr * seconds);
+  for (let i = 0; i < unit.length; i += 1) unit[i] = amp * Math.sin((2 * Math.PI * freq * i) / sr);
+  return unit;
+}
+
 test('software echo guard cancels a delayed echo from playback without reporting handled echo', () => {
   const echoed = synthEcho({ gain: 0.35, noise: 0.01 });
   assert.equal(echoed.guard.detected, false, 'handled echo is not a leak');
@@ -462,6 +496,282 @@ test('audio panel shows no dot or row for a device guess or handled echo, only f
   assert.equal(echo.hidden, true);
 });
 
+test('barge gate accepts only sustained speech while playing, never loud noise or short bursts', () => {
+  const noise = synthNoiseUnit();
+  const tone = synthToneUnit(200, 0.25);
+  const short = synthSpeechUnit({ sylMs: 100, gapMs: 0, count: 1 });
+  const speech = synthSpeechUnit();
+  assert.equal(analyzeUnit(speech).speechMs >= 360, true, 'the two-syllable test phrase is speech-like');
+  let gate = new BargeGate();
+  let d = gate.update(noise, { atMs: 1000, playbackActive: true });
+  assert.equal(d.barge, false, 'loud noise does not cut playback');
+  assert.equal(d.gated, true, 'noise is silenced while the model plays');
+  assert.equal(d.sendAudio, false);
+  gate = new BargeGate();
+  d = gate.update(tone, { atMs: 1000, playbackActive: true });
+  assert.equal(d.barge, false, 'a steady tone is loudness without speech modulation');
+  gate = new BargeGate();
+  d = gate.update(short, { atMs: 1000, playbackActive: true });
+  assert.equal(d.barge, false, 'a 100 ms burst is not sustained speech');
+  assert.equal(d.sendAudio, false);
+  gate = new BargeGate();
+  d = gate.update(speech, { atMs: 1000, playbackActive: true });
+  assert.equal(d.barge, true, 'two sustained speech syllables barge in');
+  assert.equal(d.sendAudio, true);
+  assert.equal(d.gated, false);
+  // Continuous speech across the unit boundary keeps the latch: no second barge for one utterance.
+  const longSpeech = synthSpeechUnit({ sylMs: 300, gapMs: 20, count: 3 });
+  gate = new BargeGate();
+  assert.equal(gate.update(longSpeech, { atMs: 1000, playbackActive: true }).barge, true);
+  assert.equal(gate.update(longSpeech, { atMs: 2000, playbackActive: true }).barge, false, 'a latched gate does not barge twice for the same utterance');
+  gate.update(new Float32Array(16000), { atMs: 3000, playbackActive: true });
+  d = gate.update(speech, { atMs: 4000, playbackActive: true });
+  assert.equal(d.barge, true, 'after silence the next utterance can barge again');
+  // Split across the unit boundary: neither 150 ms half alone is enough, the run continues.
+  const head = new Float32Array(16000);
+  const tail = new Float32Array(16000);
+  const half = synthSpeechUnit({ sylMs: 150, gapMs: 0, count: 1 });
+  head.set(half.subarray(0, Math.floor(0.15 * 16000)), Math.floor(0.85 * 16000));
+  tail.set(half.subarray(0, Math.floor(0.15 * 16000)), 0);
+  gate = new BargeGate();
+  assert.equal(gate.update(head, { atMs: 1000, playbackActive: true }).barge, false);
+  assert.equal(gate.update(tail, { atMs: 2000, playbackActive: true }).barge, true);
+  // If playback ends naturally between the two halves, the now-qualifying run reports its onset so
+  // the caller can recover the gated first half without a barge.
+  gate = new BargeGate();
+  const firstHalf = gate.update(head, { atMs: 1000, playbackActive: true });
+  assert.equal(firstHalf.barge, false);
+  assert.equal(firstHalf.gated, true);
+  const natural = gate.update(tail, { atMs: 2000, playbackActive: false });
+  assert.equal(natural.barge, false, 'playback already stopped naturally');
+  assert.equal(natural.gated, false);
+  assert.equal(natural.sendAudio, true);
+  assert.ok(natural.speechStartMs != null, 'the qualifying run still exposes its onset');
+  // Two separate qualifying runs in one unit keep the earliest onset that triggered the barge.
+  const run = synthSpeechUnit({ sylMs: 300, gapMs: 0, count: 1 });
+  const twoRuns = new Float32Array(16000);
+  twoRuns.set(run.subarray(0, Math.floor(0.35 * 16000)), 0);
+  twoRuns.set(run.subarray(0, Math.floor(0.35 * 16000)), Math.floor(0.5 * 16000));
+  const two = new BargeGate().update(twoRuns, { atMs: 1000, playbackActive: true });
+  assert.equal(two.barge, true);
+  assert.ok(two.speechStartMs < 100, `earliest qualifying onset is kept: ${two.speechStartMs}`);
+  // A post-playback mixed unit with explained echo and only a tiny voice burst stays gated.
+  const mixed = new Float32Array(16000);
+  const burst = synthSpeechUnit({ sylMs: 30, gapMs: 0, count: 1 });
+  mixed.set(burst.subarray(0, Math.floor(0.08 * 16000)), Math.floor(0.85 * 16000));
+  const mixedGate = new BargeGate().update(mixed, {
+    atMs: 1000,
+    playbackActive: false,
+    echoSpans: [{ startMs: 0, endMs: 900, correlation: 0.9, active: true }],
+  });
+  assert.equal(mixedGate.echoExplained, true);
+  assert.equal(mixedGate.speechLike, true);
+  assert.equal(mixedGate.speechStartMs, null);
+  assert.equal(mixedGate.barge, false);
+  assert.equal(mixedGate.gated, true, 'the explained echo is not forwarded with a tiny burst');
+  assert.equal(mixedGate.sendAudio, false);
+  // Historical echo spans before the current unit must not gate a later silent unit and discard pending speech.
+  const laterSilent = new BargeGate().update(new Float32Array(16000), {
+    atMs: 3000,
+    playbackActive: false,
+    echoSpans: [{ startMs: 256, endMs: 512, correlation: 0.9, active: true }],
+  });
+  assert.equal(laterSilent.echoExplained, false);
+  assert.equal(laterSilent.gated, false);
+  assert.equal(laterSilent.sendAudio, true);
+});
+
+test('barge gate rejects residual explained by playback reference and silences echo tails', () => {
+  const speech = synthSpeechUnit();
+  let gate = new BargeGate();
+  let d = gate.update(speech, { atMs: 1000, playbackActive: true, echoReferenceActive: true, echoCorrelation: 0.85 });
+  assert.equal(d.echoExplained, true);
+  assert.equal(d.barge, false, 'echo explained by the playback reference never interrupts');
+  assert.equal(d.sendAudio, false);
+  gate = new BargeGate();
+  d = gate.update(speech, { atMs: 1000, playbackActive: true, echoReferenceActive: true, echoCorrelation: 0.1 });
+  assert.equal(d.barge, true, 'speech not explained by playback still interrupts over handled echo');
+  assert.equal(d.sendAudio, true);
+  gate = new BargeGate();
+  d = gate.update(new Float32Array(16000).fill(0.05), { atMs: 1000, playbackActive: false, echoReferenceActive: true, echoCorrelation: 0.8 });
+  assert.equal(d.echoExplained, true);
+  assert.equal(d.gated, true, 'an echo tail after the queue ends is still silenced');
+  assert.equal(d.barge, false);
+  // Silent/muted units never count as speech.
+  gate = new BargeGate();
+  d = gate.update(speech, { atMs: 1000, playbackActive: true, silent: true });
+  assert.equal(d.barge, false);
+  assert.equal(d.speechLike, false);
+});
+
+test('echo guard cancels loud direct speaker echo without freezing adaptation', () => {
+  const loud = synthEcho({ gain: 1.0, noise: 0.01, seconds: 8 });
+  assert.ok(loud.outRms < loud.inRms * 0.2, `loud echo should drop strongly: in ${loud.inRms} out ${loud.outRms}`);
+  assert.ok(loud.guard.diagnostics().erleDb > 15, `ERLE on loud echo: ${loud.guard.diagnostics().erleDb}`);
+  assert.equal(loud.guard.diagnostics().doubleTalk, false, 'echo-dominant loud audio is not misread as double talk');
+  const ex = loud.guard.explanationForWindow((loud.guard.timeline.latestMs() ?? 0) + 1);
+  assert.ok(ex.active && ex.correlation > 0.7, `residual is explained by the reference: ${JSON.stringify(ex)}`);
+  // Near-end speech over loud echo survives and is not explained by the reference.
+  const talk = synthEcho({ gain: 1.0, noise: 0.01, speech: true, seconds: 8 });
+  assert.ok(talk.outNearRms > talk.nearRms * 0.55, `near speech survives loud echo: near ${talk.nearRms} out ${talk.outNearRms}`);
+  assert.ok(talk.guard.diagnostics().residualCorrelation < 0.7, `user speech is not explained by reference: ${talk.guard.diagnostics().residualCorrelation}`);
+});
+
+test('guard and barge gate together: loud speaker echo never interrupts, a spoken phrase over it does', () => {
+  const sr = 16000;
+  const block = 4096;
+  const delay = Math.round(0.08 * sr);
+  const seconds = 5;
+  const rnd = rng(42);
+  const nrnd = rng(1042);
+  const refAll = new Float32Array(sr * (seconds + 1));
+  for (let i = 0; i < refAll.length; i += 1) refAll[i] = rnd() * 0.3;
+  const phrase = synthSpeechUnit({ sylMs: 220, gapMs: 60, count: 2, seconds: 1 });
+  const phraseAt = Math.floor(3.15 * sr);
+  const guard = new EchoGuard({ now: () => 0 });
+  const gate = new BargeGate();
+  let carry = [];
+  let carryLen = 0;
+  const decisions = [];
+  const blocks = Math.floor((sr * seconds) / block);
+  for (let b = 0; b < blocks; b += 1) {
+    const startMs = (b * block * 1000) / sr;
+    const endMs = ((b + 1) * block * 1000) / sr;
+    const ref = refAll.subarray(b * block, (b + 1) * block);
+    guard.onReference(ref, sr, startMs);
+    const mic = new Float32Array(block);
+    for (let i = 0; i < block; i += 1) {
+      const idx = b * block + i;
+      const echo = idx >= delay ? refAll[idx - delay] * 1.0 : 0;
+      let user = 0;
+      if (idx >= phraseAt && idx - phraseAt < phrase.length) user = phrase[idx - phraseAt];
+      mic[i] = echo + nrnd() * 0.01 + user;
+    }
+    const cleaned = guard.processMic(mic, endMs);
+    carry.push(cleaned);
+    carryLen += cleaned.length;
+    while (carryLen >= sr) {
+      const unit = new Float32Array(sr);
+      let filled = 0;
+      while (filled < sr) {
+        const head = carry[0];
+        const take = Math.min(head.length, sr - filled);
+        unit.set(head.subarray(0, take), filled);
+        filled += take;
+        if (take === head.length) carry.shift();
+        else carry[0] = head.subarray(take);
+        carryLen -= take;
+      }
+      const atMs = ((b * block + filled) * 1000) / sr;
+      const echo = guard.explanationForWindow(atMs);
+      const d = gate.update(unit, {
+        atMs: endMs,
+        playbackActive: true,
+        echoReferenceActive: echo.active,
+        echoCorrelation: echo.correlation,
+        echoSpans: guard.recentEchoSpans(atMs),
+      });
+      decisions.push({ atMs: Math.round(endMs), barge: d.barge, gated: d.gated, speechMs: d.speechMs, echo: +echo.correlation.toFixed(2) });
+    }
+  }
+  assert.ok(decisions.length >= 4, JSON.stringify(decisions));
+  assert.ok(decisions.filter((d) => d.atMs < 3000).every((d) => !d.barge && d.gated), `pure speaker echo never barges: ${JSON.stringify(decisions)}`);
+  assert.ok(decisions.some((d) => d.barge), `spoken phrase over loud echo barges: ${JSON.stringify(decisions)}`);
+  const bargeAt = decisions.find((d) => d.barge).atMs;
+  assert.ok(bargeAt >= 3900 && bargeAt <= 4200, `interrupt follows the phrase: ${JSON.stringify(decisions)}`);
+});
+
+test('barge gate keeps later phrases after silence, ignores earlier echo spans, and preserves speech onsets', () => {
+  const p1 = synthSpeechUnit({ sylMs: 350, gapMs: 20, count: 2 });
+  const p2 = synthSpeechUnit({ sylMs: 200, gapMs: 20, count: 2 });
+  const unit1 = new Float32Array(16000);
+  unit1.set(p1, 0);
+  const unit2 = new Float32Array(16000);
+  unit2.set(p2.subarray(0, Math.floor(0.4 * 16000)), Math.floor(0.6 * 16000));
+  let gate = new BargeGate();
+  assert.equal(gate.update(unit1, { atMs: 1000, playbackActive: true }).barge, true);
+  const gap = gate.update(unit2, { atMs: 2000, playbackActive: true });
+  assert.equal(gap.barge, true, 'a new phrase after 800 ms of silence interrupts again');
+  // Earlier echo blocks must not block a later clean phrase in the same unit.
+  const clean = new Float32Array(16000);
+  clean.set(p2.subarray(0, Math.floor(0.4 * 16000)), Math.floor(0.6 * 16000));
+  const earlierEcho = [{ startMs: 0, endMs: 300, correlation: 0.95, active: true }, { startMs: 300, endMs: 600, correlation: 0.95, active: true }];
+  gate = new BargeGate();
+  assert.equal(gate.update(clean, { atMs: 1000, playbackActive: true, echoSpans: earlierEcho }).barge, true);
+  gate = new BargeGate();
+  assert.equal(gate.update(clean, { atMs: 1000, playbackActive: true, echoSpans: [{ startMs: 0, endMs: 1000, correlation: 0.95, active: true }] }).barge, false);
+  // An interruption split across units keeps its opening sounds from the previously gated unit.
+  const prev = new Float32Array(16000);
+  for (let i = 0; i < Math.floor(0.8 * 16000); i += 1) prev[i] = 0.2 * Math.sin((2 * Math.PI * 4000 * i) / 16000);
+  const syllable = synthSpeechUnit({ sylMs: 150, gapMs: 0, count: 1 });
+  prev.set(syllable.subarray(0, Math.floor(0.15 * 16000)), Math.floor(0.85 * 16000));
+  const cur = new Float32Array(16000);
+  cur.set(syllable.subarray(0, Math.floor(0.15 * 16000)), 0);
+  gate = new BargeGate();
+  assert.equal(gate.update(prev, { atMs: 1000, playbackActive: true }).barge, false);
+  const split = gate.update(cur, { atMs: 2000, playbackActive: true });
+  assert.equal(split.barge, true);
+  const joined = collectSpeechAudio([{ endMs: 1000, samples: prev }], cur, 2000, split.speechStartMs);
+  assert.ok(joined.length > 3000, `speech from both units is kept: ${joined.length}`);
+  const headPeak = Math.max(...Array.from(joined.subarray(0, 500), Math.abs));
+  assert.ok(headPeak < 0.01, `earlier loud sound before the phrase is trimmed: ${headPeak}`);
+  const phrasePeak = Math.max(...Array.from(joined, Math.abs));
+  assert.ok(phrasePeak > 0.05, `the phrase itself is present: ${phrasePeak}`);
+});
+
+test('headphones keep the microphone live while barge detection still stops playback', () => {
+  const noise = synthNoiseUnit();
+  let gate = new BargeGate();
+  let d = gate.update(noise, { atMs: 1000, playbackActive: true, echoGuarded: false });
+  assert.equal(d.barge, false);
+  assert.equal(d.gated, false, 'headphones never silence the microphone');
+  assert.equal(d.sendAudio, true);
+  const speech = synthSpeechUnit();
+  gate = new BargeGate();
+  d = gate.update(speech, { atMs: 1000, playbackActive: true, echoGuarded: false });
+  assert.equal(d.barge, true, 'sustained user speech still stops playback on headphones');
+  assert.equal(d.gated, false);
+  assert.equal(d.sendAudio, true);
+});
+
+test('uplink packer carries a partial barge onset into the next capture unit without padding gaps', () => {
+  const packer = new UplinkPacker(16000);
+  const onset = new Float32Array(6400).fill(0.5);
+  assert.equal(packer.push(onset).length, 0, 'a 400 ms onset waits for the rest of its one-second unit');
+  assert.equal(packer.pendingSamples, 6400);
+  const next = new Float32Array(16000).fill(0.25);
+  const first = packer.push(next);
+  assert.equal(first.length, 1);
+  assert.equal(first[0].length, 16000);
+  assert.equal(first[0][6399], 0.5);
+  assert.equal(first[0][6400], 0.25, 'captured audio immediately follows the onset, not padded silence');
+  assert.equal(packer.pendingSamples, 6400);
+  assert.equal(packer.pending[0], 0.25);
+  const second = packer.push(new Float32Array(16000).fill(0.125));
+  assert.equal(second.length, 1);
+  assert.equal(second[0][0], 0.25);
+  assert.equal(second[0][6399], 0.25);
+  assert.equal(second[0][6400], 0.125);
+  assert.equal(packer.pendingSamples, 6400);
+  packer.reset();
+  const unit = new Float32Array(16000).fill(0.375);
+  const direct = packer.push(unit);
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].length, 16000);
+  assert.equal(direct[0][0], 0.375, 'a complete unit with no remainder passes through');
+  assert.equal(direct[0][15999], 0.375);
+  assert.equal(packer.pendingSamples, 0);
+  // Discarding a pending partial does not leak it into muted/silent units.
+  packer.push(new Float32Array(6400).fill(0.5));
+  assert.equal(packer.pendingSamples, 6400);
+  packer.reset();
+  assert.equal(packer.pendingSamples, 0);
+  const zeros = packer.push(new Float32Array(16000));
+  assert.equal(zeros.length, 1);
+  assert.equal(zeros[0][0], 0);
+  assert.equal(zeros[0][15999], 0);
+});
+
 test('reference timeline keeps long and queued audio around the capture position', () => {
   // a single chunk longer than the 4 s window is not truncated at write time
   const tl = new ReferenceTimeline(16000 * 4);
@@ -547,7 +857,7 @@ function makeFakeMic(label, deviceId, extra = {}) {
     stopCalls: 0,
     enabled: true,
     listeners: {},
-    getSettings: () => ({ deviceId, echoCancellation: extra.echoCancellation ?? true, sampleRate: 48000, channelCount: 1 }),
+    getSettings: () => ({ deviceId, echoCancellation: extra.echoCancellation ?? true, noiseSuppression: extra.noiseSuppression ?? true, autoGainControl: extra.autoGainControl ?? true, sampleRate: 48000, channelCount: 1 }),
     addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); },
     emit(name) { for (const fn of this.listeners[name] || []) fn(); },
     stop() { this.stopCalls += 1; },
@@ -602,9 +912,13 @@ test('capture asks for echo cancellation with the exact chosen mic and reports w
   assert.equal(await cap.start({ videoMode: 'none' }), true);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].audio.echoCancellation, true);
+  assert.equal(requests[0].audio.noiseSuppression, true);
+  assert.equal(requests[0].audio.autoGainControl, true);
+  assert.equal(requests[0].audio.channelCount, 1);
   assert.equal(requests[0].audio.deviceId.exact, 'mic-1');
   assert.equal(cap.actualDeviceId, 'mic-1');
   assert.equal(cap.browserEchoCancellation, false, 'what getSettings really reports is kept');
+  assert.deepEqual(cap.micTrackSettings, { deviceId: 'mic-1', echoCancellation: false, noiseSuppression: true, autoGainControl: true, sampleRate: 48000, channelCount: 1 });
   assert.equal(cap.deviceLabel, 'Realtek microphone');
   cap.stop();
 });
@@ -954,6 +1268,27 @@ test('call wiring keeps the audio device state, echo guard and playback sink tog
   // call must not read/write the old mic-only key directly anymore, and never guesses echo from names
   assert.doesNotMatch(call, /MIC_PREF/);
   assert.doesNotMatch(call, /echoRisk/);
+  const barge = readFileSync(path.join(ui, 'js/live/barge.js'), 'utf8');
+  assert.match(barge, /export class BargeGate/);
+  assert.match(call, /import \{ BargeGate, collectSpeechAudio, UplinkPacker \} from '\.\/barge\.js'/);
+  assert.match(call, /bargeGate\.update\(unit, \{[\s\S]*?playbackActive[\s\S]*?echoCorrelation/);
+  assert.match(call, /const sendSilence = decision\.barge \? false : \(echoGuarded && \(decision\.gated \|\| stillPlaying\)\)/);
+  assert.match(call, /const headphones = !echoGuarded/);
+  assert.match(call, /await api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones\)/);
+  assert.match(call, /collectSpeechAudio\(gatedHistory, unit, now, decision\.speechStartMs\)/);
+  assert.match(call, /else if \(collectedOnset\) chunks = uplinkPacker\.push\(outUnit\)/);
+  assert.match(call, /decision\.speechStartMs != null && \(decision\.barge \|\| gatedHistory\.length > 0 \|\| decision\.echoExplained\)/);
+  assert.match(call, /else if \(uplinkPacker\.pendingSamples > 0\) chunks = uplinkPacker\.push\(unit\)/);
+  assert.match(call, /onUnit: \(unit, unitEndMs\) => \{ void onAudioUnit\(unit, token, unitEndMs\); \}/);
+  assert.match(call, /const now = Number\.isFinite\(unitEndMs\) \? unitEndMs : performance\.now\(\)/);
+  assert.match(call, /gatedHistory\.push\(\{ endMs: now, samples: new Float32Array\(unit\) \}\)/);
+  assert.match(call, /if \(call\.muted\) \{[\s\S]*?uplinkPacker\.reset\(\);[\s\S]*?\}/);
+  assert.match(call, /if \(call\.muted\) chunks = \[unit\];/);
+  assert.match(call, /A gating boundary ends the previous utterance;[\s\S]*?uplinkPacker\.reset\(\);/);
+  const rustLive = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
+  assert.match(rustLive, /if !headphones && model_speaking \{[\s\S]*?vec!\[0u8; audio\.len\(\)\][\s\S]*?\}/);
+  assert.match(rustLive, /gated = !headphones && \(model_speaking \|\| app\.live\.speech\.is_audible\(\)\)/);
+  assert.match(rustLive, /app\.live\.speech\.audio_units\(pcm, gated\)/);
   // the audio button lives in the shared dock, so it is present both idle and in call
   const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
   assert.match(screen, /'live-audio': \(\) => \{ toggleAudioPanel\(\); \}/);
