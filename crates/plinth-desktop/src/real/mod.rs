@@ -306,6 +306,9 @@ pub fn run() {
             crate::pet::pet_set_visible,
             crate::pet::pet_toggle,
             crate::pet::pet_set_avatar,
+            crate::pet::pet_set_captions,
+            crate::pet::pet_captions_state,
+            crate::pet::pet_set_caption_holes,
             crate::pet::pet_set_size,
             crate::pet::pet_set_position,
             crate::pet::pet_publish,
@@ -463,7 +466,13 @@ pub fn run() {
                         api.prevent_close();
                         crate::pet::hide_from_window(w.app_handle());
                     }
-                    WindowEvent::Moved(pos) => crate::pet::remember_position(pos.x, pos.y),
+                    WindowEvent::Moved(pos) => {
+                        crate::pet::remember_position(pos.x, pos.y);
+                        crate::pet::reposition_captions(w.app_handle());
+                    }
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                        crate::pet::refresh_caption_region(w.app_handle());
+                    }
                     _ => {}
                 }
                 return;
