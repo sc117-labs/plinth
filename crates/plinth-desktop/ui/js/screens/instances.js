@@ -26,8 +26,12 @@ const stateOf = (row) => (STATE[row.state] ? row.state : 'unknown');
 /** A record that published its port: the only state in which the alias is reachable over `/v1`. */
 const serving = (row) => row.state === 'running' && !!row.published;
 const changing = (row) => row.state === 'starting' || row.state === 'stopping';
-/** A valid definition with no engine build selected yet (§1.2: `version`/`backend`/`build_dir` are null together). */
-const noBuild = (row) => !!row.definition && !row.definition.engine?.build_dir;
+/** A record that follows the engine's active build at every start (`EngineRef::follow_active`). It is written with
+ *  the all-null build triple, so it is a valid selection, not a missing one (§1.2). */
+const followsActive = (row) => row.definition?.engine?.follow_active === true;
+/** A valid definition with no engine build selected yet (§1.2: `version`/`backend`/`build_dir` are null together and
+ *  `follow_active` is not set; mirrors `EngineRef::no_build_note()`). */
+const noBuild = (row) => !!row.definition && !row.definition.engine?.build_dir && !followsActive(row);
 
 /** What an operation may be run on. `aria-disabled` keeps the button focusable, so pressing it says why (main.js). */
 const canStart = (row) => !!row.definition && !noBuild(row) && ['stopped', 'failed'].includes(stateOf(row));
@@ -87,12 +91,15 @@ const noBuildBlock = () => `<div class="notice caution ins-nobuild" role="status
 /** The address one instance serves on: the gateway's own loopback port, per alias. */
 const urlOf = (row) => (row.port ? `http://127.0.0.1:${row.port}/v1` : '');
 
-/** The engine and its version, as `engine.json` names the build the record selected. */
+/** The engine and its version, as `engine.json` names the build the record selected. A follow-active record has no
+ *  version in the file (the all-null triple): it says so and never invents the active build's version here. */
 function engineLine(row) {
   const e = row.definition?.engine;
   const id = row.engine || e?.id || '';
   if (!id) return '';
-  return `${ENGINE_NAME[id] || id}${e?.version ? ` ${e.version}` : ''}${e?.backend ? ` · ${e.backend}` : ''}`;
+  const name = ENGINE_NAME[id] || id;
+  if (followsActive(row)) return `${name} · ${t('instances.engine_follows_active')}`;
+  return `${name}${e?.version ? ` ${e.version}` : ''}${e?.backend ? ` · ${e.backend}` : ''}`;
 }
 
 // The stored selection belongs to the definition. It is not a measurement of the live runner.
