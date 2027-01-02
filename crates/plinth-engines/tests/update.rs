@@ -1461,6 +1461,121 @@ fn an_old_downloaded_build_with_a_user_file_or_link_is_not_pruned() {
     assert!(lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("llama-server.exe").is_file(), "the whole old build with the user's file stays");
 }
 
+/// Creates a real directory link for a fixture. A failure is returned with its reason, never silently skipped.
+#[cfg(windows)]
+fn make_dir_link(link: &std::path::Path, target: &std::path::Path) -> std::result::Result<(), String> {
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .map_err(|e| format!("could not run cmd mklink /J: {e}"))?;
+    if out.status.success() && std::fs::symlink_metadata(link).is_ok() {
+        return Ok(());
+    }
+    Err(format!(
+        "cmd mklink /J exited with {}: stdout={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+#[cfg(unix)]
+fn make_dir_link(link: &std::path::Path, target: &std::path::Path) -> std::result::Result<(), String> {
+    std::os::unix::fs::symlink(target, link).map_err(|e| format!("symlink({}, {}) failed: {e}", target.display(), link.display()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn make_dir_link(_link: &std::path::Path, _target: &std::path::Path) -> std::result::Result<(), String> {
+    Err("directory symbolic links and junctions are not supported by this build's test fixture on this platform".into())
+}
+
+fn must_make_dir_link(link: &std::path::Path, target: &std::path::Path) {
+    if let Err(why) = make_dir_link(link, target) {
+        panic!(
+            "could not create the directory-link fixture ({} -> {}): {why}. This platform fixture must be created explicitly; the regression may not silently pass.",
+            link.display(),
+            target.display()
+        );
+    }
+}
+
+fn remove_dir_link(link: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(link);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(link);
+    #[cfg(not(any(windows, unix)))]
+    let _ = link;
+}
+
+#[test]
+fn a_parent_directory_link_outside_the_library_is_not_followed_or_pruned() {
+    let (t, lib, fake) = setup(120);
+    install_fake_recorded(&lib, 100);
+    install_fake_recorded(&lib, 110);
+    plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b120-cpu", None, "test").unwrap();
+    let parent = lib.engines_dir(EngineId::LlamaCpp);
+    let outside = t.path().join("outside-llama-cpp");
+    std::fs::rename(&parent, &outside).unwrap();
+    must_make_dir_link(&parent, &outside);
+
+    // Scanning must not follow the engine parent folder through a link that leaves the library.
+    let listed = builds::installed(&lib);
+    assert!(listed.is_empty(), "a linked engines folder outside the library is not scanned as installed builds: {listed:?}");
+    // Pruning must not delete an out-of-library build reached through the linked parent folder.
+    let rep = fake.updater(&lib).prune_old_builds(EngineId::LlamaCpp).unwrap();
+    assert!(rep.removed.is_empty(), "nothing through the parent directory link is pruned: {rep:?}");
+    assert!(rep.skipped.iter().any(|s| s.contains("not an ordinary folder inside the library")), "the linked parent is reported as skipped: {rep:?}");
+    for build in ["b100-cpu", "b110-cpu", "b120-cpu"] {
+        assert!(outside.join(build).join("llama-server.exe").is_file(), "the out-of-library build {build} stays intact");
+        assert!(outside.join(build).join("engine.json").is_file(), "the out-of-library build {build} keeps its record");
+    }
+    remove_dir_link(&parent);
+}
+
+#[test]
+fn a_build_folder_link_escaping_the_library_is_not_listed_or_pruned() {
+    let (t, lib, fake) = setup(120);
+    install_fake_recorded(&lib, 100);
+    install_fake_recorded(&lib, 110);
+    plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b120-cpu", None, "test").unwrap();
+    let parent = lib.engines_dir(EngineId::LlamaCpp);
+    let dir = parent.join("b100-cpu");
+    let outside = t.path().join("outside-build-b100");
+    std::fs::rename(&dir, &outside).unwrap();
+    must_make_dir_link(&dir, &outside);
+
+    let listed = builds::installed(&lib);
+    assert!(!listed.iter().any(|b| b.build.version == "b100"), "a build folder that is a link outside the library is not listed: {listed:?}");
+    let rep = fake.updater(&lib).prune_old_builds(EngineId::LlamaCpp).unwrap();
+    assert!(rep.removed.is_empty(), "the linked folder outside the library is not pruned: {rep:?}");
+    assert!(outside.join("llama-server.exe").is_file() && outside.join("engine.json").is_file(), "the out-of-library build stays intact");
+    remove_dir_link(&dir);
+}
+
+#[test]
+fn an_old_downloaded_build_containing_a_link_is_not_pruned() {
+    let (t, lib, fake) = setup(120);
+    install_fake_recorded(&lib, 100);
+    install_fake_recorded(&lib, 110);
+    let outside = t.path().join("outside-user-folder");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let link = lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("linked-outside");
+    must_make_dir_link(&link, &outside);
+    plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b120-cpu", None, "test").unwrap();
+    fake.publish(200, "ok");
+    let rep = fake.updater(&lib).update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    let removed: Vec<_> = rep.pruned.iter().map(|p| p.folder.as_str()).collect();
+    assert_eq!(removed, vec!["b110-cpu"], "only the plain old build is pruned: {}", rep.message);
+    assert!(outside.join("keep.txt").is_file(), "the folder a link inside the old build points to is untouched");
+    assert!(lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("engine.json").is_file(), "the build containing a link stays");
+    remove_dir_link(&link);
+}
+
 #[test]
 fn an_update_never_deletes_a_user_directory_at_the_old_predictable_staging_name() {
     let (_t, lib, fake) = setup(120);

@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -424,7 +424,114 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
     std::fs::write(path, bytes).at(path)
 }
 
+fn plain_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !crate::reparse::metadata_is_link(path, &meta))
+}
+
+fn component_matches(actual: &std::ffi::OsStr, expected: &str) -> bool {
+    #[cfg(windows)]
+    {
+        actual.to_string_lossy().eq_ignore_ascii_case(expected)
+    }
+    #[cfg(not(windows))]
+    {
+        actual == std::ffi::OsStr::new(expected)
+    }
+}
+
+fn canonical_relative_matches(root_canonical: &Path, path_canonical: &Path, expected: &[&str]) -> bool {
+    let Ok(rel) = path_canonical.strip_prefix(root_canonical) else { return false };
+    let comps: Vec<_> = rel.components().collect();
+    comps.len() == expected.len()
+        && comps.iter().zip(expected).all(|(component, want)| {
+            matches!(component, Component::Normal(name) if component_matches(name, want))
+        })
+}
+
+/// The validated managed folder `<library>/engines/<engine>`. Every folder below the library root
+/// must be an ordinary directory (no symlink, junction or other reparse point) and the canonical
+/// path must still be exactly `<canonical library root>/engines/<engine>`. The library root itself
+/// may be an alias chosen by the person; only the managed lineage below it is constrained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManagedEngineDir {
+    pub(crate) path: PathBuf,
+    pub(crate) canonical: PathBuf,
+}
+
+pub(crate) fn managed_engine_dir(lib: &Library, engine: EngineId) -> Option<ManagedEngineDir> {
+    let root = lib.root();
+    let root_canonical = std::fs::canonicalize(root).ok()?;
+    let engines = root.join("engines");
+    let parent = engines.join(engine.as_str());
+    if !plain_directory(&engines) || !plain_directory(&parent) {
+        return None;
+    }
+    let engines_canonical = std::fs::canonicalize(&engines).ok()?;
+    let parent_canonical = std::fs::canonicalize(&parent).ok()?;
+    if !canonical_relative_matches(&root_canonical, &engines_canonical, &["engines"])
+        || !canonical_relative_matches(&root_canonical, &parent_canonical, &["engines", engine.as_str()])
+    {
+        return None;
+    }
+    Some(ManagedEngineDir { path: parent, canonical: parent_canonical })
+}
+
+fn ensure_plain_child_dir(parent: &Path, name: &str) -> Result<PathBuf> {
+    let path = parent.join(name);
+    for _ in 0..8 {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !crate::reparse::metadata_is_link(&path, &meta) => return Ok(path),
+            Ok(_) => {
+                return Err(Error::Unsupported(format!(
+                    "{} is a link, junction or not an ordinary folder; Plinth did not import through it",
+                    path.display()
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => return Err(Error::Io { path, source }),
+            },
+            Err(source) => return Err(Error::Io { path, source }),
+        }
+    }
+    Err(Error::Unsupported(format!("{} could not be confirmed as an ordinary folder", path.display())))
+}
+
+fn ensure_managed_engine_dir(lib: &Library, engine: EngineId) -> Result<ManagedEngineDir> {
+    let root = lib.root();
+    std::fs::create_dir_all(root).at(root)?;
+    let engines = ensure_plain_child_dir(root, "engines")?;
+    let parent = ensure_plain_child_dir(&engines, engine.as_str())?;
+    let root_canonical = std::fs::canonicalize(root).at(root)?;
+    let engines_canonical = std::fs::canonicalize(&engines).at(&engines)?;
+    let parent_canonical = std::fs::canonicalize(&parent).at(&parent)?;
+    if !canonical_relative_matches(&root_canonical, &engines_canonical, &["engines"])
+        || !canonical_relative_matches(&root_canonical, &parent_canonical, &["engines", engine.as_str()])
+    {
+        return Err(Error::Unsupported(format!(
+            "{} does not resolve to the library's managed {} folder; Plinth did not import through it",
+            parent.display(),
+            engine.as_str()
+        )));
+    }
+    Ok(ManagedEngineDir { path: parent, canonical: parent_canonical })
+}
+
+/// Whether `dir` is a plain direct child of the validated managed folder, with its canonical path
+/// still directly below the canonical folder. Links and junctions are never followed.
+pub(crate) fn is_plain_managed_child(managed: &ManagedEngineDir, dir: &Path) -> bool {
+    if dir.parent() != Some(managed.path.as_path()) || !plain_directory(dir) {
+        return false;
+    }
+    let Ok(canonical) = std::fs::canonicalize(dir) else { return false };
+    canonical.parent() == Some(managed.canonical.as_path())
+}
+
 pub(crate) fn installed_from(dir: &Path) -> Option<InstalledBuild> {
+    if !plain_directory(dir) {
+        return None;
+    }
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
     let bin_dir = match (&j.mode, &j.external_dir) {
         (InstallMode::Referenced, Some(ext)) => ext.clone(),
@@ -444,12 +551,16 @@ pub(crate) fn installed_from(dir: &Path) -> Option<InstalledBuild> {
 
 /// Builds already in the library. The active build (see [`crate::active`]) comes first; the rest
 /// follow best first (backend rank, then newest). Folders with a `.` in their name (`*.installing`)
-/// are unfinished installs and are skipped.
+/// are unfinished installs and are skipped. Only ordinary build folders that are plain direct
+/// children of a validated `<library>/engines/llama_cpp` are listed: a link or junction in that
+/// parent lineage or at a build folder is never followed.
 pub fn installed(lib: &Library) -> Vec<InstalledBuild> {
-    let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(EngineId::LlamaCpp))
+    let Some(managed) = managed_engine_dir(lib, EngineId::LlamaCpp) else { return Vec::new() };
+    let mut v: Vec<InstalledBuild> = std::fs::read_dir(&managed.path)
         .map(|rd| {
             rd.flatten()
                 .filter(|e| !e.file_name().to_string_lossy().contains('.'))
+                .filter(|e| is_plain_managed_child(&managed, &e.path()))
                 .filter_map(|e| installed_from(&e.path()))
                 .collect()
         })
@@ -471,42 +582,79 @@ fn version_num(v: &str) -> u64 {
 
 /// Hardlinks every file of an existing build into `<library>/engines/llama_cpp/<version>-<backend>/`.
 /// Falls back to a reference when links are impossible (other volume). Never writes into the
-/// source folder and never copies the files.
+/// source folder and never copies the files. The import is staged in a fresh private folder, checked
+/// there, and published with an atomic no-replace rename; an existing target (valid, partial, a file
+/// or a link) is never overwritten or cleaned by a failed attempt.
 pub fn import(lib: &Library, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
+    import_with_linker(lib, found, sink, |from, to| std::fs::hard_link(from, to))
+}
+
+fn import_with_linker(
+    lib: &Library,
+    found: &FoundBuild,
+    sink: &dyn Progress,
+    mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<InstalledBuild> {
     let build = BuildRef { engine: EngineId::LlamaCpp, version: found.version.clone(), backend: found.backend };
-    let dest = lib.build_dir(EngineId::LlamaCpp, &build.dir_name());
-    if let Some(done) = installed_from(&dest) {
-        return Ok(done);
+    let managed = ensure_managed_engine_dir(lib, EngineId::LlamaCpp)?;
+    let dest = managed.path.join(build.dir_name());
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.is_dir() && !crate::reparse::metadata_is_link(&dest, &meta) {
+                if let Some(done) = installed_from(&dest) {
+                    return Ok(done);
+                }
+                return Err(Error::Unsupported(format!(
+                    "{} already exists and is not a valid llama.cpp build; Plinth left it in place and did not import over it",
+                    dest.display()
+                )));
+            }
+            return Err(Error::Unsupported(format!(
+                "{} already exists and is not an ordinary build folder; Plinth left it in place and did not import over it",
+                dest.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(Error::Io { path: dest, source }),
     }
-    std::fs::create_dir_all(&dest).at(&dest)?;
+    let stage = StagingDir::new(&managed.path, "llama-import")?;
+    let staging = stage.path().to_path_buf();
     let task = format!("import {}", build.dir_name());
     let mut linked = 0u64;
-    let mut failure: Option<std::io::Error> = None;
+    let mut failure = false;
+    let mut made: Vec<PathBuf> = Vec::new();
     let entries: Vec<_> = std::fs::read_dir(&found.root).at(&found.root)?.flatten().collect();
     let total = entries.len() as u64;
     for e in &entries {
         if crate::engine_build::is_import_metadata_file(&e.file_name().to_string_lossy()) || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue; // top-level files only: llama.cpp release zips are flat
         }
-        if let Err(err) = std::fs::hard_link(e.path(), dest.join(e.file_name())) {
-            failure = Some(err);
-            break;
-        }
-        linked += 1;
-        sink.event(ProgressEvent { task: task.clone(), done_bytes: linked, total_bytes: Some(total), message: None });
-    }
-    let (mode, external) = match failure {
-        None => (InstallMode::Hardlinked, None),
-        Some(_) => {
-            // Remove only the links we made; the originals are untouched.
-            for e in std::fs::read_dir(&dest).at(&dest)?.flatten() {
-                let _ = std::fs::remove_file(e.path());
+        let target = staging.join(e.file_name());
+        match link(&e.path(), &target) {
+            Ok(()) => {
+                made.push(target);
+                linked += 1;
+                sink.event(ProgressEvent { task: task.clone(), done_bytes: linked, total_bytes: Some(total), message: None });
             }
-            (InstallMode::Referenced, Some(found.root.clone()))
+            Err(_) => {
+                failure = true;
+                break;
+            }
         }
+    }
+    let (mode, external) = if !failure {
+        (InstallMode::Hardlinked, None)
+    } else {
+        // Another volume (or any link failure): the build stays where the person keeps it and the
+        // library only records where it is (issue #39, part 5). Nothing is copied and the source is
+        // never written to. Remove only the links this run made inside its own staging folder.
+        for p in &made {
+            let _ = std::fs::remove_file(p);
+        }
+        (InstallMode::Referenced, Some(found.root.clone()))
     };
     write_json(
-        &dest.join(ENGINE_JSON),
+        &staging.join(ENGINE_JSON),
         &EngineJson {
             engine: EngineId::LlamaCpp,
             version: found.version.clone(),
@@ -519,6 +667,29 @@ pub fn import(lib: &Library, found: &FoundBuild, sink: &dyn Progress) -> Result<
             source: None,
         },
     )?;
+    // Validate the complete record in the private staging folder before publishing anything.
+    if installed_from(&staging).is_none() {
+        return Err(Error::NoBuild { engine: "llama.cpp".into() });
+    }
+    match crate::fsretry::rename_no_replace_atomic(&staging, &dest) {
+        Ok(()) => {
+            stage.disarm();
+        }
+        Err(e) => {
+            let existing = std::fs::symlink_metadata(&dest)
+                .is_ok_and(|meta| meta.is_dir() && !crate::reparse::metadata_is_link(&dest, &meta))
+                .then(|| installed_from(&dest))
+                .flatten();
+            if let Some(done) = existing {
+                return Ok(done);
+            }
+            return Err(Error::Unsupported(format!(
+                "{} already exists or appeared while the import was being published ({}); Plinth left it untouched and did not overwrite or remove it",
+                dest.display(),
+                e.error
+            )));
+        }
+    }
     installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
 }
 
@@ -979,6 +1150,126 @@ mod tests {
         let again = import(&lib, &found, &crate::adapter::NoProgress).unwrap();
         assert_eq!(again.root, b.root);
         assert_eq!(installed(&lib).len(), 1);
+    }
+
+    #[test]
+    fn import_does_not_touch_a_preexisting_invalid_target_with_user_notes() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("my-notes.txt"), b"precious user notes").unwrap();
+        std::fs::write(dest.join(ENGINE_JSON), b"{ broken user record").unwrap();
+        let err = import(&lib, &found, &crate::adapter::NoProgress).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(dest.join("my-notes.txt")).unwrap(), b"precious user notes", "an existing invalid target and the user's notes are left untouched");
+        assert_eq!(std::fs::read(dest.join(ENGINE_JSON)).unwrap(), b"{ broken user record", "the broken record in the pre-existing target is not overwritten");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2, "nothing was imported into the pre-existing target folder");
+    }
+
+    #[test]
+    fn import_does_not_touch_a_preexisting_user_file_at_the_target_path() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"user file with the build folder's name").unwrap();
+        let err = import(&lib, &found, &crate::adapter::NoProgress).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"user file with the build folder's name", "a same-name user file is left untouched");
+        assert_eq!(std::fs::read_dir(dest.parent().unwrap()).unwrap().filter(|e| e.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().starts_with(".plinth-staging-"))).count(), 0);
+    }
+
+    #[test]
+    fn import_does_not_delete_preexisting_files_when_a_hardlink_would_fail() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        std::fs::create_dir_all(&dest).unwrap();
+        // A pre-existing file with the same name as a source file makes the old direct hardlink fail;
+        // its cleanup loop then deleted every top-level entry of the target folder, notes included.
+        std::fs::write(dest.join(SERVER_EXE), b"user's own server file").unwrap();
+        std::fs::write(dest.join("my-notes.txt"), b"precious user notes").unwrap();
+        let err = import(&lib, &found, &crate::adapter::NoProgress).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(dest.join("my-notes.txt")).unwrap(), b"precious user notes", "notes survive a failed import");
+        assert_eq!(std::fs::read(dest.join(SERVER_EXE)).unwrap(), b"user's own server file", "the same-name user file survives a failed import");
+        assert!(!dest.join("ggml.dll").exists());
+        assert!(!dest.join(ENGINE_JSON).exists(), "no install record was written into the pre-existing folder");
+    }
+
+    #[test]
+    fn import_clean_build_leaves_no_private_staging_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let b = import(&lib, &found, &crate::adapter::NoProgress).unwrap();
+        assert!(b.server_exe.is_file());
+        let parent = lib.engines_dir(EngineId::LlamaCpp);
+        let leftovers: Vec<_> = std::fs::read_dir(&parent).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".plinth-staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "a successful import publishes its staging folder and leaves no staging behind: {:?}", leftovers.iter().map(|e| e.path()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn hardlink_failure_falls_back_to_a_reference_and_cleans_only_its_staged_links() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let calls = std::cell::Cell::new(0u32);
+        let b = import_with_linker(&lib, &found, &crate::adapter::NoProgress, |from, to| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 1 {
+                std::fs::hard_link(from, to)
+            } else {
+                // Like a hardlink refused across volumes (EXDEV on Unix, cross-device on Windows).
+                Err(std::io::Error::from_raw_os_error(18))
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2, "the simulated cross-volume failure happens after one link was staged");
+        assert_eq!(b.mode, InstallMode::Referenced);
+        assert_eq!(b.bin_dir, src, "the referenced build still runs from its source folder");
+        assert_eq!(b.server_exe, src.join(SERVER_EXE));
+        assert!(src.join("ggml.dll").is_file(), "the source folder is untouched");
+        let entries: Vec<_> = std::fs::read_dir(&b.root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries, vec![ENGINE_JSON], "only the reference record is published, no staged links remain: {entries:?}");
+        let parent = lib.engines_dir(EngineId::LlamaCpp);
+        assert!(std::fs::read_dir(&parent).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".plinth-staging-")), "the failed attempt's staging folder is gone");
+        assert_eq!(installed(&lib).len(), 1);
+    }
+
+    #[test]
+    fn a_target_appearing_during_staging_is_never_overwritten_and_only_staging_is_cleaned() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::LlamaCpp, &BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: Backend::Cpu }.dir_name());
+        let dest_for_link = dest.clone();
+        let err = import_with_linker(&lib, &found, &crate::adapter::NoProgress, move |from, to| {
+            if std::fs::symlink_metadata(&dest_for_link).is_err() {
+                std::fs::create_dir(&dest_for_link).unwrap();
+                std::fs::write(dest_for_link.join("my-notes.txt"), b"appeared during import").unwrap();
+            }
+            std::fs::hard_link(from, to)
+        })
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(dest.join("my-notes.txt")).unwrap(), b"appeared during import", "a target that appeared while staging is left untouched");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "the attempt did not overwrite or add anything to the target");
+        let parent = lib.engines_dir(EngineId::LlamaCpp);
+        assert!(std::fs::read_dir(&parent).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".plinth-staging-")), "only the attempt's own private staging folder was cleaned");
     }
 
     fn cpu_build() -> BuildRef {

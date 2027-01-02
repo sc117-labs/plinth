@@ -219,6 +219,14 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Atomic same-volume no-replace move for a directory publication or quarantine, with the bounded
+/// Windows in-use retry. Unlike [`rename_no_replace`], this never falls back to a check-then-rename
+/// on systems where the atomic primitive is unavailable: it returns [`io::ErrorKind::Unsupported`]
+/// instead, so callers can refuse safely rather than risk replacing an existing target.
+pub(crate) fn rename_no_replace_atomic(from: &Path, to: &Path) -> Result<(), RetryError> {
+    retry_in_use_detailed(SETTLE, || std::thread::sleep(PAUSE), || move_file_no_replace(from, to))
+}
+
 /// Move one file to a path that must not already exist, using an atomic same-volume
 /// no-replace primitive. There is no check-then-rename and no cross-volume copy.
 ///
@@ -402,6 +410,24 @@ mod tests {
         std::fs::write(src.join("new.txt"), b"new").unwrap();
         let free = t.path().join("free");
         rename_no_replace(&src, &free).unwrap();
+        assert!(free.join("new.txt").is_file() && !src.exists());
+    }
+
+    #[test]
+    fn atomic_no_replace_moves_a_directory_and_refuses_an_existing_target() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        let existing = t.path().join("existing");
+        let free = t.path().join("free");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("new.txt"), b"new").unwrap();
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("keep.txt"), b"keep").unwrap();
+        let err = rename_no_replace_atomic(&src, &existing).unwrap_err();
+        assert_eq!(err.error.kind(), std::io::ErrorKind::AlreadyExists, "{err:?}");
+        assert_eq!(std::fs::read(existing.join("keep.txt")).unwrap(), b"keep");
+        assert!(src.join("new.txt").is_file(), "the refused move left the source in place");
+        rename_no_replace_atomic(&src, &free).unwrap();
         assert!(free.join("new.txt").is_file() && !src.exists());
     }
 
