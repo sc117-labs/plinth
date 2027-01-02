@@ -88,6 +88,12 @@ function fieldValueText(key, value) {
   return String(value);
 }
 
+/** The model-default half of a row override chip, saying explicitly when the model has no default. */
+function modelDefaultChipText(key, value) {
+  if (value === null || value === undefined) return t('instances.launch_chip_model_unset');
+  return t('instances.launch_chip_model', { value: fieldValueText(key, value) });
+}
+
 /** The source line of the model default value (where on the model page it came from). */
 function modelSourceText(row) {
   const profile = row.launch_defaults?.profile;
@@ -196,19 +202,16 @@ function rowHtml(row) {
   const overrideChips = overrides.map((fieldKey) => {
     const f = fields.find((x) => x.key === fieldKey) || { key: fieldKey, effective: null, model: null };
     const key = hasExtraOverride(f) ? 'instances.launch_chip_extra' : 'instances.launch_chip';
-    return `<span class="chip sand ins-launch-chip" data-field="${esc(fieldKey)}">${ico('edit', true)}${esc(t(key, { field: fieldLabel(fieldKey), value: fieldValueText(fieldKey, f.effective), model: fieldValueText(fieldKey, f.model) }))}</span>`;
+    return `<span class="chip sand ins-launch-chip" data-field="${esc(fieldKey)}">${ico('edit', true)}${esc(t(key, { field: fieldLabel(fieldKey), value: fieldValueText(fieldKey, f.effective), model: modelDefaultChipText(fieldKey, f.model) }))}</span>`;
   }).join('');
   const activeVersion = bs.active_version || bs.active || '';
   const switchBuild = bs.behind && bs.active_build_dir
     ? `<button class="btn btn-outline sm" type="button" data-action="ins-use-build" data-alias="${esc(row.alias)}" data-build-dir="${esc(bs.active_build_dir)}" data-version="${esc(activeVersion)}" data-scope="${instancesScopeToken()}"${canChangeBuild(row) ? '' : ` aria-disabled="true" title="${esc(t('instances.stop_to_change_build'))}"`}>${ico('refresh', true)}${esc(t('instances.switch_to_build', { version: activeVersion }))}</button>`
     : '';
-  const launchRow = `<div class="ins-launch-row">
-    <span class="chips ins-launch-chips">${overrideChips}</span>
-    <span class="chips ins-launch-actions">
-      <button class="btn btn-ghost sm" type="button" data-action="ins-launch" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('tuning', true)}${esc(t('instances.launch_settings'))}</button>
-      ${switchBuild}
-    </span>
-  </div>`;
+  const launchChips = overrideChips
+    ? `<div class="ins-launch-row"><span class="chips ins-launch-chips">${overrideChips}</span></div>`
+    : '';
+  const launchActions = `<button class="btn btn-ghost sm" type="button" data-action="ins-launch" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('tuning', true)}${esc(t('instances.launch_settings'))}</button>${switchBuild}`;
   return `<div class="row ins-row" data-alias="${esc(row.alias)}" data-state="${st}">
     <span class="thumb th-${ENGINE_BADGE[d?.engine?.id] || 'mist'}">${ico(ENGINE_ICON[d?.engine?.id] || 'terminal')}</span>
     <span class="grow">
@@ -218,15 +221,18 @@ function rowHtml(row) {
       ${url ? `<span class="t-meta mono ins-serves">${esc(t('instances.serves', { url }))}</span>` : exit}
       ${noBuild(row) ? noBuildBlock() : ''}
       ${row.error ? refusalBlock({ code: 'instance_unreadable', params: { detail: row.error } }) : ''}
-      ${d ? launchRow : ''}
+      ${launchChips}
       ${modelAlias || device || processId ? foldMore(`ins-${row.alias}`, `${modelAlias}${device ? `<span class="t-meta ins-what">${esc(t('instances.saved_device', { device }))}</span>` : ''}${processId}`) : ''}
     </span>
-    <span class="ins-act"><span class="chips">
-      <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
-      <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
-    </span></span>
+    <span class="ins-act">
+      <span class="chips ins-act-main">
+        <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
+        <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
+        <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
+        <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
+      </span>
+      ${d ? `<span class="chips ins-act-launch">${launchActions}</span>` : ''}
+    </span>
   </div>`;
 }
 
@@ -403,11 +409,14 @@ function launchDialogHtml(row) {
     const canReset = !!row.launch_defaults && savedOverridden(f) && editable;
     const chip = `${savedOverridden(f) ? `<span class="badge sand plain ins-launch-override">${ico('edit', true)}${esc(t('instances.launch_override'))}</span>` : ''}${hasExtraOverride(f) ? `<span class="badge sand plain ins-launch-extra-override">${ico('warning', true)}${esc(t('instances.launch_extra_override'))}</span>` : ''}`;
     const extra = hasExtraOverride(f) ? `<span class="chip sand ins-launch-extra">${ico('warning', true)}${esc(t('instances.launch_extra_effective', { value: fieldValueText(f.key, f.effective) }))}</span>` : '';
-    return `<div class="ins-launch-line${f.overridden ? ' is-override' : ''}" data-field="${esc(f.key)}">
+    const reset = savedOverridden(f) && row.launch_defaults
+      ? `<span class="ins-launch-line-actions"><button class="btn btn-outline sm" type="button" data-action="il-use-default" data-field="${esc(f.key)}"${canReset ? '' : ' aria-disabled="true"'}>${ico('reset', true)}${esc(t('instances.launch_use_default'))}</button></span>`
+      : '';
+    return `<div class="ins-launch-line${f.overridden ? ' is-override' : ''}" data-field="${esc(f.key)}" data-saved-override="${savedOverridden(f) ? 'true' : 'false'}">
       <span class="ins-launch-name"><span class="t-item">${esc(fieldLabel(f.key))}</span>${chip}</span>
       <span class="t-meta mono ins-launch-model" data-role="model-value" data-col="${esc(t('instances.launch_model_default'))}">${esc(fieldValueText(f.key, f.model))}</span>
       <span class="ins-launch-use" data-col="${esc(t('instances.launch_will_use'))}">${extra}${launchInputHtml(f, row)}</span>
-      <span class="ins-launch-line-actions"><button class="btn btn-outline sm" type="button" data-action="il-use-default" data-field="${esc(f.key)}"${canReset ? '' : ' aria-disabled="true"'}>${ico('reset', true)}${esc(t('instances.launch_use_default'))}</button></span>
+      ${reset}
     </div>`;
   }).join('');
   const notices = [];
@@ -417,12 +426,10 @@ function launchDialogHtml(row) {
   if (L.notice) notices.push(`<div class="notice ok-note ins-launch-undo" role="status">${ico('success')}<span class="grow">${esc(L.notice)}</span>${L.undo ? `<button class="btn btn-outline sm" type="button" data-action="il-undo"${L.busy ? ' aria-disabled="true"' : ''}>${ico('reset', true)}${esc(t('instances.launch_undo'))}</button>` : ''}</div>`);
   const canAll = editable && !!row.launch_defaults && overridable.length > 0;
   const hasDraft = Object.keys(L.draft).length > 0;
-  const alias = esc(row.alias);
+  const info = infoButton(t('instances.launch_settings'),
+    `${infoLine('info', esc(t('instances.launch_intro')))}${infoLine('info', `<span data-role="model-source">${esc(t('instances.launch_source', { source: modelSourceText(row) }))}</span>`)}`);
   return `<div class="in ins-launch-dialog">
-    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${alias}</p><h2 class="t-section" id="il-t">${esc(t('instances.launch_title', { alias: row.alias }))}</h2></div>
-      <button class="btn btn-ghost sm" type="button" data-action="il-close">${ico('close', true)}${esc(t('common.close'))}</button></header>
-    <p class="t-meta">${esc(t('instances.launch_intro'))}</p>
-    <p class="t-meta" data-role="model-source">${esc(t('instances.launch_source', { source: modelSourceText(row) }))}</p>
+    <header class="dm-head"><div class="grow"><div class="title-info"><h2 class="t-section" id="il-t">${esc(t('instances.launch_title', { alias: row.alias }))}</h2>${info}</div></div></header>
     ${notices.join('')}
     <div class="ins-launch-table" role="group" aria-label="${esc(t('instances.launch_settings'))}">
       <div class="ins-launch-head t-meta"><span></span><span>${esc(t('instances.launch_model_default'))}</span><span>${esc(t('instances.launch_will_use'))}</span><span></span></div>

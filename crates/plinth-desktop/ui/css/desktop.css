@@ -543,7 +543,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .ins-list .ins-title .t-item { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; }
 .ins-alias { font-weight: 600; color: var(--color-ink); overflow-wrap: anywhere; }
 .ins-what, .ins-serves, .ins-exit, .ins-migrated { overflow-wrap: anywhere; }
-.ins-act { justify-items: end; }
+.ins-act { display: grid; gap: var(--space-4); justify-items: end; }
 .ins-act .chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-4); }
 .ins-list .ins-row .ins-nobuild, .ins-list .ins-row .ins-err { margin-top: var(--space-4); }
 .ins-err { padding: var(--space-8) var(--space-12); }
@@ -1142,16 +1142,16 @@ details[open] > summary:not(.think > summary, .chat-cloud > summary, .chat-cut >
 /* ---- issue #849: instance launch provenance, pinned builds, full log + diagnostics in the run bar ---- */
 .ins-launch-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-8); min-width: 0; }
 .ins-launch-row .chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
-.ins-launch-actions { margin-inline-start: auto; }
 .ins-launch-chip { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
 .ins-pin { white-space: normal; height: auto; }
 .ins-log-actions { flex-wrap: wrap; justify-content: flex-end; }
 .ins-logs > header { flex-wrap: wrap; gap: var(--space-8); }
 #dlg-instance-launch { width: min(780px, calc(100vw - var(--space-34))); }
+.ins-launch-dialog .title-info h2 { margin: 0; }
 .ins-launch-dialog .ins-launch-table { display: grid; gap: var(--space-8); }
 .ins-launch-head, .ins-launch-line {
   display: grid;
-  grid-template-columns: minmax(130px, 1.05fr) minmax(92px, .8fr) minmax(130px, 1.15fr) auto;
+  grid-template-columns: minmax(160px, 1.35fr) minmax(84px, .72fr) minmax(130px, 1fr) 180px;
   gap: var(--space-8);
   align-items: center;
 }
@@ -1184,5 +1184,4 @@ details[open] > summary:not(.think > summary, .chat-cloud > summary, .chat-cut >
   .ins-launch-use { grid-column: 1 / -1; }
   .ins-launch-use::before { content: attr(data-col); display: block; margin-bottom: var(--space-2); font: var(--type-meta); color: var(--color-secondary); }
   .ins-launch-line-actions { grid-column: 1 / -1; justify-content: flex-start; }
-  .ins-launch-row .ins-launch-actions { margin-inline-start: 0; }
 }

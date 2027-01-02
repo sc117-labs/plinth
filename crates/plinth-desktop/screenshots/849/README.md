@@ -11,13 +11,16 @@ attempted; the running instance uses the fake llama.cpp loopback server.
 Screenshots:
 
 - `instances-zh-dark.png`, `instances-zh-light.png`: instance rows with the pinned-build chip `固定 v0.7.1`,
-  the explicit `切换到 v0.12.0` action, launch-override chips showing the model value next to the effective value,
-  and the `启动设置` entry; the `follower` row follows the active build.
+  the `启动设置` and `切换到 v0.12.0` actions in the same right-aligned action area as start/stop/restart/logs,
+  launch-override chips naming the model default (`模型默认 32768` / `模型默认未设置`), and the `follower` row
+  following the active build.
 - `launch-dialog-zh-dark.png`, `launch-dialog-zh-light.png`: per-field model default vs effective value, override
-  chip, `使用模型默认值`, `全部使用模型默认值`, `保存修改`.
+  chip, `使用模型默认值` only on overridden rows, explanatory lines and model-default source in the title's info
+  popover, a single `关闭` in the footer, `全部使用模型默认值`, `保存修改`.
 - `launch-reset-undo-zh-dark.png`: after resetting one field, the other explicit setting is untouched and Undo is
   offered.
-- `instances-720x400-zh-dark.png`, `instances-720x400-zh-light.png`: the same rows at the minimum window.
+- `instances-720x400-zh-dark.png`, `instances-720x400-zh-light.png`: the same rows at the minimum window, with all
+  row action buttons sharing the same left edge.
 - `launch-dialog-720x400-zh-dark.png`, `launch-dialog-720x400-zh-light.png`: the stacked dialog at 720x400.
 - `workspace-running-zh-dark.png`, `workspace-running-zh-light.png`: the running run bar with `完整日志` and
   `导出诊断包`.
@@ -27,4 +30,4 @@ Screenshots:
 - `failed-instance-logs-zh-dark.png`, `failed-instance-logs-zh-light.png`: a failed instance's log card with the
   same full-log and diagnostics entries.
 - `workspace-*-720x400-zh-*.png`: the running run bar at 720x400.
-- `proof.txt`: the 31 acceptance checks that passed.
+- `proof.txt`: the 38 acceptance checks that passed.

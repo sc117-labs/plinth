@@ -147,7 +147,24 @@ try {
   let dflt = await rowText('default');
   check('the old default instance shows a short pinned-build chip with v0.7.1', dflt.includes('固定 v0.7.1'), dflt.replace(/\s+/g, ' '));
   check('it offers an explicit action to switch to the current v0.12.0 build', dflt.includes('切换到 v0.12.0') && await page.locator('[data-action="ins-use-build"][data-alias="default"]').count() === 1);
-  check('the launch override chip shows the effective context next to the model value', dflt.includes('上下文长度 205824 · 模型 32768'), dflt.replace(/\s+/g, ' '));
+  check('the launch override chip names the effective context and the model default', dflt.includes('上下文长度 205824 · 模型默认 32768') && dflt.includes('CPU 线程 6 · 模型默认未设置'), dflt.replace(/\s+/g, ' '));
+  const actionGeom = async () => page.evaluate(() => {
+    const row = document.querySelector('.ins-row[data-alias="default"]');
+    const act = row?.querySelector('.ins-act');
+    if (!act) return null;
+    const groups = [...act.children].filter((c) => c.classList?.contains('chips'));
+    return {
+      inGrow: !!row.querySelector('.ins-launch-row [data-action="ins-launch"], .ins-launch-row [data-action="ins-use-build"]'),
+      groups: groups.map((g) => {
+        const bs = [...g.querySelectorAll('.btn')];
+        const first = bs[0]?.getBoundingClientRect();
+        const last = bs[bs.length - 1]?.getBoundingClientRect();
+        return { actions: bs.map((b) => b.dataset.action), firstLeft: first?.left, lastRight: last?.right };
+      }),
+    };
+  });
+  const geom1280 = await actionGeom();
+  check('saved-model row actions share one aligned action area, right edges flush', geom1280 && !geom1280.inGrow && geom1280.groups.length === 2 && geom1280.groups.some((g) => g.actions.includes('ins-launch')) && geom1280.groups.some((g) => g.actions.includes('ins-use-build')) && Math.abs(geom1280.groups[0].lastRight - geom1280.groups[1].lastRight) <= 1, JSON.stringify(geom1280));
   const followerRow = await rowText('follower');
   check('the follow_active row says it follows the active build and has Start enabled', followerRow.includes('跟随活动构建') && !followerRow.includes('还没有选引擎版本') && await page.locator('[data-action="ins-start"][data-alias="follower"]').getAttribute('aria-disabled') !== 'true', followerRow.replace(/\s+/g, ' '));
   await theme('dark'); await shot('instances-zh-dark');
@@ -168,6 +185,27 @@ try {
   });
   check('launch settings dialog shows model default and effective value labels', dlg.includes('模型默认值') && dlg.includes('实际使用') && ctxRow.model === '32768' && ctxRow.value === '205824', JSON.stringify(ctxRow));
   check('the overridden field carries the override chip and Use model default action', ctxRow.chip && dlg.includes('实例覆盖') && dlg.includes('使用模型默认值') && dlg.includes('全部使用模型默认值'));
+  const dialogChrome = await page.evaluate(() => {
+    const d = document.getElementById('dlg-instance-launch');
+    const closers = [...d.querySelectorAll('[data-action="il-close"]')];
+    return {
+      eyebrows: d.querySelectorAll('.t-eyebrow').length,
+      closers: closers.length,
+      visibleClosers: closers.filter((b) => b.getClientRects().length > 0).length,
+      infoBtn: !!d.querySelector('.title-info .info-btn'),
+      rows: [...d.querySelectorAll('.ins-launch-line')].map((r) => ({ key: r.dataset.field, saved: r.dataset.savedOverride, reset: !!r.querySelector('[data-action="il-use-default"]') })),
+    };
+  });
+  check('launch dialog has no repeated eyebrow and exactly one Close button', dialogChrome.eyebrows === 0 && dialogChrome.closers === 1 && dialogChrome.visibleClosers === 1 && dialogChrome.infoBtn, JSON.stringify(dialogChrome));
+  check('Use model default appears only on rows saved as overrides', dialogChrome.rows.length > 0 && dialogChrome.rows.every((r) => r.reset === (r.saved === 'true')), JSON.stringify(dialogChrome.rows));
+  check('the two explanatory lines are not inline in the dialog', !dlg.includes('实例值会覆盖模型页') && !dlg.includes('模型默认值来源'), dlg.replace(/\s+/g, ' ').slice(0, 320));
+  await page.click('#dlg-instance-launch .title-info .info-btn');
+  await page.waitForTimeout(300);
+  const infoText = await page.locator('#info-card').innerText();
+  check('info popover holds the explanatory lines and model default source', infoText.includes('实例值会覆盖模型页') && infoText.includes('模型默认值来源'), infoText.replace(/\s+/g, ' '));
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  check('Esc closes the info popover without closing the launch dialog', await page.locator('#dlg-instance-launch[open]').count() === 1 && await page.locator('#info-card:popover-open').count() === 0);
   await shot('launch-dialog-zh-dark');
   await theme('light'); await shot('launch-dialog-zh-light');
 
@@ -200,6 +238,8 @@ try {
   await page.waitForTimeout(500);
   await page.evaluate(() => { const m = document.getElementById('main'); const row = document.querySelector('.ins-row[data-alias="default"]'); m.scrollTop += row.getBoundingClientRect().top - m.getBoundingClientRect().top - 8; });
   await page.waitForTimeout(300);
+  const geom720 = await actionGeom();
+  check('at 720x400 all row action buttons share the same left edge', geom720 && !geom720.inGrow && geom720.groups.length === 2 && Math.abs(geom720.groups[0].firstLeft - geom720.groups[1].firstLeft) <= 1, JSON.stringify(geom720));
   await theme('dark'); await shot('instances-720x400-zh-dark');
   await theme('light'); await shot('instances-720x400-zh-light');
   const overflow = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));

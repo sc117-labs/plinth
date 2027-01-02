@@ -265,8 +265,8 @@ test('a stopped instance shows its model alias and stopped/not-loaded hint with 
       assert.ok(disabled(out, 'ins-stop', 'alpha'), `${lang}: Stop stays disabled while stopped`);
       assert.match(rows[0], /data-action="ins-start" data-alias="alpha"/, `${lang}: Start binds this alias`);
       assert.deepEqual(rows[0].match(/data-action="[^"]+"/g), [
-        'data-action="ins-launch"', 'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"',
-      ], `${lang}: the row carries launch settings and the four lifecycle actions`);
+        'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"', 'data-action="ins-launch"',
+      ], `${lang}: the row carries the four lifecycle actions and launch settings in one action area`);
       // Running row shows its model alias but never the stopped/not-loaded hint.
       assert.ok(rows[1].includes(esc(t('instances.model_alias', { model_alias: 'beta-chat' }))), `${lang}: a running model alias is shown`);
       assert.ok(!rows[1].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped hint is not shown while running`);
@@ -751,8 +751,31 @@ test('pinned builds show a short chip and an explicit switch action, in both lan
       assert.match(out, /data-action="ins-use-build"[^>]*data-build-dir="engines\/llama_cpp\/v0\.12\.0-cpu"/, `${lang}: switch action targets the active build`);
       assert.ok(out.includes(esc(t('instances.switch_to_build', { version: 'v0.12.0' }))), `${lang}: the action names the current build`);
       assert.ok(!/aria-disabled="true"[^>]*data-action="ins-use-build"|data-action="ins-use-build"[^>]*aria-disabled="true"/.test(out), `${lang}: a stopped instance can switch explicitly`);
-      assert.ok(out.includes(esc(t('instances.launch_chip', { field: t('params.context'), value: '205824', model: '32768' }))), `${lang}: the row chip shows the effective value next to the model value`);
+      assert.ok(out.includes(esc(t('instances.launch_chip', { field: t('params.context'), value: '205824', model: t('instances.launch_chip_model', { value: '32768' }) }))), `${lang}: the row chip names the effective value and the model default`);
+      assert.ok(out.includes(esc(t('instances.launch_chip', { field: t('params.threads'), value: '6', model: t('instances.launch_chip_model_unset') }))), `${lang}: an unset model default is named as such`);
       assert.ok(out.includes(esc(t('instances.launch_settings'))), `${lang}: launch settings are reachable from the row`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+test('launch settings and the build switch share the row action area, in both languages', () => {
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [LAUNCH_ROW()] });
+      const out = html();
+      const row = out.split('class="row ins-row"').slice(1)[0];
+      const actStart = row.indexOf('<span class="ins-act">');
+      assert.ok(actStart > 0, `${lang}: the row has one action area`);
+      const act = row.slice(actStart);
+      assert.match(act, /class="chips ins-act-main"/, `${lang}: lifecycle actions are in the action area`);
+      assert.match(act, /class="chips ins-act-launch"/, `${lang}: launch settings and switch share the same action area`);
+      assert.match(act, /data-action="ins-launch"/, `${lang}: launch settings is in the action area`);
+      assert.match(act, /data-action="ins-use-build"/, `${lang}: the build switch is in the action area`);
+      const content = row.slice(0, actStart);
+      assert.ok(!content.includes('data-action="ins-launch"') && !content.includes('data-action="ins-use-build"'), `${lang}: neither launch action sits in the text column`);
     }
   } finally {
     i18n.setLanguage('zh-CN');
@@ -799,8 +822,17 @@ test('launch settings dialog marks overrides, resets only the chosen field or al
     assert.ok(dlg.includes(esc(t('instances.launch_will_use'))), 'and the effective value column');
     assert.ok(dlg.includes('32768') && dlg.includes('205824'), 'both the model value and the instance value are shown');
     assert.ok(dlg.includes(esc(t('instances.launch_override'))), 'the overridden field carries a chip');
-    assert.ok(dlg.includes(esc(t('instances.launch_use_default'))), 'each field offers Use model default');
-    assert.ok(dlg.includes(esc(t('instances.launch_use_all'))), 'and the dialog offers using all model defaults');
+    assert.ok(dlg.includes(esc(t('instances.launch_use_all'))), 'the dialog offers using all model defaults');
+    assert.equal((dlg.match(/data-action="il-close"/g) || []).length, 1, 'the dialog has exactly one Close button');
+    assert.ok(!dlg.includes('t-eyebrow'), 'the title is not repeated by an eyebrow');
+    assert.ok(dlg.includes('info-btn') && dlg.includes(esc(t('instances.launch_intro'))) && dlg.includes(esc(t('instances.launch_source', { source: t('instances.launch_source_file') }))), 'the explanatory lines live in the info popover template');
+    assert.ok(!dlg.includes(`<p class="t-meta">${esc(t('instances.launch_intro'))}</p>`), 'the explanatory lines are not standalone paragraphs');
+    const lines = dlg.split('<div class="ins-launch-line').slice(1);
+    const lineFor = (key) => lines.find((line) => line.includes(`data-field="${key}"`));
+    assert.ok(lineFor('context')?.includes('data-action="il-use-default"'), 'an overridden field offers Use model default');
+    assert.ok(lineFor('threads')?.includes('data-action="il-use-default"'), 'every overridden field offers Use model default');
+    assert.ok(lineFor('preset') && !lineFor('preset').includes('il-use-default'), 'a field at the model default gets no reset button');
+    assert.equal(dlg.match(/data-action="il-use-default"/g).length, 2, 'only the overridden rows carry a reset button');
     // The reset for one field sends only that field.
     await screen.actions['il-use-default']({ dataset: { field: 'context' } });
     assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 32768 }] });
@@ -830,6 +862,28 @@ test('launch settings dialog marks overrides, resets only the chosen field or al
   } finally {
     i18n.setLanguage('zh-CN');
     globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+test('launch dialog chrome and overridden-only resets hold in both languages', async () => {
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [LAUNCH_ROW()] });
+      const scope = String(store.instancesScopeToken());
+      await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+      const dlg = launchDlg.innerHTML;
+      assert.equal((dlg.match(/data-action="il-close"/g) || []).length, 1, `${lang}: one Close button`);
+      assert.ok(!dlg.includes('t-eyebrow'), `${lang}: no repeated title eyebrow`);
+      assert.ok(dlg.includes('info-btn') && dlg.includes(esc(t('instances.launch_intro'))) && dlg.includes(esc(t('instances.launch_source', { source: t('instances.launch_source_file') }))), `${lang}: explanatory lines live in the info popover`);
+      const lines = dlg.split('<div class="ins-launch-line').slice(1);
+      const lineFor = (key) => lines.find((line) => line.includes(`data-field="${key}"`));
+      assert.ok(lineFor('context')?.includes('il-use-default') && lineFor('threads')?.includes('il-use-default'), `${lang}: overridden rows offer Use model default`);
+      assert.ok(lineFor('preset') && !lineFor('preset').includes('il-use-default'), `${lang}: a default row has no greyed reset button`);
+      await screen.actions['il-close']({});
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
   }
 });
 
@@ -1044,7 +1098,7 @@ test('an extra-argument override shows its effective value separately and a rese
     i18n.setLanguage('zh-CN');
     setup({ rows: [row] });
     const out = html();
-    assert.ok(out.includes(esc(t('instances.launch_chip_extra', { field: t('params.threads'), value: '4', model: t('instances.launch_not_set') }))), 'the row chip names the extra-argument override and its effective value');
+    assert.ok(out.includes(esc(t('instances.launch_chip_extra', { field: t('params.threads'), value: '4', model: t('instances.launch_chip_model_unset') }))), 'the row chip names the extra-argument override, its effective value and the unset model default');
     const scope = String(store.instancesScopeToken());
     await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
     const dlg = launchDlg.innerHTML;

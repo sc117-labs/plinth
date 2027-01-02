@@ -5222,7 +5222,7 @@
   "instances.launch_on": "On",
   "instances.launch_off": "Off",
   "instances.launch_auto": "Auto",
-  "instances.launch_chip": "{field} {value} · model {model}",
+  "instances.launch_chip": "{field} {value} · {model}",
   "instances.launch_reset_one": "{field} now uses the model default",
   "instances.launch_reset_all": "{count} settings now use the model defaults",
   "instances.launch_saved_changes": "{count} changes saved",
@@ -5260,8 +5260,10 @@
   "params.vision_max_tokens": "Image tokens per picture",
   "instances.launch_extra_override": "Extra-argument override",
   "instances.launch_extra_effective": "Extra args: {value}",
-  "instances.launch_chip_extra": "{field} {value} · extra args · model {model}",
+  "instances.launch_chip_extra": "{field} {value} · extra args · {model}",
   "instances.launch_saved_value": "Saved value",
   "instances.launch_reset_extra_still": "Saved value reset; extra arguments still use {value}",
-  "instances.launch_reset_all_extra": "Saved values reset; extra arguments still override some fields"
+  "instances.launch_reset_all_extra": "Saved values reset; extra arguments still override some fields",
+  "instances.launch_chip_model": "model default {value}",
+  "instances.launch_chip_model_unset": "model default not set"
 }

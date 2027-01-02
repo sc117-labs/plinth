@@ -5222,7 +5222,7 @@
   "instances.launch_on": "开",
   "instances.launch_off": "关",
   "instances.launch_auto": "自动",
-  "instances.launch_chip": "{field} {value} · 模型 {model}",
+  "instances.launch_chip": "{field} {value} · {model}",
   "instances.launch_reset_one": "{field} 已改用模型默认值",
   "instances.launch_reset_all": "{count} 项设置已改用模型默认值",
   "instances.launch_saved_changes": "已保存 {count} 项修改",
@@ -5260,8 +5260,10 @@
   "params.vision_max_tokens": "每张图的图像 token 数",
   "instances.launch_extra_override": "附加参数覆盖",
   "instances.launch_extra_effective": "附加参数：{value}",
-  "instances.launch_chip_extra": "{field} {value} · 附加参数 · 模型 {model}",
+  "instances.launch_chip_extra": "{field} {value} · 附加参数 · {model}",
   "instances.launch_saved_value": "保存值",
   "instances.launch_reset_extra_still": "已重置保存值；附加参数仍使用 {value}",
-  "instances.launch_reset_all_extra": "已重置保存值；附加参数仍覆盖部分字段"
+  "instances.launch_reset_all_extra": "已重置保存值；附加参数仍覆盖部分字段",
+  "instances.launch_chip_model": "模型默认 {value}",
+  "instances.launch_chip_model_unset": "模型默认未设置"
 }
