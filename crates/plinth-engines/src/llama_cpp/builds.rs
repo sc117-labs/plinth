@@ -821,15 +821,25 @@ pub(crate) fn test_build(lib: &Library, version: &str, backend: Backend, extra_f
     finalize_download(&staging, &dest, &build, None, source).expect("the test build is written the way an install writes one")
 }
 
-/// Whether `dir` still holds exactly the files its install record (`engine.json` -> `source.files`) lists,
-/// ignoring Plinth's own capability record (`plinth-caps.json`, which probes may update) and the install record
-/// itself. Links, junctions and extra files end the match: automatic pruning must never delete a folder to which
-/// a person added their own files.
-pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(), String> {
-    let j: EngineJson = std::fs::read(dir.join(ENGINE_JSON))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or_else(|| "its install record (engine.json) cannot be read".to_string())?;
+/// A verified downloaded install: the files `engine.json` -> `source.files` lists and the metadata
+/// files beside it (`engine.json` itself and any existing `plinth-caps.json` records), all with
+/// the size and SHA-256 seen when the folder was verified.
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadInstall {
+    pub(crate) files: Vec<FileRecord>,
+    pub(crate) metadata: Vec<FileRecord>,
+}
+
+/// Verify that `dir` still holds exactly the files its install record (`engine.json` -> `source.files`)
+/// lists, ignoring Plinth's own capability record (`plinth-caps.json`, which probes may update) and the
+/// install record itself. Links, junctions and extra files end the match: automatic pruning must never
+/// delete a folder to which a person added their own files. Returns the verified file list and snapshots
+/// of the metadata files so the caller can remove only exactly what was verified. Links, junctions,
+/// extra entries and changed files in the metadata are refused too.
+pub(crate) fn verify_download_install(dir: &Path) -> std::result::Result<DownloadInstall, String> {
+    let engine_path = dir.join(ENGINE_JSON);
+    let engine_bytes = std::fs::read(&engine_path).map_err(|_| "its install record (engine.json) cannot be read".to_string())?;
+    let j: EngineJson = serde_json::from_slice(&engine_bytes).map_err(|_| "its install record (engine.json) cannot be read".to_string())?;
     if j.mode != InstallMode::Downloaded {
         return Err("it was not installed by Plinth (its record is not a downloaded install)".into());
     }
@@ -837,7 +847,17 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
     if src.files.is_empty() {
         return Err("its install record has an empty file list".into());
     }
-    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, FileRecord>) -> std::result::Result<(), String> {
+    let mut metadata = vec![FileRecord {
+        path: ENGINE_JSON.into(),
+        size: engine_bytes.len() as u64,
+        sha256: plinth_core::hash::sha256_bytes(&engine_bytes),
+    }];
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<String, FileRecord>,
+        metadata: &mut Vec<FileRecord>,
+    ) -> std::result::Result<(), String> {
         let rd = std::fs::read_dir(dir).map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
         for e in rd {
             let e = e.map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
@@ -847,7 +867,7 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
                 return Err(format!("{} is a link or junction", p.display()));
             }
             if meta.is_dir() {
-                walk(root, &p, out)?;
+                walk(root, &p, out, metadata)?;
             } else if meta.is_file() {
                 let rel = p
                     .strip_prefix(root)
@@ -856,11 +876,15 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join("/");
-                if rel == ENGINE_JSON || crate::caps::record::is_record_name(&rel) {
+                if rel == ENGINE_JSON {
                     continue;
                 }
                 let size = meta.len();
                 let sha256 = crate::download::sha256_file(&p).map_err(|e| e.to_string())?;
+                if crate::caps::record::is_record_name(&rel) {
+                    metadata.push(FileRecord { path: rel, size, sha256 });
+                    continue;
+                }
                 out.insert(rel.clone(), FileRecord { path: rel, size, sha256 });
             } else {
                 return Err(format!("{} is not a plain file or folder", p.display()));
@@ -869,11 +893,12 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
         Ok(())
     }
     let mut now = std::collections::BTreeMap::new();
-    walk(dir, dir, &mut now)?;
+    walk(dir, dir, &mut now, &mut metadata)?;
     let mut was: std::collections::BTreeMap<String, FileRecord> = src
         .files
-        .into_iter()
+        .iter()
         .filter(|f| f.path != ENGINE_JSON && !crate::caps::record::is_record_name(&f.path))
+        .cloned()
         .map(|f| (f.path.clone(), f))
         .collect();
     if let Some(path) = was.keys().find(|p| !now.contains_key(*p)) {
@@ -888,7 +913,20 @@ pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(
             return Err(format!("{} was changed", path));
         }
     }
-    Ok(())
+    let mut files: Vec<FileRecord> = src
+        .files
+        .into_iter()
+        .filter(|f| f.path != ENGINE_JSON && !crate::caps::record::is_record_name(&f.path))
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    metadata.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(DownloadInstall { files, metadata })
+}
+
+/// Whether `dir` still holds exactly the files its install record (`engine.json` -> `source.files`) lists.
+#[allow(dead_code)]
+pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(), String> {
+    verify_download_install(dir).map(|_| ())
 }
 
 /// Every file below `dir` (except the install record itself), sorted by path.

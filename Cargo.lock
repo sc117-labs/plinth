@@ -3327,6 +3327,7 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "libc",
  "nvml-wrapper",
  "plinth-core",
  "plinth-hub",
