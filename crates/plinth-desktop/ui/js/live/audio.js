@@ -17,7 +17,6 @@ export function cleanDeviceLabel(label) {
 // Device names are localized by Windows, so match the common local words as well as English.
 const HEADPHONES_RE = /headphone|headset|earphone|earbud|airpods|earpods|\bbuds\b|(?:in|over|on)[- ]ear\b|\bwh-[a-z0-9]|\bwf-[a-z0-9]|quietcomfort|\bqc ?\d{2}\b|powerbeats|beats (?:solo|studio|fit|flex)|\u8033\u673a|\u8033\u6a5f|\u8033\u9ea6|\u8033\u9ea5|\u8033\u585e|\u30d8\u30c3\u30c9\u30d5\u30a9\u30f3|\u30d8\u30c3\u30c9\u30db\u30f3|\u30d8\u30c3\u30c9\u30bb\u30c3\u30c8|\u30a4\u30e4\u30db\u30f3|\ud5e4\ub4dc\ud3f0|\ud5e4\ub4dc\uc14b|\uc774\uc5b4\ud3f0|casque|\u00e9couteur|oreillette|\u043d\u0430\u0443\u0448\u043d\u0438\u043a|\u0433\u0430\u0440\u043d\u0438\u0442\u0443\u0440|kopfh\u00f6rer|auricular|aud\u00edfono|cuffie|auricolar/i;
 const SPEAKER_RE = /speaker|soundbar|sound bar|boombox|subwoofer|homepod|beats pill|speakerphone|spdif|digital output|\u5916\u653e|\u97f3\u7bb1|\u97f3\u54cd|\u97f3\u97ff|\u626c\u58f0\u5668|\u63da\u8072\u5668|\u5587\u53ed|\u30b9\u30d4\u30fc\u30ab\u30fc|\uc2a4\ud53c\ucee4|haut-parleur|enceinte|\u0434\u0438\u043d\u0430\u043c\u0438\u043a|\u043a\u043e\u043b\u043e\u043d\u043a|lautsprecher|altavo|parlante|bocina|altoparlant|hdmi|displayport|display audio|airplay|nvidia high definition audio|\u6570\u5b57\u8f93\u51fa|\u6578\u4f4d\u8f38\u51fa/i;
-const BUILTIN_RE = /built-?in|internal|integrated|microphone array|array microphone|realtek|high definition audio|conexant|synaptics|cirrus|intel smart sound|amd audio|\u5185\u7f6e|\u5167\u5efa|\u9635\u5217|\u9663\u5217|\u7b14\u8bb0\u672c|\u7b46\u9ec3/i;
 
 /** 'headphones' | 'speaker' | 'unknown' from an output label. */
 export function outputKind(label) {
@@ -26,20 +25,6 @@ export function outputKind(label) {
   if (HEADPHONES_RE.test(s)) return 'headphones';
   if (SPEAKER_RE.test(s)) return 'speaker';
   return 'unknown';
-}
-
-/** 'headset' | 'builtin' | 'unknown' from an input label. */
-export function inputKind(label) {
-  const s = cleanDeviceLabel(label);
-  if (!s) return 'unknown';
-  if (HEADPHONES_RE.test(s)) return 'headset';
-  if (BUILTIN_RE.test(s)) return 'builtin';
-  return 'unknown';
-}
-
-/** Likely leakage: speakers plus a built-in microphone. Unknown or headset labels never claim risk. */
-export function echoRiskFor(inputLabel, outputLabel) {
-  return inputKind(inputLabel) === 'builtin' && outputKind(outputLabel) === 'speaker';
 }
 
 function parsePref(value) {

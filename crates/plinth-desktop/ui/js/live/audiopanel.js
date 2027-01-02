@@ -1,6 +1,6 @@
 // The Live audio-device button and its small panel: microphone + speaker/headphones, remembered
-// choices, a live microphone level bar and one short notice only when a device is missing, echo is
-// likely or echo was detected. The button sits in the dock in idle and in-call states.
+// choices, a live microphone level bar and one short notice only when a chosen device is missing or
+// speaker audio really leaks past the echo guard. The button sits in the dock in idle and in-call states.
 import { esc, ico } from '../util.js';
 import { t, ta, raw } from '../i18n.js';
 import { cleanDeviceLabel } from './audio.js';
@@ -97,8 +97,8 @@ export function paintAudioPanel(root, call) {
   if (!root || !call) return;
   const button = root.querySelector('#live-audio-btn');
   const mark = root.querySelector('#live-audio-mark');
-  const echoState = call.echoDetected ? 'detected' : call.echoRisk ? 'likely' : '';
-  const tip = echoState === 'detected' ? t('live.echo_detected_tip') : echoState === 'likely' ? t('live.echo_likely_tip') : t('live.audio_title');
+  const echoState = call.echoDetected ? 'detected' : '';
+  const tip = echoState ? t('live.echo_detected_tip') : t('live.audio_title');
   if (button) {
     button.title = tip;
     button.setAttribute('aria-label', `${t('live.audio_title')}${echoState ? ` — ${tip}` : ''}`);
@@ -112,7 +112,7 @@ export function paintAudioPanel(root, call) {
     echo.hidden = !echoState;
     echo.dataset.echo = echoState;
     if (echoState) {
-      const key = echoState === 'detected' ? 'live.echo_detected' : 'live.echo_likely';
+      const key = 'live.echo_detected';
       const html = `${ico('warning', true)}<span>${esc(t(key))}</span>`;
       if (echo.dataset.key !== key) {
         echo.innerHTML = html;
