@@ -2060,6 +2060,7 @@ impl EngineHost {
                 }
             }
         }
+        let supervisor_restart = restart.is_some();
         if let Some(r) = restart {
             if let Some(selection) = &basalt_switch {
                 selection.check()?;
@@ -2187,7 +2188,22 @@ impl EngineHost {
             }
         }
         let kept_running = deferred_adopted.as_ref().is_some_and(|ad| self.adopted_run().as_ref() == Some(ad));
-        if let Some((engine, root, snapshot)) = deferred_in_place_handoff {
+        // A successful in-place Control repair that leaves an adopted runner for the desktop to
+        // restart keeps its pre-repair record snapshot until that restart succeeds. Besides the
+        // deferred workbench preflight path, this covers stop-first adopted saved instances where
+        // the host stopped the runner before the update and the desktop restarts it afterwards.
+        let handoff = deferred_in_place_handoff.or_else(|| {
+            if !had_adopted || supervisor_restart {
+                return None;
+            }
+            let report = update.as_ref()?;
+            if report.outcome != crate::update::UpdateOutcome::Updated || !report.in_place_repair {
+                return None;
+            }
+            let (root, snapshot) = repair_snapshot.as_ref()?;
+            Some((engine, root.clone(), snapshot.clone()))
+        });
+        if let Some((engine, root, snapshot)) = handoff {
             *self.pending_in_place_repair.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingInPlaceRepair { engine, root, snapshot });
         }
         Ok(UpdateAndRestart { basalt_switch, update, update_error, kept_running, restarted, restart_error, rolled_back, rollback_error, old_build_restarted, old_build_restart_error })

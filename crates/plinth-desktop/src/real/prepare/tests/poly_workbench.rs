@@ -1617,42 +1617,38 @@ struct RepairRig {
     old_manifest: Vec<u8>,
 }
 
-async fn repair_rig(start_model: bool) -> RepairRig {
-    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
-    let tmp = tempfile::tempdir().unwrap();
-    let (app, lib, layer, host, _, _) = desktop_routing_rig(&tmp).await;
-    *app.ui.lock().unwrap() = json!({"notifications": false});
-    *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
-        cpu: None,
-        memory: None,
-        gpus: vec![],
-        cuda_driver_version: None,
-        volumes: vec![],
-        os: None,
-        summary: Default::default(),
-        notes: vec![],
-        probe_ms: 0,
-    }));
-    let handle = exact_llama_handle(&app);
-    let repo = "local/repair";
-    let file = "Model.gguf";
+struct RepairLibrary {
+    feed: PolyUpdateFeed,
+    env: PolyGithubEnv,
+    id: &'static str,
+    approved: plinth_engines::types::InputIdentity,
+    model_path: PathBuf,
+    target_dir_name: String,
+    target_root: PathBuf,
+    old_control: PathBuf,
+    old_control_files: Vec<(PathBuf, Vec<u8>)>,
+    old_engine_json: Vec<u8>,
+    old_manifest: Vec<u8>,
+}
+
+async fn install_repair_library(app: &Arc<App>, lib: &plinth_engines::Library) -> RepairLibrary {
     let id = "local/repair/main/Model.gguf";
     let model_path = lib.root().join("models").join(id);
     fs::create_dir_all(model_path.parent().unwrap()).unwrap();
     fs::write(&model_path, arch_gguf_bytes("unlisted", "Poly")).unwrap();
     let model = ModelFiles::from_gguf(&model_path).unwrap();
-    plinth_engines::qwen4::resolve_content(&lib, &model, &NoProgress).unwrap();
-    let approved = plinth_engines::qwen4::input_identity(&lib, &model);
+    plinth_engines::qwen4::resolve_content(lib, &model, &NoProgress).unwrap();
+    let approved = plinth_engines::qwen4::input_identity(lib, &model);
 
     // Install the target release as a Plinth-managed download, then emulate the pre-fix state:
     // the same release's engine/manifest with its Control reference pointing at the old 461eeedf source.
-    let (_old_fixture, _, _, _) = update_poly_build(&lib, "0.1.65");
-    plinth_engines::active::write(&lib, EngineId::Polystrata, "0.1.65-cuda13", None, "fixture").unwrap();
+    let (_old_fixture, _, _, _) = update_poly_build(lib, "0.1.65");
+    plinth_engines::active::write(lib, EngineId::Polystrata, "0.1.65-cuda13", None, "fixture").unwrap();
     let fake = plinth_engines::contract::fake::helper_executable();
     let (asset, archive) = poly_release_archive("0.1.66", "deadbeef12345678", &fake);
     let feed = PolyUpdateFeed::start(TEST_POLY_TAG, asset, archive);
     let env = PolyGithubEnv::activate(&feed);
-    let updater = tokio::task::block_in_place(|| crate::real::engupd::make_updater(&app, lib.root())).unwrap();
+    let updater = tokio::task::block_in_place(|| crate::real::engupd::make_updater(app, lib.root())).unwrap();
     let installed = tokio::task::block_in_place(|| {
         updater.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress)
     })
@@ -1702,9 +1698,57 @@ async fn repair_rig(start_model: bool) -> RepairRig {
     .unwrap();
     let old_build = plinth_engines::engine_build::installed_from(&target_root).unwrap();
     assert_eq!(old_build.components.get("control_dir"), Some(&old_control));
-    prepare_tokenizer_with_adapter(&lib, &old_build, &model_path).expect("the old Control's tokenizer is prepared");
+    prepare_tokenizer_with_adapter(lib, &old_build, &model_path).expect("the old Control's tokenizer is prepared");
     let old_engine_json = fs::read(&engine_json_path).unwrap();
     let old_manifest = fs::read(target_root.join("plinth-build-manifest.json")).unwrap();
+
+    RepairLibrary {
+        feed,
+        env,
+        id,
+        approved,
+        model_path,
+        target_dir_name,
+        target_root,
+        old_control,
+        old_control_files,
+        old_engine_json,
+        old_manifest,
+    }
+}
+
+async fn repair_rig(start_model: bool) -> RepairRig {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, lib, layer, host, _, _) = desktop_routing_rig(&tmp).await;
+    *app.ui.lock().unwrap() = json!({"notifications": false});
+    *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+        cpu: None,
+        memory: None,
+        gpus: vec![],
+        cuda_driver_version: None,
+        volumes: vec![],
+        os: None,
+        summary: Default::default(),
+        notes: vec![],
+        probe_ms: 0,
+    }));
+    let handle = exact_llama_handle(&app);
+    let repo = "local/repair";
+    let file = "Model.gguf";
+    let RepairLibrary {
+        feed,
+        env,
+        id,
+        approved,
+        model_path: _,
+        target_dir_name,
+        target_root,
+        old_control,
+        old_control_files,
+        old_engine_json,
+        old_manifest,
+    } = install_repair_library(&app, &lib).await;
 
     let (old_generation, old_pid, old_instance_id) = if start_model {
         app.gateway_is_live(host.gateway.addr());
@@ -1738,6 +1782,107 @@ async fn repair_rig(start_model: bool) -> RepairRig {
         old_generation,
         old_pid,
         old_instance_id,
+        target_dir_name,
+        target_root,
+        old_control,
+        old_control_files,
+        old_engine_json,
+        old_manifest,
+    }
+}
+
+async fn persistent_adopted_repair_rig() -> RepairRig {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = plinth_engines::Library::new(tmp.path().join("lib"));
+    let app = Arc::new(App::for_test(tmp.path()));
+    app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+    *app.ui.lock().unwrap() = json!({"notifications": false});
+    *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+        cpu: None,
+        memory: None,
+        gpus: vec![],
+        cuda_driver_version: None,
+        volumes: vec![],
+        os: None,
+        summary: Default::default(),
+        notes: vec![],
+        probe_ms: 0,
+    }));
+    let handle = exact_llama_handle(&app);
+    let RepairLibrary {
+        feed,
+        env,
+        id,
+        approved,
+        model_path,
+        target_dir_name,
+        target_root,
+        old_control,
+        old_control_files,
+        old_engine_json,
+        old_manifest,
+    } = install_repair_library(&app, &lib).await;
+    let sha = plinth_core::hash::sha256_file(&model_path).unwrap().0;
+    let size = fs::metadata(&model_path).unwrap().len();
+    let def = plinth_engines::instances::Instance::new(
+        "repair-saved",
+        None,
+        plinth_engines::instances::EngineRef::new(EngineId::Polystrata, "0.1.66+deadbeef", plinth_engines::Backend::Cuda13, None),
+        plinth_engines::instances::ModelRef {
+            sha256: Some(sha),
+            library_id: id.into(),
+            name: "Model.gguf".into(),
+            size_bytes: size,
+            shards: 1,
+        },
+        plinth_engines::instances::LaunchParams {
+            preset: plinth_engines::types::PresetId::LowVram,
+            ..Default::default()
+        },
+    );
+    plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        local_token: crate::real::hub::local_token(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+    let manager = plinth_engines::manage::HostManager::attach(&host, plinth_engines::manage::library_factory(lib.clone()));
+    manager.set_hardware_override(Some(plinth_engines::hardware::HardwareFacts::default()));
+    let layer = Arc::new(crate::real::instances::Instances::build(&lib, None, manager, &data, true).unwrap());
+    host.set_adopted_registry(Some(layer.registry.clone()));
+    *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+    *app.instances.lock().unwrap() = Some(layer.clone());
+    let matched = crate::real::prepare::match_instance_for(&lib.root(), "local/repair", "Model.gguf", None, Some(id))
+        .await
+        .expect("the saved PolyStrata instance matches its model row");
+    crate::real::prepare::start_adopted_inner(&app, Some(&handle), &matched, None)
+        .await
+        .unwrap_or_else(|u| panic!("the saved PolyStrata instance starts on the old Control: {}", u.english()));
+    app.gateway_is_live(host.gateway.addr());
+    let old_ad = host.adopted_run().expect("saved PolyStrata instance adopted");
+    let old_page = app.instance.lock().unwrap().clone();
+    assert_eq!(old_page.state, "running");
+    assert_eq!(desktop_turn(&app, "old-control-saved").await, "ok");
+    RepairRig {
+        _tmp: tmp,
+        app,
+        lib,
+        layer,
+        host,
+        handle,
+        _feed: feed,
+        _env: env,
+        id,
+        approved,
+        old_generation: old_ad.generation,
+        old_pid: old_page.pid,
+        old_instance_id: old_page.instance_id,
         target_dir_name,
         target_root,
         old_control,
@@ -1811,6 +1956,7 @@ async fn poly_control_repair_with_running_workbench_swaps_control_and_restarts_m
     assert_eq!(page.state, "running");
     assert_ne!(page.pid, rig.old_pid);
     assert_eq!(desktop_turn(app, "repaired-control").await, "ok");
+    assert!(!host.restore_pending_in_place_repair(EngineId::Polystrata).unwrap(), "the successful workbench repair snapshot is discarded");
 
     // A second check sees the repaired pair as current and a repeated update is AlreadyLatest.
     engine::stop_instance_locked_inner(app, None).await.unwrap();
@@ -1945,4 +2091,115 @@ async fn poly_control_repair_without_running_model_repairs_and_next_update_is_al
     })
     .unwrap();
     assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_control_repair_saved_adopted_restart_failure_restores_records_and_restarts_old_model() {
+    let rig = persistent_adopted_repair_rig().await;
+    let (app, host) = (&rig.app, &rig.host);
+    let gate = app.test_gate("engupd.stopped");
+    let task = spawn_repair_update(&rig, "poly-repair-saved-restart-fail");
+    tokio::time::timeout(std::time::Duration::from_secs(60), gate.reached()).await.unwrap();
+    let repaired_control = plinth_engines::engine_build::installed_from(&rig.target_root)
+        .unwrap()
+        .components
+        .get("control_dir")
+        .cloned()
+        .expect("the repaired Control is committed before restart");
+    assert_ne!(repaired_control, rig.old_control);
+    fs::remove_file(repaired_control.join("serve/server.py")).unwrap();
+    gate.open();
+    let result = task.await.unwrap();
+    eprintln!("REPAIR_SAVED_RESTART_FAIL {result}");
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(result["failed_step"], "restart", "{result}");
+    assert_eq!(result["in_place_repair"], true, "{result}");
+    assert_eq!(result["model"]["rolled_back"], true, "{result}");
+    assert_eq!(result["model"]["old_build_restarted"], true, "{result}");
+    assert_eq!(result["model"]["restart_error"], true, "{result}");
+    assert!(result["model"]["rollback_error"].is_null(), "{result}");
+    let detail = result["result"]["params"]["detail"].as_str().unwrap_or("");
+    assert!(!detail.contains("no saved record snapshot belonged to this repair"), "{result}");
+    assert_eq!(plinth_engines::active::read(&rig.lib, EngineId::Polystrata).unwrap().active, rig.target_dir_name);
+    assert_old_records_and_control(&rig);
+    let running = host.running().expect("the saved instance was restarted on the original Control");
+    assert_eq!(running.build.version, "0.1.66+deadbeef");
+    assert_eq!(running.alias, "repair-saved");
+    assert_eq!(app.instance.lock().unwrap().state, "running");
+    assert_eq!(desktop_turn(app, "restored-old-control-saved").await, "ok");
+    assert!(!host.restore_pending_in_place_repair(EngineId::Polystrata).unwrap(), "the restored repair snapshot is cleared");
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_control_repair_saved_adopted_success_swaps_control_and_clears_snapshot() {
+    let rig = persistent_adopted_repair_rig().await;
+    let (app, lib, host) = (&rig.app, &rig.lib, &rig.host);
+    let result = spawn_repair_update(&rig, "poly-repair-saved-success").await.unwrap();
+    eprintln!("REPAIR_SAVED_SUCCESS {result}");
+    assert_eq!(result["outcome"], "updated", "{result}");
+    assert_eq!(result["in_place_repair"], true, "{result}");
+    assert_eq!(result["from"], "0.1.66+deadbeef", "{result}");
+    assert_eq!(result["to"], "0.1.66+deadbeef", "{result}");
+    assert_eq!(result["model"]["restarted"], true, "{result}");
+    assert!(result["model"]["rollback_error"].is_null(), "{result}");
+    assert_eq!(plinth_engines::active::read(lib, EngineId::Polystrata).unwrap().active, rig.target_dir_name);
+    let repaired = plinth_engines::engine_build::installed_from(&rig.target_root).unwrap();
+    let new_control = repaired.components.get("control_dir").expect("the repaired Control reference");
+    assert_ne!(new_control, &rig.old_control);
+    assert!(new_control.join("serve/server.py").is_file());
+    for (path, bytes) in &rig.old_control_files {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "the old Control folder is kept");
+    }
+    let running = host.running().expect("the saved instance restarted with the repaired Control");
+    assert_eq!(running.build.version, "0.1.66+deadbeef");
+    assert_eq!(running.alias, "repair-saved");
+    assert_eq!(app.instance.lock().unwrap().state, "running");
+    assert_eq!(desktop_turn(app, "repaired-control-saved").await, "ok");
+    assert!(!host.restore_pending_in_place_repair(EngineId::Polystrata).unwrap(), "the successful saved repair snapshot is discarded and does not leak");
+    assert_eq!(plinth_engines::engine_build::installed_from(&rig.target_root).unwrap().components.get("control_dir"), Some(new_control));
+
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+    let updater = tokio::task::block_in_place(|| crate::real::engupd::make_updater(app, lib.root())).unwrap();
+    let check = tokio::task::block_in_place(|| updater.check(EngineId::Polystrata, true));
+    assert!(!check.update_available && !check.control_repair, "the repaired pair is current: {check:?}");
+    let again = tokio::task::block_in_place(|| {
+        updater.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress)
+    })
+    .unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_control_repair_saved_adopted_restore_failure_keeps_snapshot_for_retry() {
+    let rig = persistent_adopted_repair_rig().await;
+    let (app, host) = (&rig.app, &rig.host);
+    let gate = app.test_gate("engupd.stopped");
+    let task = spawn_repair_update(&rig, "poly-repair-saved-restore-fail");
+    tokio::time::timeout(std::time::Duration::from_secs(60), gate.reached()).await.unwrap();
+    let repaired_control = plinth_engines::engine_build::installed_from(&rig.target_root)
+        .unwrap()
+        .components
+        .get("control_dir")
+        .cloned()
+        .expect("the repaired Control is committed before restart");
+    assert_ne!(repaired_control, rig.old_control);
+    fs::remove_file(repaired_control.join("serve/server.py")).unwrap();
+    let engine_json_path = rig.target_root.join("engine.json");
+    fs::remove_file(&engine_json_path).unwrap();
+    fs::create_dir(&engine_json_path).unwrap();
+    gate.open();
+    let result = task.await.unwrap();
+    eprintln!("REPAIR_SAVED_RESTORE_FAIL {result}");
+    assert_eq!(result["outcome"], "failed", "{result}");
+    assert_eq!(result["failed_step"], "restart", "{result}");
+    assert_eq!(result["model"]["rolled_back"], false, "{result}");
+    assert_eq!(result["model"]["rollback_failed"], true, "{result}");
+    let rollback_error = result["model"]["rollback_error"].as_str().unwrap_or("");
+    assert!(rollback_error.contains("could not be restored"), "{result}");
+    assert!(host.running().is_none(), "the failed restore leaves the model stopped");
+    fs::remove_dir(&engine_json_path).unwrap();
+    assert!(host.restore_pending_in_place_repair(EngineId::Polystrata).unwrap(), "the failed restore kept the repair snapshot for a retry");
+    assert_old_records_and_control(&rig);
+    assert!(!host.restore_pending_in_place_repair(EngineId::Polystrata).unwrap(), "a successful retry consumes the snapshot");
 }

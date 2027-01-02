@@ -779,6 +779,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let mut recovered = false;
     let mut pointer_restored = false;
     let mut restored_selection = None;
+    // Keep the host's exact pre-repair snapshot if restoring it failed, so the error leaves a
+    // retryable snapshot rather than dropping the only in-memory copy of the old records.
+    let mut keep_pending_repair = false;
     if follow_active {
         if let Some(err) = restart_error.as_ref().filter(|err| err.coded.code != Code::SwitchBusy) {
             #[cfg(test)]
@@ -796,7 +799,10 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 match host.restore_pending_in_place_repair(engine) {
                     Ok(true) => pointer_restored = true,
                     Ok(false) => recovery_error = Some("the previous build records could not be restored: no saved record snapshot belonged to this repair".into()),
-                    Err(e) => recovery_error = Some(format!("the previous build records could not be restored: {e}")),
+                    Err(e) => {
+                        keep_pending_repair = true;
+                        recovery_error = Some(format!("the previous build records could not be restored: {e}"));
+                    }
                 }
             } else if engine == EngineId::Basalt {
                 match plinth_engines::active::BasaltSwitch::required(basalt_switch)
@@ -900,7 +906,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             "rolled_back": pointer_restored, "restart_error": restart_error.is_some(),
             "restart_detail": restart_error.as_ref().map(UiErr::english),
         });
-        host.discard_pending_in_place_repair(engine);
+        if !keep_pending_repair {
+            host.discard_pending_in_place_repair(engine);
+        }
         return Ok(value);
     }
     if stopped_by_user && pointer_restored && recovery_error.is_none() {
@@ -942,7 +950,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 let restored = if in_place_repair { "The previous build records were restored" } else { "The previous build was restored" };
                 u.message = format!("{} {restored}, but the adopted model could not start on it either: {why}", u.message);
             } else {
-                if staged || engine == EngineId::Basalt {
+                if staged || engine == EngineId::Basalt || in_place_repair {
                     u.outcome = UpdateOutcome::Failed;
                     u.failed_step = Some("restart".into());
                     u.result = Coded::new(Code::UpdateSwitchFailed);
@@ -981,7 +989,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         value["model"]["restart_error"] = json!(false);
         value["model"]["old_build_restarted"] = json!(false);
     }
-    host.discard_pending_in_place_repair(engine);
+    if !keep_pending_repair {
+        host.discard_pending_in_place_repair(engine);
+    }
     Ok(value)
 }
 

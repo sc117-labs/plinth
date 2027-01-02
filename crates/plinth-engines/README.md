@@ -856,10 +856,12 @@ CUDA also requires `polystrata == release` and CUDA 13, and validates `commit` w
 (`461eeedf`), missing or damaged, the check reports a Control repair and the update installs the
 paired Control into a private generation, smoke-tests it and rewrites only the build's Control
 reference and manifest under the destination lock (no engine replacement; old Control folders and
-the previous build stay). A staged desktop repair of a running PolyStrata workbench model keeps the
-old process through preflight, prepares the new tokenizer after the records commit, and restores the
-saved engine.json/manifest (then restarts the old model) if preflight or restart fails, preserving
-the unchanged active pointer without requiring a normal switch token. Old builds and their old Control folders (including `461eeedf` and the
+the previous build stay). A desktop repair of a running PolyStrata workbench or saved adopted built
+instance keeps the old process through preflight when staged, prepares the new tokenizer after the
+records commit, and keeps a pre-repair engine.json/manifest snapshot until the restart succeeds; if
+preflight or restart fails it restores the saved records (and restarts the old model), preserving
+the unchanged active pointer without requiring a normal switch token. A failed snapshot restore
+keeps the snapshot for a retry, and a successful repair clears it before any later update. Old builds and their old Control folders (including `461eeedf` and the
 legacy `df2c3ff3` name) are never moved, rewritten or deleted, so rollback keeps working, and a
 failed update or repair removes only its own private Control generation. A release without
 a pinned Control pair is never offered, and the update keeps #842's fallback: the newest release
