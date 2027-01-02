@@ -202,14 +202,20 @@ async function deckState(page) {
     const module = document.querySelector('#live-orb-module');
     const canvas = document.querySelector('#live-avatar-canvas');
     const rings = [...document.querySelectorAll('#live-orb .live-orb-ring')].filter(disp);
+    const ripples = [...document.querySelectorAll('#live-orb-module .live-orb-ripple')].filter(disp);
     const overlay = document.querySelector('.live-overlay');
     const typeRow = document.querySelector('#live-type-row');
+    const typeInput = document.querySelector('#live-type-input');
+    const top = document.querySelector('.live-top');
+    const status = document.querySelector('#live-stage-status');
+    const dock = document.querySelector('.live-dock');
     const room = document.querySelector('#live-stage');
     const center = document.querySelector('.live-center');
     const stageMain = document.querySelector('.live-stage-main');
     const moduleRect = r(module);
     const roomRect = r(room);
     const ringRects = rings.map((ring) => ({ rect: r(ring), insideModule: inside(r(ring), moduleRect), insideRoom: inside(r(ring), roomRect) }));
+    const rippleRects = ripples.map((ripple) => ({ rect: r(ripple), insideModule: inside(r(ripple), moduleRect), insideRoom: inside(r(ripple), roomRect) }));
     const panel = document.querySelector('#live-agent-run');
     return {
       avatar: room ? room.dataset.avatar : '',
@@ -230,19 +236,27 @@ async function deckState(page) {
       } : null,
       orb: module ? { display: disp(module), rect: moduleRect, insideRoom: inside(moduleRect, roomRect) } : null,
       centerDisplay: center ? getComputedStyle(center).display : '',
+      top: top ? { display: disp(top), rect: r(top) } : null,
+      status: status ? { display: disp(status), text: (status.textContent || '').trim(), rect: r(status) } : null,
+      dock: dock ? { display: disp(dock), rect: r(dock) } : null,
       canvas: canvas ? { frame: canvas.dataset.frame, scale: Number(canvas.dataset.scale), dpr: Number(canvas.dataset.dpr), still: canvas.dataset.still, rect: r(canvas), display: disp(canvas), insideRoom: inside(r(canvas), roomRect), insideMain: inside(r(canvas), r(stageMain)), imageRendering: getComputedStyle(canvas).imageRendering, filter: getComputedStyle(canvas).filter } : null,
       rings: ringRects,
-      chipRow: chipRow ? { hidden: chipRow.hidden, display: disp(chipRow), rect: r(chipRow), sw: chipRow.scrollWidth, cw: chipRow.clientWidth } : null,
+      ripples: rippleRects,
+      chipRow: chipRow ? { hidden: chipRow.hidden, display: disp(chipRow), rect: r(chipRow), sw: chipRow.scrollWidth, cw: chipRow.clientWidth, sh: chipRow.scrollHeight, ch: chipRow.clientHeight } : null,
       chips: chips.map((chip) => ({
         key: chip.dataset.taskKey, pressed: chip.getAttribute('aria-pressed'), pending: chip.dataset.pending || '',
         attention: chip.dataset.attention || '', failed: chip.dataset.failed || '',
         text: chip.innerText.replace(/\s+/g, ' ').trim(), hasIcon: !!chip.querySelector('svg.icon'),
         name: chip.querySelector('.live-task-chip-name')?.textContent || '',
+        detail: chip.querySelector('.live-task-chip-detail')?.textContent || '',
+        detailRect: r(chip.querySelector('.live-task-chip-detail')),
         status: chip.querySelector('.live-task-chip-status')?.textContent || '',
         elapsed: chip.querySelector('.live-task-chip-elapsed')?.textContent || '',
+        style: (() => { const cs = getComputedStyle(chip); return { bg: cs.backgroundColor, color: cs.color, border: cs.borderColor }; })(),
         rect: r(chip), visible: disp(chip),
       })),
       type: typeRow ? { display: disp(typeRow), rect: r(typeRow) } : null,
+      typeInput: typeInput ? { display: disp(typeInput), rect: r(typeInput), tag: typeInput.tagName } : null,
       actions: r(document.querySelector('.live-stage-actions')),
       activeKey: document.activeElement?.dataset?.taskKey || '',
       activeInput: document.activeElement?.dataset?.taskLineInput || '',
@@ -263,10 +277,13 @@ function assertSingleDeck(d, expectedCount, label) {
     for (const chip of d.chips) {
       assert.equal(chip.hasIcon, true, label + ': chip has an icon: ' + chip.key);
       assert.ok(chip.name.length > 0 && chip.status.length > 0, label + ': chip has short name and status: ' + JSON.stringify(chip));
+      assert.ok(chip.detail.length > 0, label + ': chip carries its command/query/task detail: ' + JSON.stringify(chip));
       if (!chip.pending) assert.ok(chip.elapsed.length > 0, label + ': task chip shows elapsed: ' + JSON.stringify(chip));
-      const scrollableRow = d.chipRow.sw > d.chipRow.cw + 1;
-      assert.ok((chip.rect.x >= -1 && chip.rect.right <= d.viewport.w + 1) || scrollableRow, label + ': chip fits or the row scrolls: ' + chip.key + ' ' + JSON.stringify({ chip: chip.rect, row: d.chipRow, view: d.viewport, room: d.room, dock: d.actions }));
+      assert.ok(chip.rect.x >= d.room.x - 1 && chip.rect.right <= d.room.x + d.room.w + 1, label + ': chip whole inside the room: ' + chip.key + ' ' + JSON.stringify({ chip: chip.rect, room: d.room }));
+      assert.ok(chip.rect.x >= d.chipRow.rect.x - 1 && chip.rect.right <= d.chipRow.rect.right + 1, label + ': chip is not clipped by the row: ' + chip.key + ' ' + JSON.stringify({ chip: chip.rect, row: d.chipRow.rect }));
+      assert.ok(chip.detailRect.w > 0 && chip.detailRect.right <= chip.rect.right + 1, label + ': chip detail stays inside the chip: ' + chip.key + ' ' + JSON.stringify({ detail: chip.detailRect, chip: chip.rect }));
     }
+    assert.ok(d.chipRow.sw <= d.chipRow.cw + 1, label + ': chip row does not clip horizontally: ' + JSON.stringify({ sw: d.chipRow.sw, cw: d.chipRow.cw, row: d.chipRow.rect }));
     const selected = d.chips.find((c) => c.pressed === 'true');
     assert.equal(d.card.key, selected.key, label + ': selected chip matches shown card');
     const below = d.type && d.type.display ? d.type.rect : d.actions;
@@ -278,15 +295,22 @@ function assertSingleDeck(d, expectedCount, label) {
   assert.ok(d.bodyWidth <= d.viewport.w + 1, label + ': no horizontal page scroll');
 }
 
+function assertCircles(d, label) {
+  for (const ring of d.rings) assert.ok(Math.abs(ring.rect.w - ring.rect.h) <= 1, label + ': orb ring is a circle, not an ellipse: ' + JSON.stringify(ring.rect));
+  for (const ripple of d.ripples || []) assert.ok(Math.abs(ripple.rect.w - ripple.rect.h) <= 1, label + ': orb ripple is a circle, not an ellipse: ' + JSON.stringify(ripple.rect));
+  assert.ok(d.orb && Math.abs(d.orb.rect.w - d.orb.rect.h) <= 1, label + ': orb module box is square: ' + JSON.stringify(d.orb && d.orb.rect));
+}
+
 function assertOrbWholeAbove(d, label) {
   assert.ok(d.orb && d.orb.display, label + ': orb visible');
   assert.ok(d.orb.insideRoom, label + ': orb whole inside room: ' + JSON.stringify({ orb: d.orb.rect, room: d.room }));
   assert.ok(d.orb.rect.bottom <= d.card.rect.y + 1, label + ': orb stays above the shown card');
+  assertCircles(d, label);
 }
 
-function assertChanWorkAbove(d, label, above = true) {
+function assertChanWorkAbove(d, label, above = true, minScale = 2) {
   assert.ok(d.canvas && d.canvas.display, label + ': 117-chan visible');
-  assert.ok(Number.isInteger(d.canvas.scale) && d.canvas.scale >= 2, label + ': 117-chan at 2x or more integer scale: ' + JSON.stringify(d.canvas));
+  assert.ok(Number.isInteger(d.canvas.scale) && d.canvas.scale >= minScale, label + ': 117-chan crisp integer scale >= ' + minScale + ': ' + JSON.stringify(d.canvas));
   assert.equal(d.canvas.frame, 'write', label + ': 117-chan shows its work pose (write) while tasks run');
   assert.equal(d.canvas.imageRendering, 'pixelated', label + ': 117-chan crisp pixels');
   assert.equal(d.canvas.filter, 'none', label + ': 117-chan pixels untouched');
@@ -299,11 +323,11 @@ function assertChanWorkAbove(d, label, above = true) {
   }
 }
 
-async function waitWork(page) {
-  await page.waitForFunction(() => {
+async function waitWork(page, minScale = 2) {
+  await page.waitForFunction((min) => {
     const c = document.querySelector('#live-avatar-canvas');
-    return c && c.dataset.frame === 'write' && Number(c.dataset.scale) >= 2;
-  }, null, { timeout: 8000 });
+    return c && c.dataset.frame === 'write' && Number(c.dataset.scale) >= min;
+  }, minScale, { timeout: 8000 });
 }
 
 async function waitArmed(page, key) {
@@ -399,18 +423,32 @@ for (const avatar of ['orb', 'chan']) {
   const u = await open('zh-CN', 'dark', [720, 400], avatar);
   const page = u.page;
   await startCall(page, threeTasks());
-  if (avatar === 'chan') await waitWork(page);
+  if (avatar === 'chan') await waitWork(page, 1);
   await page.mouse.move(5, 5);
   await page.waitForTimeout(180);
   await page.screenshot({ path: resolve(out, avatar === 'orb' ? '03-tasks-orb-720x400-zh-dark.png' : '04-tasks-chan-720x400-zh-dark.png') });
   const d = await deckState(page);
   assertSingleDeck(d, 3, avatar + ' 720');
   assert.ok(d.overlayScroll && /auto|scroll/.test(d.overlayScroll.overflowY), avatar + ' 720: overlay scrolls the card: ' + JSON.stringify(d.overlayScroll));
+  // The header, status, small avatar and one-line message box stay on screen with a task card at 720x400.
+  assert.ok(d.top && d.top.display, avatar + ' 720: header stays visible');
+  assert.ok(d.status && d.status.display && d.status.text.length > 0, avatar + ' 720: status text stays visible');
+  assert.ok(d.type && d.type.display, avatar + ' 720: message input row stays visible with a task card');
+  assert.ok(d.typeInput && d.typeInput.display && d.typeInput.rect.h >= 30, avatar + ' 720: one-line message input is visible: ' + JSON.stringify(d.typeInput));
+  assert.ok(d.typeInput.rect.x >= d.room.x - 1 && d.typeInput.rect.right <= d.room.x + d.room.w + 1, avatar + ' 720: message input stays inside the room');
+  assert.ok(d.typeInput.rect.bottom <= d.room.bottom + 1, avatar + ' 720: message input stays inside the room vertically');
+  assert.ok(d.chipRow.rect.bottom <= d.type.rect.y + 1, avatar + ' 720: chips sit above the one-line input');
+  assert.ok(d.overlay.x >= d.center.x && d.overlay.right <= d.room.x + d.room.w + 1, avatar + ' 720: card sits beside the avatar/status column');
+  assert.ok(d.overlay.bottom <= d.chipRow.rect.y + 1, avatar + ' 720: card stays above the chip row');
   if (avatar === 'orb') {
-    assert.ok(!d.orb.display || d.orb.insideRoom, 'orb 720: may hide but if shown must be whole');
-    if (d.orb.display) assert.ok(d.orb.rect.bottom <= d.card.rect.y + 1, 'orb 720: if visible it stays above the card');
+    assert.ok(d.orb && d.orb.display && d.orb.insideRoom, 'orb 720: orb stays visible and whole with a task card');
+    assert.ok(d.orb.rect.right <= d.card.rect.x + 1, 'orb 720: orb sits clear of the shown card');
+    assert.ok(d.status.rect.x >= d.orb.rect.right - 1 && Math.abs((d.status.rect.y + d.status.rect.bottom) / 2 - (d.orb.rect.y + d.orb.rect.bottom) / 2) <= 4, 'orb 720: small orb sits beside the status text');
+    assertCircles(d, 'orb 720');
   } else {
-    assertChanWorkAbove(d, 'chan 720', false);
+    assertChanWorkAbove(d, 'chan 720', false, 1);
+    assert.ok(d.canvas.rect.right <= d.card.rect.x + 1, 'chan 720: 117-chan sits clear of the shown card');
+    assert.ok(d.status.rect.x >= d.canvas.rect.right - 1 && Math.abs((d.status.rect.y + d.status.rect.bottom) / 2 - (d.canvas.rect.y + d.canvas.rect.bottom) / 2) <= 4, 'chan 720: 117-chan sits beside the status text');
   }
   // All three chips stay reachable and switch the shown card at 720x400 too.
   for (const key of ['web:web-1', 'web:web-2', 'run:run-1']) {
@@ -421,6 +459,8 @@ for (const avatar of ['orb', 'chan']) {
     const stop = page.locator('.live-overlay [data-deck-card="' + key + '"] [data-action="live-agent-stop"]');
     await stop.scrollIntoViewIfNeeded();
     assert.equal(await stop.count(), 1, avatar + ' 720: Stop reachable on ' + key);
+    const stopBox = await stop.boundingBox();
+    assert.ok(stopBox && stopBox.y >= s.overlay.y - 1 && stopBox.y + stopBox.height <= s.overlay.bottom + 1, avatar + ' 720: Stop is visible inside the card viewport on ' + key + ': ' + JSON.stringify({ stopBox, overlay: s.overlay }));
   }
   u.done();
   await u.browser.close();
@@ -468,6 +508,7 @@ for (const avatar of ['orb', 'chan']) {
   const p1 = d.chips.find((c) => c.key === 'confirm:agent-perm-1');
   assert.ok(p1 && p1.pending === 'true' && p1.attention === 'true' && p1.pressed === 'false', 'blocked approval chip is flagged and not selected: ' + JSON.stringify(p1));
   assert.match(p1.status, /需要批准/);
+  assert.equal(p1.detail, 'rm -rf build', 'blocked approval chip carries its command');
   assert.equal(await page.locator('.live-confirm-card[data-confirm-id="agent-perm-1"]').isVisible(), false, 'blocked approval card stays hidden while chip flags it');
   assert.equal(d.shownReports.includes('agent-perm-1'), false, 'a hidden approval is never reported as shown');
 
@@ -494,6 +535,14 @@ for (const avatar of ['orb', 'chan']) {
   const approve = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-1"] [data-action="live-confirm-yes"]').boundingBox();
   assert.ok(approve && !(8 >= approve.x && 8 <= approve.x + approve.width && 8 >= approve.y && 8 <= approve.y + approve.height), 'approve button is not under the pointer');
   await waitArmed(page, 'confirm:agent-perm-1');
+  const shownPerm1 = await page.locator('.live-confirm-card[data-confirm-id="agent-perm-1"]').innerText();
+  assert.equal((shownPerm1.match(/rm -rf build/g) || []).length, 1, 'approval card shows the command once, not twice');
+  const selectedPerm = d.chips.find((c) => c.key === 'confirm:agent-perm-1');
+  const otherPerm = d.chips.find((c) => c.key === 'confirm:agent-perm-2');
+  assert.equal(selectedPerm.detail, 'rm -rf build', 'approval chip carries its command');
+  assert.equal(otherPerm.detail, 'npm test', 'the second approval chip carries its different command');
+  assert.notEqual(selectedPerm.style.bg, otherPerm.style.bg, 'selected approval chip differs from the pending-approval colour');
+  assertCircles(d, 'approval 1280');
   await page.screenshot({ path: resolve(out, '09-approval-flagged-orb-zh-dark.png') });
 
   // While a pending approval is shown, another approval arrives: stay on the shown approval, flag the new chip.
@@ -618,6 +667,24 @@ for (const avatar of ['orb', 'chan']) {
   const narrow = await deckState(page);
   assert.ok(narrow.chipRow.display, 'approval chip row visible at 720x400');
   assert.ok(narrow.chips.some((c) => c.key.startsWith('confirm:') && c.pending === 'true' && c.attention === 'true'), 'pending approval chip visible at 720x400');
+  assert.ok(narrow.top && narrow.top.display && narrow.status && narrow.status.display, 'header and status stay visible with an approval at 720x400');
+  assert.ok(narrow.orb && narrow.orb.display && narrow.orb.insideRoom, 'orb stays visible with an approval at 720x400');
+  assert.ok(narrow.type && narrow.type.display && narrow.typeInput && narrow.typeInput.display, 'one-line input stays visible with an approval at 720x400');
+  // Many chips at 720x400 are bounded to one scrollable row so the card and call controls stay on screen.
+  assert.ok(narrow.chipRow.rect.h <= 40, 'many-chip row is bounded to one row at 720x400: ' + JSON.stringify(narrow.chipRow));
+  assert.ok(narrow.chipRow.sw <= narrow.chipRow.cw + 1, 'approval chips are not clipped horizontally at 720x400');
+  for (const chip of narrow.chips) assert.ok(chip.rect.x >= narrow.chipRow.rect.x - 1 && chip.rect.right <= narrow.chipRow.rect.right + 1, 'approval chip fits horizontally at 720x400: ' + JSON.stringify(chip.rect));
+  assert.ok(narrow.chipRow.sh > narrow.chipRow.ch + 1, 'overflowing chip rows scroll at 720x400: ' + JSON.stringify(narrow.chipRow));
+  assert.ok(narrow.overlay.bottom - narrow.overlay.y >= 90 && narrow.center.y >= narrow.top.rect.bottom && narrow.dock.rect.bottom <= narrow.room.bottom + 1, 'card area and controls stay visible under many chips: ' + JSON.stringify({ overlay: narrow.overlay, center: narrow.center, dock: narrow.dock.rect, room: narrow.room }));
+  const narrowStop = await page.locator('#live-stop-btn').boundingBox();
+  assert.ok(narrowStop && narrowStop.y + narrowStop.height <= narrow.room.y + narrow.room.h + 1 && narrowStop.y >= narrow.room.y - 1, 'End control stays inside the room under many chips: ' + JSON.stringify(narrowStop));
+  await page.click('.live-task-chip[data-task-key="web:web-1"]');
+  await page.waitForTimeout(140);
+  const narrowSwitched = await deckState(page);
+  assert.deepEqual(narrowSwitched.visibleCards, ['web:web-1'], 'a scrolled chip still switches the shown card at 720x400');
+  assert.ok(narrowSwitched.type.display && narrowSwitched.typeInput.display, 'message input stays visible after switching with many chips');
+  const narrowStop2 = await page.locator('#live-stop-btn').boundingBox();
+  assert.ok(narrowStop2 && narrowStop2.y + narrowStop2.height <= narrowSwitched.room.y + narrowSwitched.room.h + 1, 'End control stays visible after switching with many chips');
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.waitForTimeout(160);
   u.done();
@@ -686,6 +753,11 @@ for (const avatar of ['orb', 'chan']) {
   assert.ok(d.chips[1].pending === 'true' && d.chips[1].attention === 'true' && d.chips[1].pressed === 'false');
   assert.ok(d.chips[2].failed === 'true' && d.chips[2].attention === 'true' && d.chips[2].pending === '');
   assert.match(d.chips[2].status, /没做成/);
+  assert.equal((d.card.text.match(/git status/g) || []).length, 1, 'approval card shows git status once, not twice');
+  assert.equal(d.chips[0].detail, 'git status', 'selected approval chip names its command');
+  assert.equal(d.chips[1].detail, 'npm test', 'second approval chip names its command');
+  assert.notEqual(d.chips[0].style.bg, d.chips[1].style.bg, 'selected chip is clearly different from the needs-approval colour');
+  assertCircles(d, '10 approval');
   await waitArmed(page, 'confirm:agent-perm-old');
   await page.screenshot({ path: resolve(out, '10-two-approvals-failed-task-zh-dark.png') });
   await page.evaluate(() => window.emitMock('live://event', { type: 'live.confirm.resolved', id: 'agent-perm-old', status: 'declined', reason: 'clicked' }));
@@ -907,7 +979,7 @@ for (const [size, label] of [[[1280, 900], '1280'], [[720, 400], '720']]) {
 
     // Hang-up dialog with running tasks: Stop filled/focused/default, one short line, both choices.
     await startCall(page, threeTasks());
-    if (avatar === 'chan') await waitWork(page);
+    if (avatar === 'chan') await waitWork(page, label === '720' ? 1 : 2);
     await page.mouse.move(5, 5);
     await page.waitForTimeout(140);
     await page.click('#live-stop-btn');

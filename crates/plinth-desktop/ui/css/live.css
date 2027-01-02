@@ -647,30 +647,69 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-task-add .btn { flex: none; min-height: var(--layout-control-h-sm); }
 .live-web-task .live-agent-line { overflow-wrap: anywhere; }
 
-/* One-card task deck: chips sit directly above the message box, one per pending card or task. */
-.live-task-chips { display: flex; flex-wrap: nowrap; align-items: center; justify-content: flex-start; gap: var(--space-8); width: fit-content; min-width: 0; max-width: min(100%, 56rem); margin-inline: auto; padding: var(--space-4); overflow-x: auto; overflow-y: hidden; }
+/* One-card task deck: chips sit directly above the message box, one per pending card or task. Chips wrap
+   instead of clipping, and the command/query detail truncates with an ellipsis. */
+.live-task-chips { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-4) var(--space-8); width: fit-content; min-width: 0; max-width: min(100%, 68rem); max-height: calc(var(--layout-control-h-sm) * 2 + var(--space-12)); margin-inline: auto; padding: var(--space-4); overflow-x: hidden; overflow-y: auto; }
 .live-task-chips[hidden] { display: none; }
-.live-task-chip { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); min-height: var(--layout-control-h-sm); padding: 0 var(--space-10); border: var(--layout-outline-w) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab); font: var(--type-meta); white-space: nowrap; cursor: pointer; }
+.live-task-chip { display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; align-items: center; gap: var(--space-4); min-height: var(--layout-control-h-sm); padding: 0 var(--space-10); border: var(--layout-outline-w) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab); font: var(--type-meta); white-space: nowrap; cursor: pointer; }
 .live-task-chip:hover { border-color: var(--color-on-slab); }
 .live-task-chip:focus-visible { outline: var(--layout-focus-w) solid var(--color-on-slab); outline-offset: var(--layout-focus-offset); }
+.live-task-chip-name { flex: none; max-width: 10rem; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.live-task-chip-detail { flex: 0 1 auto; min-width: 0; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; color: var(--color-on-slab-meta); }
+.live-task-chip-status, .live-task-chip-elapsed { flex: none; color: var(--color-on-slab-meta); font-variant-numeric: tabular-nums; }
 .live-task-chip[aria-pressed="true"] { border-color: var(--color-slab-button); background: var(--color-slab-button); color: var(--color-slab-button-ink); }
-.live-task-chip-name { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-.live-task-chip-status, .live-task-chip-elapsed { color: var(--color-on-slab-meta); font-variant-numeric: tabular-nums; }
-.live-task-chip[aria-pressed="true"] .live-task-chip-status, .live-task-chip[aria-pressed="true"] .live-task-chip-elapsed { color: var(--color-slab-button-ink); opacity: 0.72; }
+.live-task-chip[aria-pressed="true"] :is(.live-task-chip-detail, .live-task-chip-status, .live-task-chip-elapsed) { color: var(--color-slab-button-ink); opacity: 0.72; }
 .live-task-chip[data-pending="true"] { border-color: var(--color-badge-sand); background: var(--color-badge-sand); color: var(--color-badge-ink); }
-.live-task-chip[data-pending="true"] .live-task-chip-status, .live-task-chip[data-pending="true"] .live-task-chip-elapsed { color: var(--color-badge-ink); }
-.live-task-chip[data-pending="true"][aria-pressed="true"] { border-color: var(--color-badge-sand); background: var(--color-badge-ink); color: var(--color-badge-sand); }
-.live-task-chip[data-pending="true"][aria-pressed="true"] .live-task-chip-status, .live-task-chip[data-pending="true"][aria-pressed="true"] .live-task-chip-elapsed { color: var(--color-badge-sand); opacity: 0.85; }
+.live-task-chip[data-pending="true"] :is(.live-task-chip-detail, .live-task-chip-status, .live-task-chip-elapsed) { color: var(--color-badge-ink); opacity: 0.82; }
 .live-task-chip[data-failed="true"] { border-color: var(--color-badge-rose); background: var(--color-badge-rose); color: var(--color-badge-ink); }
-.live-task-chip[data-failed="true"] .live-task-chip-status, .live-task-chip[data-failed="true"] .live-task-chip-elapsed { color: var(--color-badge-ink); }
-.live-task-chip[data-failed="true"][aria-pressed="true"] { border-color: var(--color-badge-rose); background: var(--color-badge-ink); color: var(--color-badge-rose); }
-.live-task-chip[data-failed="true"][aria-pressed="true"] .live-task-chip-status, .live-task-chip[data-failed="true"][aria-pressed="true"] .live-task-chip-elapsed { color: var(--color-badge-rose); opacity: 0.85; }
+.live-task-chip[data-failed="true"] :is(.live-task-chip-detail, .live-task-chip-status, .live-task-chip-elapsed) { color: var(--color-badge-ink); opacity: 0.82; }
+/* The shown card's chip is a filled light chip even when waiting/failed, never the sand/rose approval fill. */
+.live-task-chip[aria-pressed="true"], .live-task-chip[data-pending="true"][aria-pressed="true"], .live-task-chip[data-failed="true"][aria-pressed="true"] { border-color: var(--color-slab-button); background: var(--color-slab-button); color: var(--color-slab-button-ink); }
+.live-task-chip[aria-pressed="true"] :is(.live-task-chip-detail, .live-task-chip-status, .live-task-chip-elapsed), .live-task-chip[data-pending="true"][aria-pressed="true"] :is(.live-task-chip-detail, .live-task-chip-status, .live-task-chip-elapsed), .live-task-chip[data-failed="true"][aria-pressed="true"] :is(.live-task-chip-detail, .live-task-chip-status, .live-task-chip-elapsed) { color: var(--color-slab-button-ink); opacity: 0.72; }
 .live-task-chip-elapsed:empty { display: none; }
 /* A swapped card arms its actions briefly so a queued click cannot hit the incoming card's button. */
 .live-overlay [data-deck-card][data-deck-armed="false"] .live-confirm-actions { pointer-events: none; }
 
+/* With a card up the orb module keeps a square box, so its rings, progress and ripples stay circles. */
+.live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb { width: 6rem; margin-block: 0; }
+.live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb-module { width: calc(6rem * 1.32); height: calc(6rem * 1.32); padding: calc(6rem * 0.16); }
+.live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb-progress { inset: calc(6rem * 0.16); width: auto; height: auto; }
+.live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb-ripple { inset: calc(6rem * 0.30); }
+@media (max-width: 860px) {
+  .live-task-chip { padding: 0 var(--space-8); gap: var(--space-2); }
+  .live-task-chip-detail { max-width: 3rem; }
+  .live-task-chip-elapsed { display: none; }
+}
+
+/* 400px high with a shown card: compact header, the small orb or 117-chan beside the status, the card
+   scrolling beside them, and the chip row, one-line message box and dock all stay on screen. Layout only. */
 @media (max-height: 500px) {
-  /* With a chip row on a 400px-high window the 2x sprite keeps the whole centre column: the task card carries state. */
-  .live-room[data-avatar="chan"]:has(.live-task-chips:not([hidden])) .live-stage-status { display: none; }
-  .live-room[data-avatar="chan"]:has(.live-task-chips:not([hidden])) .live-stage-main { gap: 0; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; grid-template-areas: "top top" "center overlay" "dock dock"; column-gap: var(--space-8); row-gap: var(--space-4); padding-block: var(--space-4); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-top { grid-area: top; display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: var(--space-8); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-top .live-title { flex-wrap: nowrap; gap: var(--space-8); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-model-line { display: none; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-top-actions { flex-wrap: nowrap; gap: var(--space-4); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-top-btn { padding: 0 var(--space-8); gap: var(--space-4); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-center { grid-area: center; display: flex; align-items: center; justify-content: center; align-self: center; flex: none; visibility: visible; overflow: visible; padding: 0; min-height: 0; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-stage-main { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: var(--space-8); width: auto; margin: 0; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-info-stack { width: auto; max-width: 100%; min-height: 0; justify-items: start; align-content: center; gap: 0; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-stage-status { display: block; margin: 0; font: var(--type-section-head); text-align: start; white-space: nowrap; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) :is(.live-stage-sub, .live-caption, .live-tool-strip, .live-preview, .live-resume) { display: none; }
+  .live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb { display: block; width: 2.625rem; margin-block: 0; }
+  .live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb-module { width: calc(2.625rem * 1.32); height: calc(2.625rem * 1.32); padding: calc(2.625rem * 0.16); }
+  .live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb-progress { inset: calc(2.625rem * 0.16); width: auto; height: auto; }
+  .live-room:not([data-avatar="chan"]):has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb-ripple { inset: calc(2.625rem * 0.30); }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) { --live-chan-width: calc(9rem / 2); }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb { display: block; width: var(--live-chan-width); }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-orb-module { width: calc(var(--live-chan-width) * 92 / 72); height: calc(var(--live-chan-width) * 97 / 72); padding: 0; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-overlay { grid-area: overlay; min-height: 0; max-height: 100%; overflow-y: auto; overflow-x: hidden; align-content: start; gap: var(--space-4); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-overlay > * { width: 100%; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-dock { grid-area: dock; gap: var(--space-4); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-task-chips { width: 100%; max-width: 100%; max-height: var(--layout-control-h-sm); padding: 0; gap: var(--space-4); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-task-chip { padding: 0 var(--space-8); gap: var(--space-2); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-task-chip-detail { max-width: 3rem; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-task-chip-elapsed { display: none; }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-type:not([hidden]) { display: flex; width: 100%; max-width: 100%; gap: var(--space-4); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-type-input { height: var(--layout-control-h-sm); min-height: var(--layout-control-h-sm); padding: 0 var(--space-10); }
+  .live-room:has(:is(.live-agent-run:not([hidden]), .live-confirm-card:not([hidden]), .live-deploy-card, .live-agent-card:not([hidden]))) .live-type-send.btn { min-height: var(--layout-control-h-sm); padding: 0 var(--space-8); }
 }

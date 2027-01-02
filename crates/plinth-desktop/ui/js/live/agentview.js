@@ -68,9 +68,12 @@ function cardHtml(card, draft) {
         <button type="button" class="btn btn-primary sm" data-action="live-agent-send" data-id="${id}">${esc(t('live.agent_send'))}</button>
       </div>`;
   }
+  const title = String(card.title || '').trim();
+  const detail = String(card.detail || '').slice(0, 4000);
+  const showDetail = detail.trim() !== '' && detail.trim() !== title;
   return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_perm_title', { name, action: actionText(card.action) }))}</h2>${infoButton([{ icon: 'check', text: t('live.agent_perm_once') }, { icon: 'clock', text: t('live.agent_perm_wait', { minutes }) }], 'live.info', card.id)}</header>
-    <p class="t-item live-agent-plain">${esc(card.title || '')}</p>
-    <pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(String(card.detail || '').slice(0, 4000))}</pre>
+    ${title ? `<p class="t-item live-agent-plain">${esc(title)}</p>` : ''}
+    ${showDetail ? `<pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(detail)}</pre>` : ''}
     <p class="t-meta live-hint">${ico(card.can_allow && call.typing ? 'send' : 'mic', true)}<span>${esc(t(!card.can_allow ? 'live.agent_perm_only_reject' : call.typing ? 'live.agent_perm_type' : 'live.agent_perm_speak'))}</span></p>
     <div class="live-confirm-actions">
       <button type="button" class="btn ${card.can_allow ? 'btn-ghost' : 'btn-primary'} sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('live.agent_reject'))}</button>
@@ -148,20 +151,37 @@ function confirmChipName(card) {
   return key && hasKey(key) ? t(key) : t('live.confirm_needed');
 }
 
-/** One chip's icon, short name, status, elapsed and pending-approval flag. */
+/** The command, query or task line that tells otherwise identical chips apart (truncated in CSS). */
+function chipDetailText(entry) {
+  if (entry?.type === 'run') {
+    const run = entry.task || {};
+    return lineText(run) || String(run.line || run.folder || '').replace(/\s+/g, ' ').trim();
+  }
+  if (entry?.type === 'web') return String(entry.task?.query || '').replace(/\s+/g, ' ').trim();
+  const card = entry?.card || {};
+  if (card.kind === 'agent_permission') return String(card.title || card.detail || '').split('\n')[0].replace(/\s+/g, ' ').trim();
+  if (card.kind === 'agent_task') return String(card.task || '').replace(/\s+/g, ' ').trim();
+  if (card.kind === 'web_search') return String(card.query || '').replace(/\s+/g, ' ').trim();
+  if (card.model) return String(card.model.name || card.model.file || '').replace(/\s+/g, ' ').trim();
+  if (card.kind === 'stop_engine') return String(card.target || '').replace(/\s+/g, ' ').trim();
+  return String(card.title || card.query || '').replace(/\s+/g, ' ').trim();
+}
+
+/** One chip's icon, short name, distinguishing detail, status, elapsed and pending-approval flag. */
 export function taskChipView(entry, now = Date.now()) {
   const pending = !!entry?.pendingApproval;
+  const detail = chipDetailText(entry);
   if (entry?.type === 'run') {
     const run = entry.task || {};
     return {
-      icon: 'terminal', name: run.agent?.name || run.agent?.id || '', status: stateText(run.state),
+      icon: 'terminal', name: run.agent?.name || run.agent?.id || '', detail, status: stateText(run.state),
       elapsed: elapsedText(run, now), pending: false,
     };
   }
   if (entry?.type === 'web') {
     const task = entry.task || {};
     return {
-      icon: 'search', name: t('live.tool_name_web_search'), status: webStateText(task.state),
+      icon: 'search', name: t('live.tool_name_web_search'), detail, status: webStateText(task.state),
       elapsed: elapsedText(task, now), pending: false,
     };
   }
@@ -174,7 +194,7 @@ export function taskChipView(entry, now = Date.now()) {
       ? `${agent} · ${actionText(card.action)}`
       : (agent || t('live.confirm_needed'));
   }
-  return { icon: 'warning', name, status: t('live.task_chip_approval'), elapsed: '', pending };
+  return { icon: 'warning', name, detail, status: t('live.task_chip_approval'), elapsed: '', pending };
 }
 
 /** The small framed chip row above the message box. Empty with one shown card (no row with one task). */
@@ -188,8 +208,8 @@ export function taskChipsHtml(entries, selectedKey, now = Date.now()) {
     const pending = chip.pending ? ' data-pending="true"' : '';
     const attention = (cls === 1 || cls === 2) ? ' data-attention="true"' : '';
     const failed = cls === 2 ? ' data-failed="true"' : '';
-    const label = [chip.name, chip.status, chip.elapsed].filter(Boolean).join(' ');
-    return `<button type="button" class="live-task-chip" data-action="live-task-select" data-task-key="${esc(entry.key)}" aria-pressed="${pressed}"${pending}${attention}${failed} title="${esc(label)}">${ico(chip.icon, true)}<span class="live-task-chip-name">${esc(chip.name)}</span><span class="live-task-chip-status">${esc(chip.status)}</span><span class="live-task-chip-elapsed" data-chip-elapsed="${esc(entry.key)}">${esc(chip.elapsed)}</span></button>`;
+    const label = [chip.name, chip.detail, chip.status, chip.elapsed].filter(Boolean).join(' ');
+    return `<button type="button" class="live-task-chip" data-action="live-task-select" data-task-key="${esc(entry.key)}" aria-pressed="${pressed}"${pending}${attention}${failed} title="${esc(label)}">${ico(chip.icon, true)}<span class="live-task-chip-name">${esc(chip.name)}</span>${chip.detail ? `<span class="live-task-chip-detail">${esc(chip.detail)}</span>` : ''}<span class="live-task-chip-status">${esc(chip.status)}</span><span class="live-task-chip-elapsed" data-chip-elapsed="${esc(entry.key)}">${esc(chip.elapsed)}</span></button>`;
   }).join('');
 }
 

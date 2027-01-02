@@ -1583,6 +1583,11 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(view, /data-failed="true"/);
   assert.match(view, /data-chip-elapsed=/);
   assert.match(view, /live\.task_chip_approval/);
+  assert.match(view, /live-task-chip-detail/);
+  assert.match(view, /function chipDetailText\(entry\)/);
+  assert.match(view, /detail\.trim\(\) !== title/, 'an approval card whose detail repeats its title shows it once');
+  assert.match(view, /card\.kind === 'agent_permission'\) return String\(card\.title \|\| card\.detail/, 'approval chip carries its command');
+  assert.match(view, /if \(entry\?\.type === 'run'\) \{[\s\S]*?return lineText\(run\) \|\| String\(run\.line \|\| run\.folder/, 'running-task chip detail uses the translated progress text');
   assert.match(view, /data-deck-card="run:\$\{esc\(run\.run_id\)\}"/);
   assert.match(view, /data-deck-card="web:\$\{esc\(task\.id\)\}"/);
   assert.match(screen, /taskDeckEntries\(\{[\s\S]*?confirms: state\.confirms,[\s\S]*?agentCards: call\.agentCards,[\s\S]*?run,[\s\S]*?webTasks: call\.webTasks,[\s\S]*?approvalSeen: call\.approvalSeen/);
@@ -1671,10 +1676,18 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /class="live-task-chips" id="live-task-chips"/);
   assert.match(screen, /role="group" aria-label="\$\{ta\('live\.task_chip_group'\)\}"/);
   assert.match(screen, /data-deck-card="confirm:\$\{esc\(id\)\}"/);
-  assert.match(css, /\.live-task-chips \{[^}]*overflow-x: auto/);
+  assert.match(css, /\.live-task-chips \{[^}]*flex-wrap: wrap[^}]*max-height: calc\(var\(--layout-control-h-sm\) \* 2 \+ var\(--space-12\)\)[^}]*overflow-y: auto/, 'chip list wraps, is height-bounded and scrolls instead of hiding controls');
+  assert.match(css, /\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-task-chips \{[^}]*max-height: var\(--layout-control-h-sm\)/, '400px chip list is bounded to one row so card and controls stay visible');
+  assert.match(css, /\.live-task-chip-detail \{[^}]*text-overflow: ellipsis/);
   assert.match(css, /\.live-task-chip\[aria-pressed="true"\]/);
   assert.match(css, /\.live-task-chip\[data-pending="true"\]/);
-  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room\[data-avatar="chan"\]:has\(\.live-task-chips:not\(\[hidden\]\)\) \.live-stage-status \{ display: none; \}/);
+  assert.match(css, /\.live-task-chip\[aria-pressed="true"\], \.live-task-chip\[data-pending="true"\]\[aria-pressed="true"\][^}]*background: var\(--color-slab-button\)/, 'selected approval chip uses the selected fill');
+  assert.match(css, /@media \(max-width: 860px\) \{[\s\S]*?\.live-task-chip-elapsed \{ display: none; \}/);
+  assert.match(css, /\.live-room:not\(\[data-avatar="chan"\]\):has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-orb-module \{[^}]*calc\(6rem \* 1\.32\)[^}]*calc\(6rem \* 1\.32\)/, 'orb module stays square with a card so rings stay circles');
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-top \{ grid-area: top; display: flex;/, 'compact 400px layout keeps the header visible');
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-stage-status \{ display: block; margin: 0; font: var\(--type-section-head\)/, 'compact 400px layout keeps the status beside the small avatar');
+  assert.match(css, /\.live-room:not\(\[data-avatar="chan"\]\):has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-orb \{ display: block; width: 2\.625rem; margin-block: 0; \}/, 'compact 400px layout keeps a small orb visible');
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room:has\(:is\(\.live-agent-run:not\(\[hidden\]\)[\s\S]*?\) \.live-type:not\(\[hidden\]\) \{ display: flex;/, 'compact 400px layout keeps the one-line message input');
   // A running task shows the 117 work pose, and switching chips only hides cards, never clearing drafts.
   assert.match(screen, /tasksActive: session\.hasRunningTasks\(\)/);
   assert.match(readFileSync(path.join(ui, 'js/live/avatar-stage.js'), 'utf8'), /snapshot\.tasksActive === true/);
