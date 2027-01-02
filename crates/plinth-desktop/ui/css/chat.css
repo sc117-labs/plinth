@@ -289,7 +289,8 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .assistant-marks { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-12); font: var(--type-meta); color: var(--color-text); }
 .assistant-marks:empty { display: none; }
 .assistant-marks > span { display: inline-flex; align-items: center; gap: var(--space-4); }
-.assistant-tools { display: flex; align-items: center; gap: var(--space-4); margin-top: auto; }
+.assistant-tools { display: flex; align-items: center; gap: var(--space-2); margin-top: auto; }
+.assistant-tools > .btn { padding-inline: var(--space-12); }
 .assistant-editor { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: var(--space-26); }
 .assistant-side { display: grid; align-content: start; justify-items: start; gap: var(--space-12); }
 .cover-choices { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-8); width: 100%; }
