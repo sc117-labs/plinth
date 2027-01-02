@@ -984,3 +984,36 @@ test('a dialog refresh keeps focus and selection in the field being typed in', a
     i18n.setLanguage('zh-CN');
   }
 });
+
+
+test('resetting one field keeps an unsaved draft of another field', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  let current = LAUNCH_ROW();
+  const applyChanges = (changes) => {
+    for (const c of changes) {
+      const f = current.launch_fields.find((x) => x.key === c.field);
+      if (!f) continue;
+      f.instance = c.value; f.effective = c.value;
+      f.overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model);
+      current.launch_overrides = current.launch_fields.filter((x) => x.overridden).map((x) => x.key);
+    }
+  };
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') { applyChanges(args.req.changes); return { schema: 1, updated: true }; }
+    if (cmd === 'instances_list') return { schema: 1, instances: [current], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [current] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    screen.onInput({ target: { closest: (sel) => (sel === '[data-il-field]' || sel === '#dlg-instance-launch' ? { dataset: { ilField: 'threads' }, value: '12' } : null) } });
+    await screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    assert.match(launchDlg.innerHTML, /data-il-field="threads"[^>]*value="12"/, 'the unsaved Threads draft survives the Context reset');
+    assert.match(launchDlg.innerHTML, /data-il-field="context"[^>]*value="32768"/, 'the reset field shows the model default');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});

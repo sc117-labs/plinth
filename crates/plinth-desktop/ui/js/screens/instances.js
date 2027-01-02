@@ -476,7 +476,8 @@ async function applyLaunchChanges(changes, undoChanges, notice, opts = {}) {
     if (sameDialog()) {
       if (opts.clearUndo) L.undo = null;
       else if (undoChanges && undoChanges.length) L.undo = { alias, changes: undoChanges };
-      L.draft = {};
+      // Only the fields this write changed lose their draft; an unsaved edit to another field stays.
+      for (const change of changes) delete L.draft[change.field];
       L.notice = notice || '';
       L.busy = false;
     }
