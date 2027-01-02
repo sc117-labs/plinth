@@ -1465,6 +1465,13 @@ pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
     Ok(())
 }
 
+/// Normal app quit for the demo backend, matching the real backend's `quit_app`: lets Tauri tear down
+/// every window (including the pet and caption windows) and exit on its own.
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{automatic_mock, forget_mock_root, patched_settings, run_logs_json, settings_view, SettingsReq};

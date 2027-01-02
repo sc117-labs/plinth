@@ -18,7 +18,7 @@ const zh = JSON.parse(readUi('i18n/zh-CN.json'));
 test('desktop pet labels exist in both languages and the default labels match the owner choice', () => {
   const keys = [
     'tray.pet_show', 'tray.pet_hide', 'pet.title', 'pet.start_call', 'pet.end_call', 'pet.mute', 'pet.unmute',
-    'pet.size', 'pet.size_small', 'pet.size_medium', 'pet.size_large', 'pet.show_plinth', 'pet.hide',
+    'pet.size', 'pet.size_small', 'pet.size_medium', 'pet.size_large', 'pet.show_plinth', 'pet.hide', 'pet.captions',
     'live.pet_toggle', 'live.pet_show', 'live.pet_hide', 'pet.attention',
   ];
   for (const key of keys) assert.ok(en[key] && zh[key], `${key} in both catalogs`);
@@ -30,14 +30,16 @@ test('desktop pet labels exist in both languages and the default labels match th
   assert.equal(en['pet.end_call'], 'End call');
   assert.equal(en['pet.hide'], 'Hide pet');
   assert.equal(zh['pet.hide'], '隐藏桌宠');
-  assert.equal(en['pet.attention'], 'Needs attention');
+assert.equal(en['pet.attention'], 'Needs attention');
   assert.equal(zh['pet.attention'], '需要处理');
+  assert.equal(en['pet.captions'], 'Show captions');
+  assert.equal(zh['pet.captions'], '显示字幕');
   for (const v of Object.values(zh)) if (typeof v === 'string') assert.doesNotMatch(v, /\u3002/, 'zh text has no full stop');
 });
 
 test('pet window is allowed core events in the capability and is transparent, frameless and pixelated', () => {
   const cap = JSON.parse(read('capabilities/default.json'));
-  assert.ok(cap.windows.includes('main') && cap.windows.includes('pet'), 'pet window in capabilities');
+  assert.ok(cap.windows.includes('main') && cap.windows.includes('pet') && cap.windows.includes('pet-captions'), 'pet and caption windows in capabilities');
   assert.ok(cap.permissions.includes('core:default'));
   const html = readUi('pet.html');
   assert.match(html, /<canvas id="pet-canvas" class="pet-canvas"/);
@@ -158,7 +160,7 @@ test('Rust backend: default off, persisted prefs/position, lazy window, tray tog
   assert.match(pet, /pet:show_main/);
   assert.match(pet, /pet:hide/);
   assert.match(pet, /pub async fn pet_menu/);
-  assert.match(pet, /pub fn pet_publish/);
+  assert.match(pet, /pub (?:async )?fn pet_publish/);
   assert.match(pet, /app\.emit\("pet:\/\/state"/);
   assert.match(pet, /app\.emit\("pet:\/\/command"/);
   assert.match(pet, /app\.emit\("pet:\/\/ready"/);
@@ -167,7 +169,7 @@ test('Rust backend: default off, persisted prefs/position, lazy window, tray tog
   const lib = read('src/lib.rs');
   const real = read('src/real/mod.rs');
   for (const src of [lib, real]) {
-    for (const cmd of ['pet_status', 'pet_set_visible', 'pet_toggle', 'pet_set_avatar', 'pet_set_size', 'pet_set_position', 'pet_publish', 'pet_ready', 'pet_command', 'pet_drag', 'pet_show_main', 'pet_menu']) {
+    for (const cmd of ['pet_status', 'pet_set_visible', 'pet_toggle', 'pet_set_avatar', 'pet_set_captions', 'pet_captions_state', 'pet_set_size', 'pet_set_position', 'pet_publish', 'pet_ready', 'pet_command', 'pet_drag', 'pet_show_main', 'pet_menu']) {
       assert.match(src, new RegExp(`crate::pet::${cmd}`), cmd);
     }
     assert.match(src, /pet::handle_menu_event/);
@@ -243,3 +245,114 @@ test('pet attention badge opens Plinth on the top-priority approval or failed ta
   assert.match(read('src/real/mod.rs'), /WindowEvent::Resized\(_\)[\s\S]*?w\.is_minimized\(\)\.unwrap_or\(false\) \|\| !w\.is_visible\(\)\.unwrap_or\(false\)[\s\S]*?page_hidden\(\)/);
 });
 
+test('pet caption bubbles reuse the Live caption helper and stay click-through, bounded and quiet', () => {
+  const html = readUi('pet-captions.html');
+  assert.match(html, /id="pet-captions"[^>]*data-placement="above"/);
+  assert.match(html, /id="pet-bubble-user-wrap"/);
+  assert.match(html, /id="pet-bubble-user-text"/);
+  assert.match(html, /id="pet-bubble-model-wrap"/);
+  assert.match(html, /class="pet-bubble-tail"/);
+  assert.match(html, /type="module" src="js\/pet-captions\.js"/);
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/);
+  assert.doesNotMatch(html, /\sstyle="/);
+  const css = readUi('css/pet-captions.css');
+  assert.match(css, /html, body \{[^}]*background: transparent/);
+  assert.match(css, /\.pet-bubbles \{[^}]*padding: 20px 26px 30px/, 'bubble container leaves room for the whole shadow');
+  assert.match(css, /\.pet-bubble \{[^}]*padding:[^}]*border-radius: 16px[^}]*font: 500 14px\/1\.35/);
+  assert.match(css, /\.pet-bubble \{[^}]*box-shadow:/);
+  assert.match(css, /\.pet-bubble-user \{[^}]*background: var\(--pet-caption-user\)[^}]*color: var\(--pet-caption-user-ink\)/);
+  assert.match(css, /\.pet-bubble-model \{[^}]*background: var\(--color-pebble\)[^}]*color: var\(--color-ink\)/);
+  assert.match(css, /--pet-caption-user: #[0-9A-Fa-f]{6}/);
+  assert.match(css, /\.pet-bubble-user-wrap \{[^}]*align-self: flex-end/);
+  assert.match(css, /\.pet-bubble-model-wrap \{[^}]*align-self: flex-start/);
+  assert.match(css, /\.pet-bubble-tail \{[^}]*clip-path: polygon\(0 0, 100% 0, 50% 100%\)/);
+  assert.match(css, /\[data-placement="below"\] \.pet-bubbles \{ flex-direction: column; justify-content: flex-start; \}/, 'below-pet bubbles keep chat order and anchor to the top');
+  assert.match(css, /\[data-placement="below"\] \.pet-bubble-tail \{ display: none; \}/, 'the tail is dropped below so it cannot cross the other bubble');
+  assert.match(css, /\.pet-bubble-text \{[^}]*--live-caption-lines: 3[^}]*max-height: calc\(var\(--live-caption-lines\) \* 1\.35em\)[^}]*overflow: hidden/);
+  assert.match(css, /\.pet-captions\.is-leaving \.pet-bubbles \{ opacity: 0; \}/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(css, /\.pet-captions\[data-reduced="true"\] \.pet-bubbles \{ transition: none !important; \}/);
+  const js = readUi('js/pet-captions.js');
+  assert.match(js, /import \{ createCaptionView \} from '\.\/live\/captions\.js'/);
+  assert.match(js, /listen\('pet:\/\/captions', apply\)/);
+  assert.match(js, /api\.petCaptionsState\(\)/);
+  assert.match(js, /api\.petSetCaptionHoles\(rects\)/);
+  assert.match(js, /function reportHoles\(\)/);
+  assert.match(js, /reducedMotion/);
+  assert.match(js, /dataset\.placement/);
+  assert.match(js, /tailFraction = tailX/);
+  assert.match(js, /--pet-tail-left/);
+  assert.match(js, /window\.addEventListener\('resize', relayoutBubbles\)/);
+  assert.match(css, /--pet-tail-left/);
+  assert.match(js, /classList\.toggle\('is-leaving'/);
+  assert.doesNotMatch(js, /setInterval|requestAnimationFrame|setTimeout/, 'the caption page owns no timers; the shared view stops its rAF when idle');
+  assert.doesNotMatch(js, /splitCaptionGraphemes|REVEAL_MS/, 'the page reuses the Live caption view instead of a second reveal helper');
+  const captions = readUi('js/live/captions.js');
+  assert.match(captions, /export function createCaptionView/);
+});
+
+test('pet captions flow through pet-sync and the Rust pet backend with clear/mute/toggle behavior', () => {
+  const sync = readUi('js/pet-sync.js');
+  assert.match(sync, /const CAPTION_HOLD_MS = 6000;/);
+  assert.match(sync, /const CAPTION_LEAVE_MS = 220;/);
+  assert.match(sync, /function updateCaptionState\(/);
+  assert.match(sync, /captions,/);
+  assert.match(sync, /state\.userPartial/);
+  assert.match(sync, /state\.currentText/);
+  assert.match(sync, /entry\.kind === 'assistant'/);
+  assert.match(sync, /!visible \|\| !captionsEnabled \|\| !active \|\| muted/);
+  assert.match(sync, /state\.turnHasReply === true/, 'late ASR finals keep the model caption');
+  assert.match(sync, /captionTurn !== null && turn !== captionTurn/, 'a new protocol turn clears the previous user caption');
+  assert.match(sync, /visible && !was/, 'showing the pet primes hidden-turn transcripts');
+  assert.match(sync, /payload\.captions !== false/);
+  assert.match(sync, /if \(visible\) void publish\(true\)/);
+  assert.doesNotMatch(sync, /writeFile|localStorage/, 'caption text is never written to disk');
+
+  const api = readUi('js/api.js');
+  assert.match(api, /petSetCaptions: \(captions\) => call\('pet_set_captions'/);
+  assert.match(api, /petCaptionsState: \(\) => call\('pet_captions_state'/);
+  assert.match(api, /petSetCaptionHoles: \(rects\) => call\('pet_set_caption_holes'/);
+
+  const pet = read('src/pet.rs');
+  assert.match(pet, /pub const CAPTIONS_LABEL: &str = "pet-captions";/);
+  assert.match(pet, /WebviewUrl::App\("pet-captions\.html"\.into\(\)\)/);
+  assert.match(pet, /set_ignore_cursor_events\(true\)/);
+  assert.match(pet, /\.focusable\(false\)/);
+  assert.match(pet, /\.focused\(false\)/);
+  assert.match(pet, /\.skip_taskbar\(true\)/);
+  assert.match(pet, /fn caption_placement\(/);
+  assert.match(pet, /"tailX"/);
+  assert.match(pet, /tail_x/);
+  assert.match(pet, /WS_EX_TOOLWINDOW/);
+  assert.match(pet, /WS_EX_NOACTIVATE/);
+  assert.match(pet, /WS_EX_APPWINDOW/);
+  assert.match(pet, /work_area\(\)/);
+  assert.match(pet, /pub fn reposition_captions\(/);
+  assert.match(pet, /fn pet_set_caption_holes\(/);
+  assert.match(pet, /SetWindowRgn/);
+  assert.match(pet, /apply_pet_caption_region/);
+  assert.match(pet, /pub fn refresh_caption_region/);
+  assert.match(pet, /reset_pet_caption_region_state/);
+  assert.match(pet, /pub fn pet_set_avatar[\s\S]*?reposition_captions\(&app\)[\s\S]*?emit_changed\(&app\)/, 'avatar changes reposition held captions');
+  assert.match(pet, /set_size\(LogicalSize::new\(px, px\)\)[\s\S]*?refresh_pet_caption_holes/);
+  assert.match(pet, /CAPTION_EXTRA_WIDTH/);
+  assert.match(pet, /CHAN_PLATFORM_BOTTOM_ROW/);
+  assert.match(pet, /CheckMenuItem::with_id\(&app, "pet:captions"/);
+  assert.match(pet, /"pet:captions" =>/);
+  assert.match(pet, /toggle_captions\(&?app\)/);
+  assert.match(pet, /"captions": captions/);
+  assert.match(pet, /pet_set_captions/);
+  assert.match(pet, /pet_captions_state/);
+  assert.match(pet, /destroy_captions_window\(app\)/);
+  assert.doesNotMatch(pet, /captions.*save_prefs|save_prefs.*caption/i, 'the prefs file stores only the boolean toggle, never caption text');
+  const lib = read('src/lib.rs');
+  const real = read('src/real/mod.rs');
+  for (const src of [lib, real]) {
+    assert.match(src, /crate::pet::pet_set_captions/);
+    assert.match(src, /crate::pet::pet_captions_state/);
+    assert.match(src, /crate::pet::reposition_captions\(w\.app_handle\(\)\)/);
+    assert.match(src, /crate::pet::pet_set_caption_holes/);
+  }
+  const cap = JSON.parse(read('capabilities/default.json'));
+  assert.ok(cap.windows.includes('pet-captions'));
+});
