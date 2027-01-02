@@ -190,7 +190,10 @@ function optionShown(key) {
   if (key.startsWith('tuning.')) return !!tuningSupport()[UI_KEY[key] || key.slice(7)];
   return true;
 }
+// Labels that already name their unit do not print it a second time ("CPU threads threads", "layers on GPU layers").
+const REPEATED_UNIT = new Set(['gpu_layers', 'tuning.threads', 'tuning.parallel', 'tuning.vision_max_tokens', 'tuning.pool_workers']);
 const unitOf = (key) => {
+  if (REPEATED_UNIT.has(key)) return '';
   const p = specOf(key);
   return p && p.unit && p.unit !== 'none' ? t(`params.unit.${p.unit}`) : '';
 };
@@ -1367,6 +1370,12 @@ export async function render() {
   // model's would stop it first. `Save and start` is only for an engine that is not holding anything.
   const startBtn = live || busy ? '' : `<button class="btn btn-primary" id="params-save-start" data-action="params-save-start" ${blocked || T.busy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('params.save_and_start')}</button>`;
   const instBtn = live || busy ? `<button class="btn btn-ghost" data-action="goto" data-to="workspace">${ico('terminal', true)}${t('params.go_to_studio')}</button>` : '';
+  // When nothing is running, "Next start / Applies at the next start" only repeats itself. The card stays only while
+  // the engine holds a model, where it names the stop/start in the Studio the person has to do.
+  const applyCard = live || busy ? `<section class="card" aria-labelledby="h-restart" id="params-apply-card">
+        <header><h2 class="t-card" id="h-restart">${t('params.apply')}</h2><span class="badge sand">${live ? t('params.restart_needed') : t('params.engine_busy')}</span></header>
+        <p class="t-meta" id="params-apply-note">${live ? (port ? t('params.running_apply', { port }) : t('params.running_note')) : t('params.other_running_apply', { model: otherName(busy), port: busyPort })}</p>
+      </section>` : '';
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${[elName(), T.entry?.quant, ENGINE_NAME[T.engine] || T.engine].filter(Boolean).map(esc).join(' · ')}</p>
@@ -1396,10 +1405,7 @@ export async function render() {
       </section>
     </div>
     <div class="stack">
-      <section class="card" aria-labelledby="h-restart" id="params-apply-card">
-        <header><h2 class="t-card" id="h-restart">${t('params.apply')}</h2><span class="badge ${live || busy ? 'sand' : 'mist'}">${live ? t('params.restart_needed') : busy ? t('params.engine_busy') : t('params.next_start')}</span></header>
-        <p class="t-meta" id="params-apply-note">${live ? (port ? t('params.running_apply', { port }) : t('params.running_note')) : busy ? t('params.other_running_apply', { model: otherName(busy), port: busyPort }) : t('params.restart_note')}</p>
-      </section>
+      ${applyCard}
       <section class="card" aria-labelledby="h-prof">
         <header><h2 class="t-card" id="h-prof">${t('params.save_profile')}</h2></header>
         <p class="t-meta">${t('params.save_profile_note')}</p>

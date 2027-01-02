@@ -4,8 +4,9 @@
 //
 //   node tools/shoot-params-tidy.mjs <outDir> [--check]
 //
-// Screenshots: every engine in zh-CN dark at 1280x900, llama.cpp in en light, and llama.cpp at 720x400. `--check` runs
-// the tidy/layout/keyboard assertions and writes <outDir>/proof.txt; it exits non-zero when one fails.
+// Screenshots: every engine in zh-CN dark at 1280x900, llama.cpp in en light, llama.cpp at 720x400, and a Basalt page
+// with two long real GPU names. `--check` runs the tidy/layout/keyboard/GPU-row assertions and writes <outDir>/proof.txt;
+// it exits non-zero when one fails.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { openUi } from './ui-in-edge.mjs';
@@ -45,12 +46,12 @@ const UI_KEY = new Set([
 ]);
 
 /** The init script that stubs every command the Parameters screen asks for. Runs before the UI's own modules. */
-function seed({ sc, catalog, settings, calls }) {
+function seed({ sc, catalog, settings, calls, gpus }) {
   window.__TAURI__.core.invoke = async (cmd, args) => {
     const req = (args && args.req) || {};
     if (cmd === 'settings_get') return settings;
     if (cmd === 'settings_set') { Object.assign(settings, req.patch || {}); calls.push([cmd, req]); return settings; }
-    if (cmd === 'hardware_profile') return { os: 'Windows', gpus: [{ name: 'Synthetic GPU', engine_index: 0, vram_gb: 12, free_gb: 10 }], cpu: { cores: 16, threads: 32 }, ram_gb: 64 };
+    if (cmd === 'hardware_profile') return { os: 'Windows', gpus: gpus || [{ name: 'Synthetic GPU', engine_index: 0, vram_gb: 12, free_gb: 10 }], cpu: { cores: 16, threads: 32 }, ram_gb: 64 };
     if (cmd === 'library_list') return [sc.row];
     if (cmd === 'instance_status') return { instance: { state: 'stopped' } };
     if (cmd === 'gateway_status') return { listening: false };
@@ -94,7 +95,7 @@ function seed({ sc, catalog, settings, calls }) {
   window.__stubCalls = calls;
 }
 
-async function openScenario(engine, { lang = 'zh-CN', theme = 'dark', viewport = { width: 1280, height: 900 }, launch = null } = {}) {
+async function openScenario(engine, { lang = 'zh-CN', theme = 'dark', viewport = { width: 1280, height: 900 }, launch = null, gpus = null } = {}) {
   const sc = scenario(engine);
   if (launch) sc.launch = launch;
   const catalog = buildCatalog(engine);
@@ -104,7 +105,7 @@ async function openScenario(engine, { lang = 'zh-CN', theme = 'dark', viewport =
     current_model: { repo: sc.repo, file: sc.file, engine: sc.engine, revision: 'main' },
   };
   const calls = [];
-  const u = await openUi({ viewport, hash: `#/models/params/${encodeURIComponent(sc.id)}`, seed, seedArg: { sc, catalog, settings, calls } });
+  const u = await openUi({ viewport, hash: `#/models/params/${encodeURIComponent(sc.id)}`, seed, seedArg: { sc, catalog, settings, calls, gpus } });
   await u.page.waitForSelector('#params-controls-card');
   await u.page.waitForTimeout(400);
   return { u, page: u.page, sc, catalog, calls };
@@ -146,6 +147,7 @@ async function verifyPage(label, page, engine, catalog) {
     return {
       rendered, hiddenUnsupported, notes, whyUnderOption, infoCount, labelRows, grids,
       noOptionText: document.querySelectorAll('[id^="why-tuning."]').length,
+      applyCard: !!document.getElementById('params-apply-card'),
       horizontal: Math.max(document.documentElement.scrollWidth - window.innerWidth, document.getElementById('main').scrollWidth - document.getElementById('main').clientWidth, 0),
       status: document.getElementById('params-save-bar')?.getBoundingClientRect().height || 0,
     };
@@ -155,6 +157,7 @@ async function verifyPage(label, page, engine, catalog) {
   check(`${label}: only supported options are rendered`, extra.length === 0 && missing.length === 0, `extra=${extra.join(',')} missing=${missing.join(',')}`);
   check(`${label}: no unsupported placeholders or 'why' rows`, info.noOptionText === 0 && info.hiddenUnsupported === 0 && info.notes === 0, `why=${info.noOptionText} dis=${info.hiddenUnsupported} notes=${info.notes}`);
   check(`${label}: at most one short line under every option`, info.whyUnderOption.every((n) => n <= 1), `max=${Math.max(...info.whyUnderOption)}`);
+  check(`${label}: no self-repeating apply card while nothing is running`, !info.applyCard, String(info.applyCard));
   const misaligned = info.grids.filter((g) => g.delta > 1);
   check(`${label}: controls in a row align`, misaligned.length === 0, JSON.stringify(misaligned));
   const labelHeights = [...new Set(info.labelRows.map((l) => l.h))];
@@ -216,6 +219,52 @@ for (const engine of ENGINES) {
       });
       check('llama.cpp 720x400: save bar stays inside the window', bar.visible, JSON.stringify(bar));
     }
+    u.done();
+  } finally { await u.browser.close(); }
+}
+
+// Two long real GPU names: the graphics-card checkbox rows use the full column width, wrap inside it and never clip.
+async function verifyGpuRows(label, page) {
+  const info = await page.evaluate(() => {
+    const list = document.getElementById('p-devices-list');
+    if (!list) return { missing: true };
+    const param = list.closest('.param');
+    const listRect = list.getBoundingClientRect();
+    const paramRect = param.getBoundingClientRect();
+    const columns = getComputedStyle(list).gridTemplateColumns.split(/\s+/).filter((x) => x && x !== 'none');
+    const rows = [...list.querySelectorAll('.switch')].map((sw) => {
+      const r = sw.getBoundingClientRect();
+      const text = sw.querySelector('span:last-child');
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const tops = new Set([...range.getClientRects()].filter((q) => q.width > 1).map((q) => Math.round(q.top)));
+      const tRect = text.getBoundingClientRect();
+      return { text: text.textContent.trim(), width: Math.round(r.width), lines: tops.size, overflow: tRect.right > r.right + 1 || tRect.left < r.left - 1 || sw.scrollWidth > sw.clientWidth + 1 };
+    });
+    return {
+      missing: false, count: rows.length, columns: columns.length, listWidth: Math.round(listRect.width), paramWidth: Math.round(paramRect.width), rows,
+      applyCard: !!document.getElementById('params-apply-card'),
+      horizontal: Math.max(document.documentElement.scrollWidth - window.innerWidth, document.getElementById('main').scrollWidth - document.getElementById('main').clientWidth, 0),
+    };
+  });
+  check(`${label}: two GPU cards are shown`, !info.missing && info.count === 2, JSON.stringify(info));
+  if (info.missing) return;
+  check(`${label}: GPU rows use the column width`, info.columns === 1 && info.listWidth >= info.paramWidth - 2 && info.rows.every((r) => r.width >= info.listWidth - 2), JSON.stringify({ columns: info.columns, param: info.paramWidth, list: info.listWidth, widths: info.rows.map((r) => r.width) }));
+  check(`${label}: long GPU names wrap within the column without clipping`, info.rows.every((r) => !r.overflow && r.lines <= 2) && info.horizontal === 0, JSON.stringify(info.rows));
+  check(`${label}: the apply card stays hidden while nothing runs`, !info.applyCard, String(info.applyCard));
+}
+
+const LONG_GPUS = [
+  { name: 'NVIDIA GeForce RTX 5080 Laptop GPU', engine_index: 0, vram_gb: 16, free_gb: 13 },
+  { name: 'NVIDIA GeForce RTX 4070 Laptop GPU', engine_index: 1, vram_gb: 8, free_gb: 7 },
+];
+for (const engine of ENGINES) {
+  const base = scenario(engine);
+  const launch = { ...base.launch, tuning: { ...(base.launch.tuning || {}), devices: [0, 1] } };
+  const { u, page } = await openScenario(engine, { gpus: LONG_GPUS, launch });
+  try {
+    if (engine === 'basalt') await shot(page, 'basalt-gpus-two-cards-zh-dark.png');
+    if (checkMode) await verifyGpuRows(`${engine} two long GPU names zh-CN dark`, page);
     u.done();
   } finally { await u.browser.close(); }
 }

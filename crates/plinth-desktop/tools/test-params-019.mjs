@@ -442,7 +442,8 @@ test('a running model that is not dirty still offers no start, and a stopped one
   await open(f, { disk: launchFile(ID(f), { context: 8192 }), state: 'stopped' });
   has('data-action="params-save-start"', 'a stopped model gets the one-press Save and start');
   assert.equal(primary(), 'params-save-start', 'and it is the black action');
-  has(EN['params.restart_note'], 'the apply card explains the file/next-start rule');
+  lacks('id="params-apply-card"', 'the self-repeating apply card is not shown when nothing is running');
+  lacks('id="params-apply-note"', 'and its next-start sentence is gone with it');
   lacks('id="params-running"', 'no running note when nothing runs');
   // Dirtying the preset counts: the preset is in the file, so it must reach the Save button.
   params.onInput({ target: field({ id: 'p-preset', value: 'low_vram' }) });
@@ -493,6 +494,7 @@ test('a running model says the change takes effect after a restart, and claims n
   const f = FILES[5];
   await open(f, { disk: launchFile(ID(f), { context: 8192 }), running: true, hash: '#/prepare/config' });
   has('id="params-running"', 'the running note is on the page');
+  has('id="params-apply-card"', 'the apply card stays while the engine holds the model');
   has(EN_BAR('params.running_note_port', 18081), 'and it says the change applies at the next start');
   has(EN_BAR('params.running_apply', 18081), 'the apply card says the change applies after a restart');
   assert.ok(!/params-apply-now|apply now/.test(html()), 'no control offers to apply a change to the running engine');

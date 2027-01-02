@@ -474,6 +474,12 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 [data-view=params] .param .why { overflow-wrap: anywhere; }
 [data-view=params] .param-group + .param-group { margin-top: var(--space-12); }
 [data-view=params] #params-kept-values { margin-bottom: var(--space-12); overflow-wrap: anywhere; }
+/* One card per row inside the already narrow Graphics cards column: the card label uses the full column width instead
+   of splitting it into a second two-column grid (issue: a long card name wrapped into four short lines with empty space
+   on its right). */
+[data-view=params] #p-devices-list { grid-template-columns: minmax(0, 1fr); }
+[data-view=params] #p-devices-list .switch { width: 100%; }
+[data-view=params] #p-devices-list .switch > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 
 /* the MTP update notice on a model's file row (screens/models.js): inside the card, never a modal or a toast */
 .mtp-notice { display: grid; gap: var(--space-8); margin-top: var(--space-8); padding: var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); }

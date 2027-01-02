@@ -317,10 +317,34 @@ test('catalog option names and their one-line descriptions stay short in both la
   }
 });
 
+test('labels that name their unit do not print it a second time', async () => {
+  await open('llama_cpp');
+  for (const key of ['gpu_layers', 'tuning.threads', 'tuning.parallel', 'tuning.vision_max_tokens', 'tuning.pool_workers']) {
+    const block = sliceParam(key);
+    if (!block) continue;
+    assert.ok(!/class="t-meta">/.test(block.slice(0, block.indexOf('</label>'))), `${key}: no repeated unit next to the label`);
+  }
+  assert.ok(!/CPU threads <span class="t-meta">threads<\/span>/.test(html()));
+  assert.ok(!/Layers on GPU \(of 32\) <span class="t-meta">layers<\/span>/.test(html()));
+  I.setLanguage('zh-CN');
+  try {
+    await open('llama_cpp');
+    assert.ok(!/CPU 线程 <span class="t-meta">线程<\/span>/.test(html()), 'no CPU 线程 线程');
+    assert.ok(!/GPU 层数（共 32 层） <span class="t-meta">层<\/span>/.test(html()), 'no GPU 层数（共 32 层） 层');
+  } finally { I.setLanguage('en'); }
+});
+
+test('the self-repeating next-start card is absent while nothing runs', async () => {
+  await open('llama_cpp');
+  lacks('id="params-apply-card"', 'no Apply card while stopped');
+  lacks('params.next_start', 'and no next-start pill');
+  lacks('params.restart_note', 'and no next-start sentence');
+});
+
 test('the old static explanation keys are gone from both catalogs', () => {
   for (const key of [
     'params.why_no_option', 'params.why_format_only', 'params.why_capabilities_unknown',
-    'params.yarn_off', 'params.kvmem_note', 'params.intro',
+    'params.yarn_off', 'params.kvmem_note', 'params.intro', 'params.next_start', 'params.restart_note',
   ]) {
     assert.ok(!(key in EN) && !(key in ZH), `${key} is removed from both catalogs`);
   }
