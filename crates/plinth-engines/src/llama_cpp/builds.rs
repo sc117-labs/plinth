@@ -1211,6 +1211,48 @@ mod tests {
     }
 
     #[test]
+    fn unicode_and_malformed_receipt_versions_are_checked_without_panicking() {
+        for version in ["abé", "😀", "COMé"] {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let dir = lib.build_dir(EngineId::LlamaCpp, &format!("{version}-cpu"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(server_exe_name()), b"exe").unwrap();
+            let record = serde_json::json!({
+                "engine": "llama_cpp", "version": version, "backend": "cpu", "commit": null,
+                "mode": "downloaded", "external_dir": null, "imported_from": null,
+                "created_at": "2026-01-01T00:00:00.000Z"
+            });
+            std::fs::write(dir.join(ENGINE_JSON), record.to_string()).unwrap();
+            let found = detect_static(&dir, "test").expect("a safe Unicode receipt version is still listed");
+            assert_eq!(found.version, version);
+            let from_dir = installed_from(&dir).expect("a safe Unicode installed record reads back");
+            assert_eq!(from_dir.build.version, version);
+            let listed = installed(&lib);
+            assert_eq!(listed.iter().map(|b| b.build.version.as_str()).collect::<Vec<_>>(), vec![version]);
+        }
+        // Reserved and malformed metadata is refused or skipped with no panic anywhere in the chain.
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dir = lib.build_dir(EngineId::LlamaCpp, "crafted");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(server_exe_name()), b"exe").unwrap();
+        let reserved = serde_json::json!({
+            "engine": "llama_cpp", "version": "COM1", "backend": "cpu", "commit": null,
+            "mode": "downloaded", "external_dir": null, "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        });
+        std::fs::write(dir.join(ENGINE_JSON), reserved.to_string()).unwrap();
+        assert!(detect_static(&dir, "test").is_none(), "a reserved receipt version is refused from static listing");
+        assert!(installed_from(&dir).is_none(), "a reserved receipt version is not an installed build");
+        assert!(installed(&lib).is_empty(), "installed-build enumeration skips the malformed record safely");
+        std::fs::write(dir.join(ENGINE_JSON), b"{\"engine\":\"llama_cpp\",\"version\":\"\xff\"}").unwrap();
+        let _ = detect_static(&dir, "test");
+        assert!(installed_from(&dir).is_none(), "malformed UTF-8 metadata is not an installed build");
+        assert!(installed(&lib).is_empty());
+    }
+
+    #[test]
     fn import_refuses_path_like_versions_without_creating_any_folder_or_staging() {
         let bad_versions = [
             "../../../escape",

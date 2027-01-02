@@ -326,10 +326,13 @@ pub fn validate_single_path_component(name: &str) -> std::result::Result<(), Str
     }
     let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']);
     let upper = stem.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    // Compare byte prefixes rather than `&upper[..3]`: arbitrary on-disk Unicode metadata can
+    // have a multibyte character whose boundary lies inside the first three bytes.
     let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (upper.len() == 4
-            && matches!(&upper[..3], "COM" | "LPT")
-            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+        || (bytes.len() == 4
+            && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+            && matches!(bytes[3], b'1'..=b'9'))
         || matches!(stem, "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³");
     if reserved {
         return Err("is a reserved device name".into());
@@ -2289,6 +2292,21 @@ mod tests {
         }
         let ok = BuildRef { engine: EngineId::LlamaCpp, version: "b12971".into(), backend: Backend::Cuda12 };
         assert_eq!(ok.checked_dir_name().unwrap(), "b12971-cuda12");
+    }
+
+    #[test]
+    fn reserved_name_prefix_check_handles_multibyte_unicode_without_panicking() {
+        // Four UTF-8 bytes where byte index 3 is inside a multibyte character used to panic in
+        // `&upper[..3]`; valid Unicode names remain valid single path components.
+        for good in ["abé", "😀", "aéx", "éab", "COMé"] {
+            assert!(validate_single_path_component(good).is_ok(), "{good:?} is one ordinary component");
+            let b = BuildRef { engine: EngineId::LlamaCpp, version: good.into(), backend: Backend::Cpu };
+            assert!(b.validate().is_ok(), "version {good:?} must validate without panicking");
+            assert_eq!(b.checked_dir_name().unwrap(), format!("{good}-cpu"));
+        }
+        for bad in ["COM1", "com9", "LPT1", "lpt9", "COM¹", "LPT³"] {
+            assert!(validate_single_path_component(bad).is_err(), "{bad:?} is a reserved device name");
+        }
     }
 
     #[test]
