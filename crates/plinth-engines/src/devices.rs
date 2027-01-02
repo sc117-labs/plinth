@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::hardware::{GpuSet, GpuVendor, HardwareFacts};
-use crate::types::Backend;
+use crate::types::{Backend, BuildRef, EngineId, InstallMode, InstalledBuild};
 
 /// One device line of `llama-server --list-devices`: `  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,16 +137,49 @@ pub fn bind_cuda(listed: &[BackendDevice], hw: &HardwareFacts, set: &GpuSet) -> 
     bind_backend(listed, hw, set, "CUDA", GpuVendor::Nvidia)
 }
 
-/// The binding of a llama.cpp build: CPU needs none, a CUDA build is listed and matched, a Vulkan build is matched by name when
-/// its own device list is the probe's, any other backend cannot be matched at all.
+/// The binding of a llama.cpp build with the build's trusted loader folders (`engine_build::dll_search_dirs`) passed to
+/// the direct `--list-devices` probe, so the probe searches the same folders as a real launch (issues #844, #848).
+pub fn bind_llama_build_with(
+    backend: Backend,
+    build_dir: &Path,
+    server_exe: &Path,
+    hw: &HardwareFacts,
+    set: &GpuSet,
+    lib_dirs: &[PathBuf],
+) -> GpuBinding {
+    if set.is_empty() || backend == Backend::Cpu {
+        return GpuBinding::Unneeded;
+    }
+    match list_devices_in_with(backend, build_dir, server_exe, lib_dirs) {
+        Ok(listed) => bind_from(backend, &listed, hw, set),
+        Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
+    }
+}
+
+/// [`bind_llama_build_with`] with loader folders derived from the executable's folder and package metadata, for callers
+/// without an [`InstalledBuild`] at hand. CPU needs none, a CUDA build is listed and matched, a Vulkan build is matched by
+/// name when its own device list is the probe's, any other backend cannot be matched at all.
 pub fn bind_llama_build(backend: Backend, build_dir: &Path, server_exe: &Path, hw: &HardwareFacts, set: &GpuSet) -> GpuBinding {
     if set.is_empty() || backend == Backend::Cpu {
         return GpuBinding::Unneeded;
     }
-    match list_devices_in(backend, build_dir, server_exe) {
-        Ok(listed) => bind_from(backend, &listed, hw, set),
-        Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
-    }
+    let lib_dirs = default_llama_probe_dirs(build_dir, server_exe);
+    bind_llama_build_with(backend, build_dir, server_exe, hw, set, &lib_dirs)
+}
+
+/// The trusted loader folders for a llama.cpp probe when no full [`InstalledBuild`] is available: the executable's folder
+/// plus any package-contained `BUILD.json` `lib_dirs` below `build_dir`.
+fn default_llama_probe_dirs(build_dir: &Path, server_exe: &Path) -> Vec<PathBuf> {
+    let build = InstalledBuild {
+        build: BuildRef { engine: EngineId::LlamaCpp, version: String::new(), backend: Backend::Cpu },
+        root: build_dir.to_path_buf(),
+        bin_dir: server_exe.parent().map(Path::to_path_buf).unwrap_or_else(|| build_dir.to_path_buf()),
+        server_exe: server_exe.to_path_buf(),
+        mode: InstallMode::Hardlinked,
+        commit: None,
+        components: Default::default(),
+    };
+    crate::engine_build::dll_search_dirs(&build)
 }
 
 /// Whether a device list contains a device of `backend`'s own kind (`CUDA0` for CUDA builds, `Vulkan0` for Vulkan).
@@ -283,29 +316,36 @@ pub(crate) fn cached_or_probe(
     Ok(devices)
 }
 
-/// Runs `<server> --list-devices` (a few seconds at most, no model is loaded) and writes the answer into the build's folder for a
-/// later preview. A good answer is remembered per file; a list with no device for the build's own backend is asked
-/// again at the next start/import and the new answer is saved.
-pub fn list_devices_in(backend: Backend, build_dir: &Path, server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
+/// Runs `<server> --list-devices` (a few seconds at most, no model is loaded) with the trusted loader folders `lib_dirs`
+/// ahead of inherited entries on the platform's loader variable, and writes the answer into the build's folder for a later
+/// preview. A good answer is remembered per file; a list with no device for the build's own backend is asked again at the
+/// next start/import and the new answer is saved.
+pub fn list_devices_in_with(
+    backend: Backend,
+    build_dir: &Path,
+    server_exe: &Path,
+    lib_dirs: &[PathBuf],
+) -> Result<Vec<BackendDevice>, String> {
     std::fs::metadata(server_exe).map_err(|e| format!("{}: {e}", server_exe.display()))?;
-    cached_or_probe(backend, build_dir, server_exe, || probe_list_devices(server_exe))
+    cached_or_probe(backend, build_dir, server_exe, || probe_list_devices(server_exe, lib_dirs))
 }
 
-fn probe_list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
+/// [`list_devices_in_with`] with loader folders derived from the executable's folder and package metadata.
+pub fn list_devices_in(backend: Backend, build_dir: &Path, server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
+    let lib_dirs = default_llama_probe_dirs(build_dir, server_exe);
+    list_devices_in_with(backend, build_dir, server_exe, &lib_dirs)
+}
+
+fn probe_list_devices(server_exe: &Path, lib_dirs: &[PathBuf]) -> Result<Vec<BackendDevice>, String> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(server_exe);
     cmd.arg("--list-devices").env(CUDA_ORDER.0, CUDA_ORDER.1).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    // On Linux the build's libraries sit beside the server, not on the loader's path.
-    if !cfg!(windows) {
-        if let Some(dir) = server_exe.parent() {
-            let mut dirs = vec![dir.to_path_buf()];
-            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
-                dirs.extend(std::env::split_paths(&have));
-            }
-            if let Ok(v) = std::env::join_paths(dirs) {
-                cmd.env("LD_LIBRARY_PATH", v);
-            }
-        }
+    // The probe child gets the same trusted loader folders as a real launch and the `--help`/bridge probes: the
+    // `dll_search_dirs` list (bin_dir, recorded runtime folders, package-contained BUILD.json lib_dirs, interpreter)
+    // in order, ahead of inherited entries, on PATH (Windows) or LD_LIBRARY_PATH (Linux) (issues #844, #848).
+    let loader_var = crate::platform::lib_path_var();
+    if let Some(value) = crate::platform::child_loader_path(lib_dirs, std::env::var_os(loader_var).as_deref()) {
+        cmd.env(loader_var, value);
     }
     if let Some(dir) = server_exe.parent() {
         cmd.current_dir(dir);
@@ -472,5 +512,28 @@ mod tests {
         let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
         let set = all(&h);
         assert!(matches!(bind_llama_build(Backend::Cuda12, Path::new("."), Path::new("D:/definitely/not/there/llama-server.exe"), &h, &set), GpuBinding::Unmappable(_)));
+    }
+
+    #[test]
+    fn llama_probe_default_dirs_trust_only_the_package_build_json() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        let runtime_libs = root.join("runtime-libs");
+        let outside = t.path().join("outside");
+        let outside_abs = t.path().join("outside-abs");
+        for dir in [&runtime_libs, &outside, &outside_abs] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let exe = root.join("llama-server.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        let build_json = serde_json::json!({
+            "version": "b12971",
+            "cuda": "12.4",
+            "lib_dirs": ["runtime-libs", "../outside", outside_abs.to_string_lossy()],
+        });
+        std::fs::write(root.join("BUILD.json"), build_json.to_string()).unwrap();
+        let dirs = default_llama_probe_dirs(&root, &exe);
+        assert_eq!(dirs, vec![root.clone(), runtime_libs.clone()], "bin_dir then the package's safe BUILD.json lib_dir: {dirs:?}");
+        assert!(!dirs.contains(&outside) && !dirs.contains(&outside_abs) && !dirs.iter().any(|d| d.to_string_lossy().contains("outside")), "outside package dirs are refused: {dirs:?}");
     }
 }

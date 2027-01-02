@@ -96,7 +96,7 @@ pub fn build_no_device_warning(build: &InstalledBuild, probe: bool) -> Option<Co
     let backend = effective_cuda_backend(build)?;
     let listed = match devices::known_devices_in(&build.root, &build.server_exe) {
         Some(list) if !probe || devices::list_has_backend_device(&list, backend) => list,
-        _ if probe => devices::list_devices_in(backend, &build.root, &build.server_exe).ok()?,
+        _ if probe => devices::list_devices_in_with(backend, &build.root, &build.server_exe, &crate::engine_build::dll_search_dirs(build)).ok()?,
         Some(list) => list,
         None => return None,
     };

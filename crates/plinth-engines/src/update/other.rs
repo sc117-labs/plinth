@@ -327,6 +327,18 @@ fn installed_release_of(b: &InstalledBuild) -> Option<String> {
     recorded_release_of(b).or_else(|| release_of(b))
 }
 
+/// Describes the latest PolyStrata release answer in a fallback or error sentence: a fresh answer is the newest
+/// release, while an answer from the stale cache is named as saved and unconfirmed (issue #847).
+fn poly_latest_clause(tag: &str, latest_is_stale: bool, what: &str) -> String {
+    if latest_is_stale {
+        format!(
+            "The latest PolyStrata release answer {tag} came from an older saved GitHub answer rather than a fresh response, so Plinth cannot confirm it is the current latest release, and it {what}"
+        )
+    } else {
+        format!("The newest PolyStrata release {tag} {what}")
+    }
+}
+
 /// `note` with `more` added in one sentence, or `more` alone.
 fn join_note(note: Option<String>, more: String) -> String {
     match note {
@@ -1001,6 +1013,13 @@ impl Updater {
     fn poly_target(&self, force: bool, backend: Backend) -> Result<EngineTarget> {
         let platform = crate::platform::HostPlatform::host();
         let (latest, latest_fetched) = self.gh.release_latest(POLYSTRATA_REPO, force)?;
+        let latest_is_stale = latest_fetched.origin == FetchOrigin::StaleCache;
+        let latest_stale_disclosure = latest_is_stale.then(|| {
+            latest_fetched
+                .note
+                .clone()
+                .unwrap_or_else(|| "GitHub could not be reached, so an older saved answer is shown.".into())
+        });
         let matching_asset = |rel: &github::GhRelease| {
             rel.assets
                 .iter()
@@ -1036,29 +1055,31 @@ impl Updater {
                         other => other.to_string(),
                     };
                     let lacked = if latest_has_package {
-                        format!(
-                            "The newest PolyStrata release {} has no verified Control source and pinned engine package in Plinth for a {} {} build",
-                            latest.tag_name,
-                            platform.word(),
-                            backend.label()
+                        poly_latest_clause(
+                            &latest.tag_name,
+                            latest_is_stale,
+                            &format!(
+                                "has no verified Control source and pinned engine package in Plinth for a {} {} build",
+                                platform.word(),
+                                backend.label()
+                            ),
                         )
                     } else {
-                        format!(
-                            "The newest PolyStrata release {} has no {} {} engine package",
-                            latest.tag_name,
-                            platform.word(),
-                            backend.label()
-                        )
+                        poly_latest_clause(&latest.tag_name, latest_is_stale, &format!("has no {} {} engine package", platform.word(), backend.label()))
                     };
                     Error::Download { url: self.gh.api.clone(), reason: format!("{lacked}, and earlier releases could not be checked: {detail}") }
                 })?;
                 let mut checked = std::collections::BTreeSet::new();
                 checked.insert(latest.tag_name.clone());
+                // Entries actually read from this release list (non-prerelease, deduplicated, within the page cap):
+                // the stale-list wording counts only these, never a latest tag absent from the saved list (issue #847).
+                let mut saved_checked = std::collections::BTreeSet::new();
                 let mut found: Option<(github::GhRelease, github::GhAsset, assets::Asset, Option<assets::Asset>, github::Fetched)> = None;
-                for rel in releases {
+                for rel in releases.into_iter().take(POLY_RELEASE_PAGE as usize) {
                     if rel.prerelease {
                         continue;
                     }
+                    saved_checked.insert(rel.tag_name.clone());
                     checked.insert(rel.tag_name.clone());
                     let Some((asset, control, pinned_engine)) = matching(&rel) else { continue };
                     // Pick the newest matching release by version order (not mere list position, which a mirror or a
@@ -1070,6 +1091,8 @@ impl Updater {
                         found = Some((rel, asset, control, pinned_engine, list_fetched.clone()));
                     }
                 }
+                let saved_count = saved_checked.len().min(POLY_RELEASE_PAGE as usize);
+                let checked_count = checked.len().min(POLY_RELEASE_PAGE as usize);
                 match found {
                     Some((rel, asset, control, pinned_engine, f)) => {
                         let fallback = (rel.tag_name != latest.tag_name).then(|| latest.tag_name.clone());
@@ -1078,30 +1101,43 @@ impl Updater {
                     None => {
                         if list_fetched.origin == FetchOrigin::StaleCache {
                             // The list came from an older saved answer when GitHub could not be reached: a miss there is a
-                            // failed check, never proof that upstream has not published the package (issue #845).
+                            // failed check, never proof that upstream has not published the package (issue #845). Also say
+                            // whether the latest release answer itself was fresh or cached, and count only the saved list's
+                            // own checked entries (issue #847).
                             let stale = list_fetched
                                 .note
                                 .clone()
                                 .unwrap_or_else(|| "GitHub could not be reached, so an older saved answer is shown.".into());
+                            let latest_has_no_package = poly_latest_clause(
+                                &latest.tag_name,
+                                latest_is_stale,
+                                &format!(
+                                    "has no {} {} engine package with a verified Control pair pinned in Plinth",
+                                    platform.word(),
+                                    backend.label()
+                                ),
+                            );
                             return Err(Error::Download {
                                 url: self.gh.api.clone(),
                                 reason: format!(
-                                    "The newest PolyStrata release {} has no {} {} engine package with a verified Control pair pinned in Plinth, and the earlier release list checked came from an older saved answer rather than a fresh GitHub answer, so Plinth cannot tell whether upstream has published this package: no matching package with a pinned Control pair is among the {} release(s) in that saved list (the list read is capped at {} per check). {} Check again when GitHub is reachable.",
-                                    latest.tag_name,
-                                    platform.word(),
-                                    backend.label(),
-                                    checked.len(),
+                                    "{latest_has_no_package}, and the earlier release list checked came from an older saved answer rather than a fresh GitHub answer, so Plinth cannot tell whether upstream has published this package: no matching package with a pinned Control pair is among the {} release(s) in that saved list (the list read is capped at {} per check). {} Check again when GitHub is reachable.",
+                                    saved_count,
                                     POLY_RELEASE_PAGE,
                                     stale
                                 ),
                             });
                         }
+                        let latest_has_none = if latest_is_stale {
+                            poly_latest_clause(&latest.tag_name, true, "has no such package or pinned pair")
+                        } else {
+                            format!("the newest release {} has no such package or pinned pair", latest.tag_name)
+                        };
                         return Err(Error::Unsupported(format!(
-                            "PolyStrata upstream has not published a {} {} engine package with a verified Control pair pinned in Plinth in the most recent GitHub releases checked: the newest release {} has no such package or pinned pair, and no matching package with a pinned Control pair is among the {} most recent release(s) checked (the list read is capped at {} per check).",
+                            "PolyStrata upstream has not published a {} {} engine package with a verified Control pair pinned in Plinth in the most recent GitHub releases checked: {}, and no matching package with a pinned Control pair is among the {} most recent release(s) checked (the list read is capped at {} per check).",
                             platform.word(),
                             backend.label(),
-                            latest.tag_name,
-                            checked.len(),
+                            latest_has_none,
+                            checked_count,
                             POLY_RELEASE_PAGE
                         )))
                     }
@@ -1111,22 +1147,27 @@ impl Updater {
         let official = fetched.via == self.gh.api;
         let mut note = fetched.note.clone();
         if let Some(from) = fallback_from {
-            let more = if latest_had_package {
+            if let Some(stale) = &latest_stale_disclosure {
+                // The fallback answer came from a fresh list, but its latest-release comparison came from an
+                // older saved answer: carry that source note with the fallback note (issue #847).
+                note = Some(join_note(note, stale.clone()));
+            }
+            let what = if latest_had_package {
                 format!(
-                    "The newest PolyStrata release {from} has no verified pinned Control engine pair in Plinth for this {} {} build; Plinth uses {}, the most recent release that ships it with its own pinned pair.",
+                    "has no verified pinned Control engine pair in Plinth for this {} {} build; Plinth uses {}, the most recent release that ships it with its own pinned pair.",
                     platform.word(),
                     backend.label(),
                     rel.tag_name
                 )
             } else {
                 format!(
-                    "The newest PolyStrata release {from} has no {} {} engine package; Plinth uses {}, the most recent release that ships it.",
+                    "has no {} {} engine package; Plinth uses {}, the most recent release that ships it.",
                     platform.word(),
                     backend.label(),
                     rel.tag_name
                 )
             };
-            note = Some(join_note(note, more));
+            note = Some(join_note(note, poly_latest_clause(&from, latest_is_stale, &what)));
         }
         let mut engine_file = self.file_from_asset(&rel, &asset, POLYSTRATA_REPO, official);
         // For a release this platform has pinned, GitHub's asset has to be exactly Plinth's pinned archive (name, size
@@ -5045,15 +5086,22 @@ mod tests {
         assert!(err.to_string().contains("no Qwen4 engine package"), "{err}");
     }
 
-    fn serve_poly_releases_fixture_switching(
+    fn serve_poly_releases_fixture_flags(
         latest: Value,
         releases: Value,
-    ) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = seen.clone();
+        let fail_latest = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_latest2 = fail_latest.clone();
         let fail_list = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_list2 = fail_list.clone();
         let latest = latest.to_string();
@@ -5075,7 +5123,11 @@ mod tests {
                 let (status, body) = if path.starts_with("/http") {
                     ("404 Not Found", String::new())
                 } else if path.ends_with("/repos/simplexai-labs/PolyStrata/releases/latest") {
-                    ("200 OK", latest.clone())
+                    if fail_latest2.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("500 Internal Server Error", String::new())
+                    } else {
+                        ("200 OK", latest.clone())
+                    }
                 } else if path.contains("/repos/simplexai-labs/PolyStrata/releases?") {
                     if fail_list2.load(std::sync::atomic::Ordering::SeqCst) {
                         ("500 Internal Server Error", String::new())
@@ -5088,6 +5140,14 @@ mod tests {
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
+        (addr, seen, fail_latest, fail_list)
+    }
+
+    fn serve_poly_releases_fixture_switching(
+        latest: Value,
+        releases: Value,
+    ) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let (addr, seen, _fail_latest, fail_list) = serve_poly_releases_fixture_flags(latest, releases);
         (addr, seen, fail_list)
     }
 
@@ -5263,6 +5323,100 @@ mod tests {
     }
 
     #[test]
+    fn polystrata_stale_saved_list_without_the_latest_counts_only_its_own_entries() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        // The fresh latest release (poly.21) is not in the list saved for the earlier-releases check (poly.20, poly.19).
+        let latest = poly_release_json("v0.2.20-poly.21", vec![poly_asset_json("v0.2.20-poly.21", wrong, 10, &"21".repeat(32))]);
+        let older = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let even_older = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", wrong, 10, &"19".repeat(32))]);
+        let list = serde_json::json!([older, even_older]);
+        let (addr, _seen, _fail_latest, fail_list) = serve_poly_releases_fixture_flags(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        // First check: the fresh list is read and saved, and has no match.
+        let fresh = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        assert!(matches!(fresh, Error::Unsupported(_)), "{fresh}");
+        // Then the list request fails: the saved list of two entries is still checked, with the fresh latest not in it.
+        fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Download { .. }), "{err}");
+        assert!(msg.contains("The newest PolyStrata release v0.2.20-poly.21"), "the latest response was fresh: {msg}");
+        assert!(msg.contains("among the 2 release(s) in that saved list"), "only the two saved-list entries were checked: {msg}");
+        assert!(!msg.contains("among the 3 release(s)"), "the fresh latest absent from the saved list must not be counted: {msg}");
+        assert!(msg.contains("v0.2.20-poly.21") && msg.contains("NVIDIA CUDA 13"), "{msg}");
+        assert!(msg.contains("older saved answer") && msg.contains("HTTP 500"), "{msg}");
+    }
+
+    #[test]
+    fn polystrata_stale_saved_list_count_never_exceeds_the_checked_page_cap() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.21", vec![poly_asset_json("v0.2.20-poly.21", wrong, 10, &"21".repeat(32))]);
+        let entries: Vec<Value> = (0..100usize)
+            .map(|i| {
+                let tag = format!("v0.2.20-poly.1-{i:03}");
+                poly_release_json(&tag, vec![poly_asset_json(&tag, wrong, 10, &format!("{:064x}", i + 1))])
+            })
+            .collect();
+        let list = serde_json::json!(entries);
+        let (addr, _seen, _fail_latest, fail_list) = serve_poly_releases_fixture_flags(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        let fresh = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        assert!(matches!(fresh, Error::Unsupported(_)), "{fresh}");
+        fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Download { .. }), "{err}");
+        assert!(msg.contains("among the 100 release(s) in that saved list"), "the saved page has 100 checked entries: {msg}");
+        assert!(!msg.contains("among the 101 release(s)"), "the count must not exceed the capped list size: {msg}");
+    }
+
+    #[test]
+    fn polystrata_stale_cached_latest_is_reported_as_saved_not_newest() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let previous = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", wrong, 10, &"19".repeat(32))]);
+        let list = serde_json::json!([latest.clone(), previous]);
+        let (addr, _seen, fail_latest, fail_list) = serve_poly_releases_fixture_flags(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        // Warm both caches from a fresh check; it reports the upstream absence and writes the latest/list answers.
+        let fresh = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        assert!(matches!(fresh, Error::Unsupported(_)), "{fresh}");
+        // Now both endpoints fail: latest and earlier-release list both come from saved answers.
+        fail_latest.store(true, std::sync::atomic::Ordering::SeqCst);
+        fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Download { .. }), "{err}");
+        assert!(msg.contains("v0.2.20-poly.20") && msg.contains("NVIDIA CUDA 13"), "{msg}");
+        assert!(msg.contains("latest PolyStrata release answer v0.2.20-poly.20 came from an older saved GitHub answer"), "the cached latest source is named: {msg}");
+        assert!(!msg.contains("The newest PolyStrata release"), "a saved latest must not be called newest: {msg}");
+        assert!(msg.contains("among the 2 release(s) in that saved list"), "the saved list has two checked entries: {msg}");
+        assert!(msg.contains("older saved answer") && msg.contains("HTTP 500"), "the stale note is kept: {msg}");
+        assert!(msg.contains("cannot tell whether upstream has published this package"), "{msg}");
+    }
+
+    #[test]
+    fn polystrata_refresh_with_a_stale_cached_latest_does_not_call_it_newest() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let previous = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", wrong, 10, &"19".repeat(32))]);
+        let list = serde_json::json!([latest.clone(), previous]);
+        let (addr, _seen, fail_latest, _fail_list) = serve_poly_releases_fixture_flags(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        let fresh = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        assert!(matches!(fresh, Error::Unsupported(_)), "{fresh}");
+        // The list answers freshly, but the latest-release request fails and falls back to its saved answer.
+        fail_latest.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Unsupported(_)), "a fresh list with no match stays Unsupported: {err}");
+        assert!(msg.contains("v0.2.20-poly.20") && msg.contains("NVIDIA CUDA 13"), "{msg}");
+        assert!(msg.contains("latest PolyStrata release answer v0.2.20-poly.20 came from an older saved GitHub answer"), "{msg}");
+        assert!(!msg.contains("the newest release"), "a stale latest must not be described as newest: {msg}");
+        assert!(msg.contains("capped at 100"), "{msg}");
+    }
+
+    #[test]
     fn polystrata_stale_cached_list_with_the_fallback_package_keeps_the_stale_and_fallback_notes() {
         use crate::platform::HostPlatform;
         let pin = crate::assets::poly_pinned_engine_for_release(crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::host()).unwrap();
@@ -5286,6 +5440,79 @@ mod tests {
         let note = target.note.as_deref().unwrap_or("");
         assert!(note.contains("older saved answer") && note.contains("HTTP 500"), "the stale note is kept: {note}");
         assert!(note.contains("v0.2.20-poly.21") && note.contains("Plinth uses v0.2.20-poly.20"), "the fallback note is kept: {note}");
+    }
+
+    #[test]
+    fn polystrata_stale_cached_latest_fallback_note_discloses_saved_latest() {
+        use crate::platform::HostPlatform;
+        let pin = crate::assets::poly_pinned_engine_for_release(crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::host()).unwrap();
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.21", vec![poly_asset_json("v0.2.20-poly.21", wrong, 10, &"21".repeat(32))]);
+        let newer_wrong = poly_release_json("v0.2.20-poly.22", vec![poly_asset_json("v0.2.20-poly.22", wrong, 10, &"22".repeat(32))]);
+        let older = poly_release_json(crate::assets::POLY_RELEASE, vec![poly_asset_json(crate::assets::POLY_RELEASE, pin.name, pin.size, pin.sha256)]);
+        let list = serde_json::json!([newer_wrong, latest.clone(), older]);
+        let (addr, _seen, fail_latest, _fail_list) = serve_poly_releases_fixture_flags(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        // Warm both caches with a fresh latest and fresh list: the fresh latest keeps the existing wording.
+        let warm = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!(warm.release_tag, crate::assets::POLY_RELEASE);
+        assert!(
+            warm.note.as_deref().is_some_and(|n| n.contains("The newest PolyStrata release v0.2.20-poly.21")),
+            "a fresh latest keeps the newest wording: {:?}",
+            warm.note
+        );
+        // Now only the latest endpoint fails: its saved v21 answer is stale while the list is fresh and already
+        // carries the newer v22. The successful fallback must not call the saved v21 answer newest.
+        fail_latest.store(true, std::sync::atomic::Ordering::SeqCst);
+        let target = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!((target.release_tag.as_str(), target.backend), (crate::assets::POLY_RELEASE, Backend::Cuda13));
+        assert_eq!(target.origin, FetchOrigin::Network, "the release list itself answered freshly");
+        assert_eq!(target.files[0].name, pin.name);
+        let note = target.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("latest PolyStrata release answer v0.2.20-poly.21 came from an older saved GitHub answer rather than a fresh response"),
+            "the saved latest source is disclosed: {note}"
+        );
+        assert!(note.contains("cannot confirm it is the current latest release"), "the uncertainty is stated: {note}");
+        assert!(note.contains("older saved answer") && note.contains("HTTP 500"), "the latest stale-cache note is carried: {note}");
+        assert!(!note.contains("newest"), "the stale latest must not be called newest: {note}");
+        assert!(note.contains("Plinth uses v0.2.20-poly.20"), "the fallback target is still stated: {note}");
+    }
+
+    #[test]
+    fn polystrata_stale_cached_latest_without_pinned_control_fallback_note_discloses_saved_latest() {
+        use crate::platform::HostPlatform;
+        let host = HostPlatform::host();
+        let pin = crate::assets::poly_pinned_engine_for_release(crate::assets::POLY_RELEASE, Backend::Cuda13, host).unwrap();
+        let name = match host {
+            HostPlatform::Linux => "strata-poly-linux-x64-cuda13-5555555555555555.tar.gz",
+            _ => "strata-poly-windows-x64-5555555555555555.zip",
+        };
+        let latest = poly_release_json("v0.2.20-poly.21", vec![poly_asset_json("v0.2.20-poly.21", name, 55, &"55".repeat(32))]);
+        let older = poly_release_json(crate::assets::POLY_RELEASE, vec![poly_asset_json(crate::assets::POLY_RELEASE, pin.name, pin.size, pin.sha256)]);
+        let list = serde_json::json!([latest.clone(), older]);
+        let (addr, _seen, fail_latest, _fail_list) = serve_poly_releases_fixture_flags(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        let warm = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!(warm.release_tag, crate::assets::POLY_RELEASE);
+        assert!(
+            warm.note.as_deref().is_some_and(|n| n.contains("The newest PolyStrata release v0.2.20-poly.21 has no verified pinned Control engine pair")),
+            "a fresh latest keeps the newest wording: {:?}",
+            warm.note
+        );
+        fail_latest.store(true, std::sync::atomic::Ordering::SeqCst);
+        let target = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!(target.release_tag, crate::assets::POLY_RELEASE);
+        assert_eq!(target.origin, FetchOrigin::Network);
+        let note = target.note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("latest PolyStrata release answer v0.2.20-poly.21 came from an older saved GitHub answer rather than a fresh response"),
+            "the saved latest source is disclosed: {note}"
+        );
+        assert!(note.contains("cannot confirm it is the current latest release"), "the uncertainty is stated: {note}");
+        assert!(note.contains("older saved answer") && note.contains("HTTP 500"), "the latest stale-cache note is carried: {note}");
+        assert!(!note.contains("newest"), "the stale latest must not be called newest: {note}");
+        assert!(note.contains("no verified pinned Control engine pair") && note.contains("Plinth uses v0.2.20-poly.20"), "{note}");
     }
 
     #[test]

@@ -87,7 +87,7 @@ pub(super) fn template(
                 },
                 layer_split: split.then_some("auto"),
                 arch: "",
-                lib_dirs: vec![b.bin_dir.clone()],
+                lib_dirs: crate::engine_build::dll_search_dirs(b),
                 log_name: "strata.log",
                 mtp_flag: false,
                 drafting: opts.tuning.drafting.unwrap_or_default(),
