@@ -860,34 +860,59 @@ mod tests {
         }
     }
 
-    /// On Linux a probe child gets the trusted build folder ahead of the inherited loader path,
-    /// exactly as a launch does, and the parent's environment is left untouched.
-    #[cfg(not(windows))]
+    /// Both bridge probe questions (`--help` and `--list-devices`) and a real bridge launch get the
+    /// same trusted loader folders from `dll_search_dirs` on the platform's loader variable: the build
+    /// folder, a package-contained `BUILD.json` lib_dir, and the inherited entries after them, while
+    /// `../outside` and absolute outside entries are refused and the parent's environment is untouched
+    /// (issues #844, #848). Runs on Windows (`PATH`) and Linux (`LD_LIBRARY_PATH`).
     #[test]
-    fn a_linux_probe_reuses_the_launch_loader_path_without_mutating_this_process() {
+    fn bridge_probe_and_launch_share_the_trusted_loader_path_without_mutating_this_process() {
         let probe = StubProbe::answering();
         let f = fixture(Devices::Auto, None);
+        let build_dir = f.prepared.build.build_dir.clone();
+        let runtime_libs = build_dir.join("runtime-libs");
+        std::fs::create_dir_all(&runtime_libs).unwrap();
+        let outside = f._dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let build_json = serde_json::json!({
+            "version": "b12971",
+            "cuda": "12.4",
+            "lib_dirs": ["runtime-libs", "../outside", outside.to_string_lossy()],
+        });
+        std::fs::write(build_dir.join("BUILD.json"), build_json.to_string()).unwrap();
         let build = f.engine.types_build(&f.prepared);
+        let expected_dirs = crate::engine_build::dll_search_dirs(&build);
+        assert_eq!(
+            expected_dirs,
+            vec![build_dir.clone(), runtime_libs.clone()],
+            "bin_dir then the package's safe BUILD.json lib_dir: {expected_dirs:?}"
+        );
+        assert!(
+            !expected_dirs.contains(&outside) && !expected_dirs.iter().any(|d| d.to_string_lossy().contains("outside")),
+            "outside package dirs are refused: {expected_dirs:?}"
+        );
         let Delegate::Owned(adapter) = f.engine.adapter else { unreachable!() };
         let engine = LlamaCppEngine::for_workbench(Arc::from(adapter), &build, probe.clone());
-        let before = std::env::var_os("LD_LIBRARY_PATH");
+        let loader_var = crate::platform::lib_path_var();
+        let before = std::env::var_os(loader_var);
+        let expected = crate::platform::child_loader_path(&expected_dirs, before.as_deref()).unwrap();
         let set = engine.device_set(&f.prepared, &f.hw);
         assert_eq!(set.effective_cards(), Some(&[0, 1][..]), "why={:?}", set.why);
         let envs = probe.envs.lock().unwrap().clone();
-        assert_eq!(envs.len(), 2);
-        let bin_dir = f.prepared.build.executable.parent().unwrap().to_path_buf();
-        let expected = crate::platform::child_loader_path(
-            std::slice::from_ref(&bin_dir),
-            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
-        )
-        .unwrap();
-        for env in envs {
-            assert_eq!(env.get("LD_LIBRARY_PATH"), Some(&expected));
-            let value = env.get("LD_LIBRARY_PATH").unwrap();
-            assert!(value.split(':').all(|entry| !entry.is_empty()), "empty loader segment: {value:?}");
-            assert_eq!(env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+        assert_eq!(envs.len(), 2, "both --help and --list-devices are probed");
+        for env in &envs {
+            assert_eq!(env.get(loader_var), Some(&expected), "probe loader env: {env:?}");
+            let value = env.get(loader_var).unwrap();
+            assert!(
+                value.split(crate::platform::path_sep()).all(|entry| !entry.is_empty()),
+                "empty loader segment: {value:?}"
+            );
+            assert_eq!(env.get(crate::devices::CUDA_ORDER.0).map(String::as_str), Some(crate::devices::CUDA_ORDER.1));
         }
-        assert_eq!(std::env::var_os("LD_LIBRARY_PATH"), before);
+        // The real bridge launch gets the same loader path from the same `dll_search_dirs` list.
+        let launch = engine.launch(&f.prepared, &f.preset, &f.hw, 18080).unwrap();
+        assert_eq!(launch.env.get(loader_var), Some(&expected), "launch loader env: {:?}", launch.env);
+        assert_eq!(std::env::var_os(loader_var), before, "the parent loader environment changed");
     }
 
     /// `force_cpu` skips the bridge's `--help`/`--list-devices` probe even when an empty device list was
